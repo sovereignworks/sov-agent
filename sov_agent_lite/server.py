@@ -1,0 +1,182 @@
+import hmac
+import json
+import math
+import socket
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+
+from . import __version__
+from .doctor import run_doctor
+from .privacy import PRIVACY_ORDER, effective_privacy_tier
+from .router import RouterStore
+
+
+class _HTTPError(Exception):
+    def __init__(self, status, error):
+        self.status, self.error = status, error
+
+
+def _body(handler, limit):
+    lengths = handler.headers.get_all('Content-Length', [])
+    if len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdigit():
+        raise _HTTPError(400, 'invalid_content_length')
+    length = int(lengths[0])
+    if length > limit:
+        raise _HTTPError(413, 'body_too_large')
+    raw = handler.rfile.read(length)
+    if len(raw) != length:
+        raise _HTTPError(400, 'incomplete_body')
+    try:
+        data = json.loads(raw.decode('utf-8'))
+    except (UnicodeError, ValueError):
+        raise _HTTPError(400, 'invalid_json') from None
+    if not isinstance(data, dict):
+        raise _HTTPError(400, 'invalid_request')
+    version = data.pop('schema_version', 1)
+    if type(version) is not int or version != 1:
+        raise _HTTPError(400, 'invalid_schema_version')
+    return data
+
+
+def _submit(store, caller, data):
+    allowed = {'prompt', 'select', 'input_tiers', 'exclude_family', 'idempotency_key', 'wait_s', 'timeout_s', 'deadline_s', 'resume_session_id', 'effort'}
+    if set(data) - allowed or not isinstance(data.get('prompt'), str):
+        raise ValueError('invalid request')
+    tiers = data.get('input_tiers', ['local_only'])
+    if not isinstance(tiers, (list, tuple)) or any(not isinstance(t, str) or t not in PRIVACY_ORDER for t in tiers):
+        raise ValueError('invalid tiers')
+    if 'wait_s' in data or True:
+        value = data.get('wait_s', 0.0)
+        if isinstance(value, bool) or type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 60.0:
+            raise ValueError('invalid timeout')
+    for key in ('timeout_s', 'deadline_s'):
+        if key in data:
+            value = data[key]
+            if isinstance(value, bool) or type(value) not in (int, float) or not math.isfinite(value) or not 1.0 <= value <= 14400.0:
+                raise ValueError('invalid timeout')
+    if 'timeout_s' in data and 'deadline_s' in data:
+        raise ValueError('invalid timeout')
+    if data.get('effort') is not None and not isinstance(data['effort'], str):
+        raise ValueError('invalid field')
+    for key in ('exclude_family', 'idempotency_key', 'resume_session_id'):
+        if data.get(key) is not None and not isinstance(data[key], str):
+            raise ValueError('invalid field')
+    if data.get('select') is not None:
+        if not isinstance(data['select'], dict):
+            raise ValueError('invalid selector')
+        for sel_value in data['select'].values():
+            if isinstance(sel_value, (list, dict)):
+                raise ValueError('invalid selector')
+            if not isinstance(sel_value, (str, bool)):
+                raise ValueError('invalid selector')
+    selector = store.resolve_select(data.get('select'))
+    if effective_privacy_tier(tiers, floor=store.privacy_floor) == 'local_only':
+        matches = [lane for lane in store.lanes if all(getattr(lane, key) == value for key, value in (selector or {}).items()) and lane.family != data.get('exclude_family')]
+        if matches and not any(lane.is_local for lane in matches):
+            raise PermissionError('privacy restriction')
+    body = dict(data)
+    resume = body.pop('resume_session_id', None)
+    if 'deadline_s' in body:
+        body['timeout_s'] = body.pop('deadline_s')
+    return store.submit_call(caller, resume_session_id=resume, **body)
+
+
+def create_server(store: RouterStore, tokens: dict[str, str], host: str = '127.0.0.1', port: int = 0, *, allow_non_loopback: bool = False, max_body_bytes: int = 2 * 1024 * 1024) -> ThreadingHTTPServer:
+    if host not in ('127.0.0.1', 'localhost', '::1') and not (allow_non_loopback and bool(tokens)):
+        raise ValueError('non_loopback_bind_refused')
+    if type(max_body_bytes) is not int or max_body_bytes < 0:
+        raise ValueError('invalid body limit')
+    credentials = tuple((token.encode('utf-8'), caller) for token, caller in tokens.items())
+
+    class Handler(BaseHTTPRequestHandler):
+        timeout = 5.0
+
+        def log_message(self, format, *args):
+            pass
+
+        def _caller(self):
+            headers = self.headers.get_all('Authorization', [])
+            if len(headers) != 1:
+                raise _HTTPError(401, 'unauthorized')
+            parts = headers[0].split()
+            if len(parts) != 2 or parts[0].lower() != 'bearer':
+                raise _HTTPError(401, 'unauthorized')
+            candidate = parts[1].encode('utf-8')
+            caller = None
+            for token, identity in credentials:
+                if hmac.compare_digest(candidate, token):
+                    caller = identity
+            if caller is None:
+                raise _HTTPError(401, 'unauthorized')
+            return caller
+
+        def _route(self):
+            parsed = urlsplit(self.path)
+            path, method = parsed.path, self.command
+            if method == 'GET' and path == '/health':
+                return 200, {'ok': True, 'service': 'sov-agent-lite', 'version': __version__}
+            caller = self._caller()
+            if method == 'GET' and path == '/v1/me':
+                return 200, {'ok': True, 'caller': caller}
+            if method == 'GET' and path == '/v1/capacity':
+                return 200, store.capacity_snapshot()
+            if method == 'GET' and path == '/v1/doctor':
+                aliases = parse_qs(parsed.query).get('alias', [])
+                return 200, run_doctor(store, aliases=aliases)
+            if method == 'POST' and path == '/v1/calls':
+                return _submit(store, caller, _body(self, max_body_bytes))
+            if path.startswith('/v1/calls/') and method in ('GET', 'DELETE'):
+                cid = path[len('/v1/calls/'):]
+                operation = store.get_run if method == 'GET' else store.cancel_run
+                run = operation(cid, caller=caller)
+                return (200, run) if run is not None else (404, {'ok': False, 'error': 'not_found'})
+            raise _HTTPError(404, 'not_found')
+
+        def _handle(self):
+            self.close_connection = True
+            self.connection.settimeout(5.0)
+            try:
+                if self.headers.get_all('Transfer-Encoding'):
+                    raise _HTTPError(400, 'transfer_encoding_not_supported')
+                lengths = self.headers.get_all('Content-Length', [])
+                if lengths and (len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdigit()):
+                    raise _HTTPError(400, 'invalid_content_length')
+                if lengths and int(lengths[0]) > max_body_bytes:
+                    raise _HTTPError(413, 'body_too_large')
+                status, result = self._route()
+                payload = json.dumps(result).encode('utf-8')
+            except Exception as exc:
+                status, error = 500, 'internal_error'
+                if isinstance(exc, _HTTPError):
+                    status, error = exc.status, exc.error
+                elif isinstance(exc, PermissionError):
+                    status, error = 403, 'forbidden'
+                elif isinstance(exc, LookupError):
+                    status, error = 503, 'unavailable'
+                elif isinstance(exc, ValueError):
+                    status, error = 400, 'invalid_request'
+                elif isinstance(exc, RuntimeError) and str(exc) == 'idempotency_conflict':
+                    status, error = 409, 'idempotency_conflict'
+                elif isinstance(exc, RuntimeError) and str(exc) == 'no_capacity_or_budget':
+                    status, error = 503, 'unavailable'
+                payload = json.dumps({'ok': False, 'error': error}).encode('utf-8')
+            try:
+                self.send_response(status)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(payload)))
+                self.send_header('Connection', 'close')
+                self.end_headers()
+                self.wfile.write(payload)
+            except OSError:
+                pass
+
+        do_GET = do_POST = do_DELETE = _handle
+
+    class Server(ThreadingHTTPServer):
+        address_family = socket.AF_INET6 if ':' in host else socket.AF_INET
+        daemon_threads = True
+
+    return Server((host, port), Handler)
+
+
+make_server = build_server = create_server

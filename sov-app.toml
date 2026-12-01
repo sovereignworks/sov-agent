@@ -1,0 +1,8 @@
+schema_version = 1
+app_id = "sov-agent-lite"
+name = "SovereignWorks BYOS Intelligence Router"
+version = "0.1.0"
+roles = ["owner", "builder"]
+privacy_tier = "local_only"
+egress = ["configured_lanes_only"]
+health_endpoint = "/health"
