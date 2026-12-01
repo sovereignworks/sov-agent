@@ -1,0 +1,11 @@
+schema_version = 1
+
+[program]
+name = "sov-agent-lite"
+kind = "service"
+runtime = "python"
+
+[limits]
+max_file_lines = 500
+max_src_lines = 2500
+max_test_lines = 1500

@@ -1,0 +1,374 @@
+"""Adapters matching the supplied installed provider CLI contracts."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import tempfile
+from contextlib import ExitStack
+
+from .adapters import run_local_http_adapter, run_subprocess_adapter
+from .autopsy import classify_failure
+from .privacy import redact_text
+
+SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{7,127}$")
+_SESSION_RE = SESSION_ID_RE
+_SESSION_KEYS = ("session_id", "thread_id", "conversation_id", "sessionId", "sessionID", "threadId", "conversationId")
+_ANSWER_KEYS = ("answer", "response", "result", "text", "content")
+_MAX_DEPTH = 16
+
+VENDOR_SPECS = {
+    "codex": {"binary": "codex", "kind": "cli"},
+    "muse": {"binary": "muse", "kind": "cli"},
+    "agy": {"binary": "agy", "kind": "cli"},
+    "grok": {"binary": "grok", "kind": "cli"},
+    "grok-build": {"binary": "grok-build", "kind": "cli"},
+    "opencode": {"binary": "opencode", "kind": "cli"},
+    "claude": {"binary": "claude", "kind": "cli"},
+    "local": {"binary": "", "kind": "http"},
+}
+
+
+def validate_session_id(session_id: str) -> str:
+    if not isinstance(session_id, str) or not SESSION_ID_RE.fullmatch(session_id):
+        raise ValueError("invalid_session_id")
+    return session_id
+
+
+def build_vendor_argv(client: str, model: str, *, binary: str = "", resume_session_id: str | None = None, effort: str = "medium", prompt: str | None = None, prompt_file: str | None = None, workspace: str | None = None, timeout_s: float | None = None) -> list[str]:
+    name = str(client or "").strip().lower()
+    spec = VENDOR_SPECS.get(name)
+    if spec is None:
+        raise ValueError(f"unknown vendor client: {name}")
+    if resume_session_id is not None:
+        validate_session_id(resume_session_id)
+    if any(re.search(r"(?:^|\s)--(?:continue|last)(?:=|\s|$)", str(value)) for value in (binary, model)):
+        raise ValueError("forbidden_flag")
+    if spec["kind"] == "http":
+        return []
+    bin_name = binary or spec["binary"]
+    model_args = ["--model", model] if model else []
+    if name == "codex":
+        if resume_session_id:
+            argv = [bin_name, "exec", "resume", "--json", "--skip-git-repo-check"] + model_args + [resume_session_id, "-"]
+        else:
+            argv = [bin_name, "exec", "--json", "--color", "never", "--skip-git-repo-check", "--sandbox", "read-only"] + model_args + ["-"]
+    elif name == "agy":
+        workspace_value = os.fspath(workspace) if workspace else "."
+        argv = [bin_name, "--add-dir", workspace_value, "--mode", "plan", "--disable-slash-commands", "--input-format", "stream-json", "--output-format", "stream-json"] + model_args
+        if timeout_s:
+            argv.extend(["--print-timeout", f"{max(15, int(timeout_s) - 5)}s"])
+        if resume_session_id:
+            argv.extend(["--conversation", resume_session_id])
+        argv.extend(["--settings", '{"permissions":{"allow":["command(*)"],"deny":["write_file(*)"]}}'])
+    elif name == "muse":
+        argv = [bin_name, "exec", "--json"] + model_args
+        if prompt_file:
+            argv.extend(["--prompt-file", os.fspath(prompt_file)])
+        if workspace:
+            argv.extend(["--workspace", os.fspath(workspace)])
+        argv.extend(["--approval-mode", "never", "--approval-judge", "off", "--user-input-auto-resolve", "--no-foreign-personal-context", "--disable-write", "--disable-shell"])
+        if resume_session_id:
+            argv.extend(["--session-id", resume_session_id])
+    elif name in ("grok", "grok-build"):
+        argv = [bin_name, "--output-format", "streaming-json"] + model_args
+        if prompt_file:
+            argv.extend(["--prompt-file", os.fspath(prompt_file)])
+        if resume_session_id:
+            argv.extend(["--resume", resume_session_id])
+    elif name == "opencode":
+        argv = [bin_name, "run", "--format", "json"] + model_args
+        if resume_session_id:
+            argv.extend(["--session", resume_session_id])
+    else:
+        argv = [bin_name, "-p", "--output-format", "json", "--permission-mode", "plan"] + model_args
+        if resume_session_id:
+            argv.extend(["--resume", resume_session_id])
+    if any(arg.split("=", 1)[0] in ("--continue", "--last") for arg in argv):
+        raise ValueError("forbidden_flag")
+    return argv
+
+
+def _skip_answer_node(node):
+    role = str(node.get("role") or "").lower()
+    kind = str(node.get("type") or "").lower()
+    blocked = ("user", "tool", "reasoning", "thinking")
+    return role in blocked or any(word in kind for word in blocked)
+
+
+def _walk(value, depth=0, max_depth=_MAX_DEPTH, *, answers_only=True):
+    if depth > max_depth:
+        return
+    if isinstance(value, dict):
+        if answers_only and _skip_answer_node(value):
+            return
+        yield value
+        for item in value.values():
+            yield from _walk(item, depth + 1, max_depth, answers_only=answers_only)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _walk(item, depth + 1, max_depth, answers_only=answers_only)
+
+
+def _valid_session(val):
+    if isinstance(val, str):
+        stripped = val.strip()
+        if SESSION_ID_RE.fullmatch(stripped):
+            return stripped
+    return None
+
+
+def _session_value(node):
+    for key in _SESSION_KEYS:
+        found = _valid_session(node.get(key))
+        if found:
+            return found
+    for key in ("session", "thread", "conversation"):
+        val = node.get(key)
+        if isinstance(val, dict):
+            found = _valid_session(val.get("id"))
+            if found:
+                return found
+    return None
+
+
+def _response_text(value, depth=0):
+    if depth > _MAX_DEPTH:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return "".join(_response_text(item, depth + 1) for item in value)
+    if isinstance(value, dict) and not _skip_answer_node(value):
+        for key in _ANSWER_KEYS + ("message", "delta"):
+            text = _response_text(value.get(key), depth + 1)
+            if text.strip():
+                return text
+    return ""
+
+
+def _answer_value(node):
+    if _skip_answer_node(node):
+        return None
+    text = _response_text(node)
+    return text.strip() or None
+
+
+def _parse_objects(text):
+    try:
+        parsed = json.loads(text)
+    except (ValueError, TypeError, RecursionError):
+        parsed = None
+    if isinstance(parsed, (dict, list)):
+        return [parsed]
+    objects = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            item = json.loads(stripped)
+        except (ValueError, TypeError, RecursionError):
+            continue
+        if isinstance(item, (dict, list)):
+            objects.append(item)
+    return objects
+
+
+def extract_session_and_answer(client: str, stdout: str) -> tuple[str | None, str]:
+    text = stdout or ""
+    if not text.strip():
+        return (None, "")
+    objects = _parse_objects(text)
+    if not objects:
+        return (None, text.strip())
+    client = str(client or "").strip().lower()
+    session_id = None
+    provider_session_id = None
+    answer = ""
+    final_answer = ""
+    codex_messages = []
+    opencode_parts = []
+    grok_parts = []
+    agy_parts = []
+    agy_answer = ""
+    muse_terminal_answer = None
+    for obj in objects:
+        if isinstance(obj, dict):
+            if client in ("grok", "grok-build"):
+                if obj.get("type") == "text" and isinstance(obj.get("data"), str):
+                    grok_parts.append(obj["data"])
+                if obj.get("type") == "end":
+                    found_session = _valid_session(obj.get("sessionId"))
+                    if found_session:
+                        provider_session_id = found_session
+            elif client == "muse":
+                stream = obj.get("stream")
+                if isinstance(stream, dict) and stream.get("kind") == "session":
+                    found_session = _valid_session(stream.get("id"))
+                    if found_session:
+                        provider_session_id = found_session
+                payload = obj.get("payload")
+                if obj.get("payload_type") == "run.terminal.completed" and isinstance(payload, dict) and isinstance(payload.get("text"), str):
+                    muse_terminal_answer = payload["text"].strip()
+            elif client == "agy":
+                obj_type = str(obj.get("type") or obj.get("event") or "").lower()
+                if obj_type in ("init", "result"):
+                    found_session = _session_value(obj)
+                    if found_session:
+                        provider_session_id = found_session
+                if obj_type == "result":
+                    cand = ""
+                    res = obj.get("result")
+                    if isinstance(res, dict):
+                        resp_val = res.get("response")
+                        cand = resp_val if isinstance(resp_val, str) else _response_text(resp_val)
+                        if not cand.strip():
+                            cand = _response_text(res)
+                    elif isinstance(res, str):
+                        cand = res
+                    if not cand.strip():
+                        resp_val = obj.get("response")
+                        cand = resp_val if isinstance(resp_val, str) else _response_text(resp_val)
+                    if cand.strip():
+                        agy_answer = cand.strip()
+                if obj_type == "step_update":
+                    container = obj.get("step_update") if isinstance(obj.get("step_update"), dict) else obj
+                    delta = container.get("text_delta")
+                    if isinstance(delta, str):
+                        agy_parts.append(delta)
+                    else:
+                        delta_obj = container.get("delta")
+                        if isinstance(delta_obj, dict) and isinstance(delta_obj.get("text"), str):
+                            agy_parts.append(delta_obj["text"])
+                        else:
+                            for sub in _walk(obj, answers_only=False):
+                                td = sub.get("text_delta")
+                                if isinstance(td, str):
+                                    agy_parts.append(td)
+        for node in _walk(obj, answers_only=False):
+            found_session = _session_value(node)
+            if found_session:
+                session_id = found_session
+            if client == "agy":
+                node_type = str(node.get("type") or node.get("event") or "").lower()
+                if node_type in ("init", "result"):
+                    found_agy_session = _session_value(node)
+                    if found_agy_session:
+                        provider_session_id = found_agy_session
+        for node in _walk(obj):
+            kind = node.get("type")
+            item = node.get("item")
+            if client == "codex" and kind == "item.completed" and isinstance(item, dict) and item.get("type") == "agent_message":
+                message = item.get("text")
+                if isinstance(message, str) and message.strip():
+                    codex_messages.append(message.strip())
+            if client == "opencode" and kind == "text":
+                part = node.get("part")
+                if isinstance(part, dict) and not _skip_answer_node(part) and isinstance(part.get("text"), str):
+                    opencode_parts.append(part["text"])
+            found_answer = _answer_value(node)
+            if found_answer:
+                answer = found_answer
+                if kind in ("result", "final", "response.completed", "message.completed") or "response" in node or "result" in node or node.get("role") == "assistant":
+                    final_answer = found_answer
+    if provider_session_id:
+        session_id = provider_session_id
+    if codex_messages:
+        answer = "\n".join(codex_messages)
+    elif opencode_parts:
+        answer = "".join(opencode_parts).strip()
+    elif grok_parts:
+        answer = "".join(grok_parts).strip()
+    elif muse_terminal_answer is not None:
+        answer = muse_terminal_answer
+    elif client == "agy" and (agy_answer or agy_parts):
+        answer = agy_answer if agy_answer else "".join(agy_parts).strip()
+    elif final_answer:
+        answer = final_answer
+    return (session_id, answer)
+
+
+def _lane_value(lane, *names, default=None):
+    if isinstance(lane, dict):
+        for name in names:
+            if lane.get(name) is not None:
+                return lane.get(name)
+        return default
+    for name in names:
+        val = getattr(lane, name, None)
+        if val is not None:
+            return val
+    return default
+
+
+def _result_returncode(result):
+    for key in ("returncode", "exit_code", "return_code", "rc"):
+        val = result.get(key) if isinstance(result, dict) else None
+        if val is not None:
+            try:
+                return int(val)
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def execute_vendor_lane(lane, prompt: str, *, timeout_s: float = 60.0, resume_session_id: str | None = None, on_spawn=None, on_cancel_hook=None, cwd=None) -> dict:
+    client = str(_lane_value(lane, "client", "vendor", "kind", default="") or "").strip().lower()
+    model = str(_lane_value(lane, "model", default="") or "")
+    binary = str(_lane_value(lane, "binary", "binary_path", default="") or "")
+    endpoint = _lane_value(lane, "endpoint_url", "base_url", "endpoint", "url", default=None)
+    is_local = bool(_lane_value(lane, "is_local", default=False)) or client == "local"
+    resources = ExitStack()
+    try:
+        if resume_session_id is not None:
+            validate_session_id(resume_session_id)
+        if is_local and endpoint:
+            result = run_local_http_adapter(str(endpoint), model, prompt, timeout_s=timeout_s, on_cancel_hook=on_cancel_hook)
+        else:
+            prompt_file = None
+            if cwd is not None:
+                run_cwd = os.path.abspath(os.fspath(cwd))
+            else:
+                run_cwd = resources.enter_context(tempfile.TemporaryDirectory(prefix="sov-agent-work-"))
+            if client in ("muse", "grok", "grok-build"):
+                folder = resources.enter_context(tempfile.TemporaryDirectory(prefix="provider-prompt-"))
+                prompt_file = os.path.join(folder, "prompt.txt")
+                fd = os.open(prompt_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    os.fchmod(fd, 0o600)
+                    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                        fd = None
+                        stream.write(prompt)
+                finally:
+                    if fd is not None:
+                        os.close(fd)
+            argv = build_vendor_argv(client, model, binary=binary, resume_session_id=resume_session_id, prompt=prompt, prompt_file=prompt_file, workspace=run_cwd, timeout_s=timeout_s)
+            if client == "agy":
+                stdin_prompt = json.dumps({"event": "user", "message": {"role": "user", "content": [{"type": "text", "text": prompt}]}}, ensure_ascii=False) + "\n"
+                extra_env = {"AGY_CLI_DISABLE_AUTO_UPDATE": "1"}
+            elif client in ("codex", "claude", "opencode"):
+                stdin_prompt = prompt
+                extra_env = None
+            else:
+                stdin_prompt = ""
+                extra_env = None
+            result = run_subprocess_adapter(argv, stdin_prompt, timeout_s=timeout_s, on_spawn=on_spawn, cwd=run_cwd, extra_env=extra_env)
+    except Exception as exc:
+        return {"ok": False, "state": "failed", "answer": "", "error": redact_text(str(exc)), "session_id": None, "failure": classify_failure(1, str(exc), "")}
+    finally:
+        resources.close()
+    raw_output = str(result.get("answer", "") or "")
+    session_id, answer = extract_session_and_answer(client, raw_output)
+    if is_local and endpoint and not answer:
+        answer = raw_output
+    ok = bool(result.get("ok"))
+    state = str(result.get("state") or ("done" if ok else "failed"))
+    error = str(result.get("error", "") or "")
+    failure = None
+    if not ok:
+        timed = state == "in_doubt" or bool(result.get("timed_out"))
+        real_rc = _result_returncode(result)
+        failure_rc = real_rc if real_rc is not None else (None if timed else 1)
+        failure = classify_failure(failure_rc, error, raw_output, timed_out=timed)
+    return {"ok": ok, "state": state, "answer": redact_text(answer), "error": redact_text(error), "session_id": session_id, "failure": failure}
