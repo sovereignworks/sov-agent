@@ -17,10 +17,6 @@ from sov_agent_lite.router import LaneSpec, RouterStore, _default_executor
 from sov_agent_lite.server import create_server
 from sov_agent_lite.vendor_adapters import VENDOR_SPECS, build_vendor_argv, execute_vendor_lane, extract_session_and_answer
 
-# Findings: argv expectations predated Gate 1B sandboxing and private prompt
-# transport; the adapter mock rejected extra_env; the timeout ceiling was stale.
-# Caller allowlists and waiting for occupied workers also lacked coverage.
-
 
 def _ok_executor(session_id):
     def fake(lane, prompt, timeout_s, on_spawn, on_cancel_hook=None, resume_session_id=None):
@@ -336,7 +332,7 @@ class VendorQuotaAutopsyTests(unittest.TestCase):
                 failure = {"kind": "bad_prompt", "action": "no_hold_caller_error", "hold_ttl_s": 0, "retryable": False, "summary": "bad"}
                 return {"ok": False, "state": "failed", "answer": "", "error": "bad", "session_id": "sess_bad123456", "failure": failure}
             return {"ok": True, "state": "done", "answer": "ok", "error": "", "session_id": "sess_returned1", "failure": None}
-        lane = LaneSpec(client="codex", service="codex", model="m1", family="f1", is_local=True, workers=4)
+        lane = LaneSpec(client="codex", service="codex", model="m1", family="f1", is_local=True, endpoint_url="http://127.0.0.1:11434", workers=4)
         with tempfile.TemporaryDirectory() as folder:
             store = RouterStore(folder + "/db.sqlite", [lane], executor=fake_executor, budget_cap_micros=1000000)
             try:
@@ -354,7 +350,7 @@ class VendorQuotaAutopsyTests(unittest.TestCase):
                 store.close()
 
     def test_cross_caller_resume_idor_blocked(self):
-        lane = LaneSpec(client="codex", service="codex", model="m1", family="f1", is_local=True, workers=4)
+        lane = LaneSpec(client="codex", service="codex", model="m1", family="f1", is_local=True, endpoint_url="http://127.0.0.1:11434", workers=4)
         with tempfile.TemporaryDirectory() as folder:
             store = RouterStore(folder + "/db.sqlite", [lane], executor=_ok_executor("sess_owned1234"), budget_cap_micros=1000000)
             try:
@@ -371,7 +367,7 @@ class VendorQuotaAutopsyTests(unittest.TestCase):
                 store.close()
 
     def test_cross_caller_resume_http_403_and_select_validation(self):
-        lane = LaneSpec(client="codex", service="codex", model="m1", family="f1", is_local=True, workers=4)
+        lane = LaneSpec(client="codex", service="codex", model="m1", family="f1", is_local=True, endpoint_url="http://127.0.0.1:11434", workers=4)
         with tempfile.TemporaryDirectory() as folder:
             store = RouterStore(folder + "/db.sqlite", [lane], executor=_ok_executor("sess_http12345"), budget_cap_micros=1000000)
             server = create_server(store, {"tok-a": "caller-a", "tok-b": "caller-b"})
@@ -404,7 +400,7 @@ class VendorQuotaAutopsyTests(unittest.TestCase):
                 store.close()
 
     def test_option_shaped_resume_rejected(self):
-        lane = LaneSpec(client="codex", service="codex", model="m1", family="f1", is_local=True, workers=2)
+        lane = LaneSpec(client="codex", service="codex", model="m1", family="f1", is_local=True, endpoint_url="http://127.0.0.1:11434", workers=2)
         with tempfile.TemporaryDirectory() as folder:
             store = RouterStore(folder + "/db.sqlite", [lane], executor=_ok_executor("sess_owned1234"), budget_cap_micros=1000000)
             try:
@@ -419,7 +415,7 @@ class VendorQuotaAutopsyTests(unittest.TestCase):
         self.assertEqual(str(ctx.exception), "blind_continue_forbidden")
 
     def test_non_shortening_holds_and_bounded_timeouts(self):
-        lane = LaneSpec(client="codex", service="codex", model="m1", family="f1", is_local=True, workers=2)
+        lane = LaneSpec(client="codex", service="codex", model="m1", family="f1", is_local=True, endpoint_url="http://127.0.0.1:11434", workers=2)
         with tempfile.TemporaryDirectory() as folder:
             store = RouterStore(folder + "/db.sqlite", [lane], executor=_ok_executor("sess_owned1234"), budget_cap_micros=1000000)
             try:
@@ -455,7 +451,7 @@ class VendorQuotaAutopsyTests(unittest.TestCase):
             return {'ok': True, 'state': 'done', 'answer': 'ok', 'error': ''}
 
         lanes = [
-            LaneSpec(client=client, service=client, model='m1', family='f1', is_local=True, workers=1)
+            LaneSpec(client=client, service=client, model='m1', family='f1', is_local=True, endpoint_url="http://127.0.0.1:11434", workers=1)
             for client in ('muse', 'codex')
         ]
         with tempfile.TemporaryDirectory() as folder:
@@ -499,7 +495,7 @@ class VendorQuotaAutopsyTests(unittest.TestCase):
     def test_settle_in_doubt_exact(self):
         def doubt(lane, prompt, timeout_s, on_spawn, on_cancel_hook=None):
             return {"ok": False, "state": "in_doubt", "answer": "", "error": "unknown", "session_id": None, "failure": None}
-        lane = LaneSpec(client="codex", service="codex", model="m1", family="f1", is_local=True, workers=2, cost_mode="metered", cost_per_call_micros=100)
+        lane = LaneSpec(client="codex", service="codex", model="m1", family="f1", is_local=True, endpoint_url="http://127.0.0.1:11434", workers=2, cost_mode="metered", cost_per_call_micros=100)
         with tempfile.TemporaryDirectory() as folder:
             store = RouterStore(folder + "/db.sqlite", [lane], executor=doubt, budget_cap_micros=1000000)
             try:

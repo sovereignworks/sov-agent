@@ -6,7 +6,7 @@ import json
 from .privacy import redact_text
 
 _RULES = (
-    ("auth_expired", "hold_auth", 1800, False, ("auth expired", "authentication expired", "not logged in", "invalid_api_key", "invalid api key", "re-authenticate", "reauthenticate", "unauthorized", "401", "403")),
+    ("auth_expired", "hold_auth", 1800, False, ("auth expired", "authentication expired", "not logged in", "invalid_api_key", "invalid api key", "re-authenticate", "reauthenticate", "unauthorized", "http 401", "http 403", "http/1.1 401", "http/2 401", "http/1.1 403", "http/2 403", "status 401", "status 403", "status_code=401", "status_code=403", "401 unauthorized", "403 forbidden")),
     ("quota_exhausted", "hold_quota", 1800, True, ("quota exceeded", "quota_exhausted", "usage limit", "resets at", "credit balance", "insufficient credit", "insufficient credits")),
     ("rate_limited", "hold_pace", 300, True, ("rate limit", "rate_limited", "too many requests", "429")),
     ("bad_prompt", "no_hold_caller_error", 0, False, ("context length", "invalid request", "prompt too long", "maximum context", "400")),

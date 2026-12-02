@@ -37,8 +37,8 @@ class LaneSpec:
             raise ValueError('invalid workers')
         if self.cost_mode not in ('subscription', 'metered', 'free'):
             raise ValueError('invalid cost_mode')
-        if self.is_local and self.endpoint_url and not is_verified_loopback_url(self.endpoint_url):
-            raise PermissionError('unverified loopback endpoint')
+        if self.is_local and not (bool(self.endpoint_url) and is_verified_loopback_url(self.endpoint_url)):
+            raise PermissionError('is_local requires verified loopback endpoint_url')
     @property
     def key(self):
         return '/'.join((self.client, self.service, self.model))
@@ -96,11 +96,14 @@ def _classify_returncode(returncode, answer, error):
     return None
 
 class RouterStore:
-    def __init__(self, db_path, lanes, *, aliases=None, budget_cap_micros=0, executor=None, max_workers=4, lease_s=120.0, privacy_floor='external_ok', auto_migrate=True, caller_policies=None):
+    def __init__(self, db_path, lanes, *, aliases=None, budget_cap_micros=0, executor=None, max_workers=4, lease_s=120.0, privacy_floor='external_ok', auto_migrate=True, caller_policies=None, in_doubt_release_s: float = 3600.0):
         if privacy_floor not in PRIVACY_ORDER or lease_s <= 0:
             raise ValueError('invalid privacy floor or lease')
         if type(budget_cap_micros) is not int or budget_cap_micros < 0:
             raise ValueError('invalid budget cap')
+        if isinstance(in_doubt_release_s, bool) or not isinstance(in_doubt_release_s, (int, float)) or not math.isfinite(in_doubt_release_s) or in_doubt_release_s <= 0:
+            raise ValueError('invalid in_doubt_release_s')
+        self.in_doubt_release_s = float(in_doubt_release_s)
         self.lanes = list(lanes)
         if len({lane.key for lane in self.lanes}) != len(self.lanes):
             raise ValueError('duplicate lane')
@@ -133,7 +136,7 @@ class RouterStore:
         self.backend = open_backend(db_path, auto_migrate=auto_migrate)
         self.db = self.backend
         with self._transaction() as cur:
-            self.backend.execute(cur, 'INSERT INTO budget (id, cap_micros, spent_micros, reserved_micros) VALUES (?, ?, 0, 0) ON CONFLICT(id) DO NOTHING', (1, budget_cap_micros))
+            self.backend.execute(cur, 'INSERT INTO budget (id, cap_micros, spent_micros, reserved_micros) VALUES (?, ?, 0, 0) ON CONFLICT(id) DO UPDATE SET cap_micros = excluded.cap_micros', (1, budget_cap_micros))
         self._load_persisted_quota()
         self.pool = ThreadPoolExecutor(max_workers=max_workers)
     @contextmanager
@@ -406,6 +409,7 @@ class RouterStore:
                 if row is None:
                     return
                 lane_key_value = row['lane_key']
+                lane = next((item for item in self.lanes if item.key == lane_key_value), None)
                 if row['state'] == 'running':
                     cost = row['cost_reserved_micros']
                     actual = cost if state == 'done' else 0
@@ -416,7 +420,6 @@ class RouterStore:
                         now_ts = time.time()
                         tier_value = row.get('privacy_tier', 'standard') if isinstance(row, dict) else 'standard'
                         self.backend.execute(cur, 'INSERT INTO sessions (session_id, caller, lane_key, privacy_tier, created_at, last_used_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET lane_key=excluded.lane_key, privacy_tier=excluded.privacy_tier, last_used_at=excluded.last_used_at WHERE sessions.caller=excluded.caller', (session_value, row['caller'], lane_key_value, tier_value or 'standard', now_ts, now_ts))
-                    lane = next((item for item in self.lanes if item.key == lane_key_value), None)
                     if failure_kind in ('auth_expired', 'rate_limited', 'quota_exhausted', 'rate_limit') and isinstance(hold_ttl_s, (int, float)) and not isinstance(hold_ttl_s, bool) and hold_ttl_s > 0 and lane is not None:
                         now_ts = time.time()
                         self.backend.execute(cur, f"INSERT INTO lane_holds (lane_key, reason, held_until, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(lane_key) DO UPDATE SET reason=excluded.reason, held_until={self._greatest('lane_holds.held_until', 'excluded.held_until')}", (lane.key, redact_text(failure_kind), now_ts + float(hold_ttl_s), now_ts))
@@ -429,6 +432,35 @@ class RouterStore:
                         backoff_ttl = ttl
             if record_backoff and service_value is not None:
                 self.quota_tracker.record_rate_limit(service_value, backoff_ttl)
+            # Quota ingestion must never roll back completion or budget settlement.
+            quota_windows = result.get('quota_windows') if isinstance(result, dict) else None
+            if isinstance(quota_windows, (list, tuple)):
+                for item in quota_windows:
+                    if isinstance(item, QuotaWindow):
+                        try:
+                            self.record_quota_window(item)
+                        except Exception:
+                            continue
+                    elif isinstance(item, dict):
+                        try:
+                            service = item.get('service', lane.service if lane is not None else None)
+                            window = item.get('window')
+                            if not isinstance(service, str) or not service.strip():
+                                continue
+                            if not isinstance(window, str) or not window.strip():
+                                continue
+                            quota_window = QuotaWindow(
+                                service=service,
+                                window=window,
+                                used=item.get('used'),
+                                limit=item['limit'],
+                                resets_at=item.get('resets_at'),
+                                observed_at=item.get('observed_at', time.time()),
+                                confidence=item.get('confidence', 'observed'),
+                            )
+                            self.record_quota_window(quota_window)
+                        except Exception:
+                            continue
         finally:
             self._set_event(call_id)
     def settle_in_doubt(self, call_id: str, *, billed_micros: int = 0) -> dict | None:
@@ -486,7 +518,7 @@ class RouterStore:
         with self._transaction() as cur:
             rows = self.backend.fetchall(cur, "SELECT * FROM runs WHERE state IN ('running', 'cancelling') AND lease_until<?", (now,))
             for row in rows:
-                changed = self.backend.execute(cur, "UPDATE runs SET state='cancelling', updated_at=? WHERE id=? AND attempt_id=? AND state IN ('running', 'cancelling') AND lease_until<?", (time.time(), row['id'], row['attempt_id'], now)).rowcount
+                changed = self.backend.execute(cur, "UPDATE runs SET state='cancelling', updated_at=? WHERE id=? AND attempt_id=? AND state IN ('running', 'cancelling') AND lease_until<?", (now, row['id'], row['attempt_id'], now)).rowcount
                 if changed:
                     claimed.append(row)
         reaped = []
@@ -504,10 +536,22 @@ class RouterStore:
                 except Exception:
                     pass
             with self._transaction() as cur:
-                self.backend.execute(cur, "UPDATE runs SET state='in_doubt', error='lease_expired', updated_at=? WHERE id=? AND attempt_id=? AND state='cancelling'", (time.time(), row['id'], row['attempt_id']))
+                self.backend.execute(cur, "UPDATE runs SET state='in_doubt', error='lease_expired', updated_at=? WHERE id=? AND attempt_id=? AND state='cancelling'", (now, row['id'], row['attempt_id']))
             self._set_event(row['id'])
             reaped.append(row['id'])
-        return reaped
+        released = []
+        cutoff = now - self.in_doubt_release_s
+        with self._transaction() as cur:
+            rows = self.backend.fetchall(cur, "SELECT id, cost_reserved_micros FROM runs WHERE state='in_doubt' AND cost_reserved_micros > 0 AND updated_at < ?", (cutoff,))
+            for row in rows:
+                reserved = row['cost_reserved_micros']
+                changed = self.backend.execute(cur, "UPDATE runs SET state='settled', cost_actual_micros=0, cost_reserved_micros=0, updated_at=? WHERE id=? AND state='in_doubt' AND cost_reserved_micros=? AND cost_reserved_micros > 0 AND updated_at < ?", (now, row['id'], reserved, cutoff)).rowcount
+                if changed:
+                    self.backend.execute(cur, f"UPDATE budget SET reserved_micros={self._greatest('0', 'reserved_micros-?')} WHERE id=1", (reserved,))
+                    released.append(row['id'])
+        for call_id in released:
+            self._set_event(call_id)
+        return reaped + released
     def capacity_snapshot(self) -> dict:
         with self._transaction() as cur:
             counts = {lane.key: {'workers': lane.workers, 'running': 0, 'held': False} for lane in self.lanes}
