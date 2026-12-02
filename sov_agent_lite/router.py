@@ -276,7 +276,7 @@ class RouterStore:
         lane = None
         while True:
             now = time.time()
-            lease_until = now + max(self.lease_s, float(timeout_s) + 30.0)
+            lease_until = now + self.lease_s
             try:
                 with self._transaction() as cur:
                     if self.closed:
@@ -337,11 +337,28 @@ class RouterStore:
                     return
             hook()
             raise RuntimeError('attempt_no_longer_running')
+        stop_hb = threading.Event()
+        heartbeat = None
+        def renew_lease():
+            interval = max(0.05, min(self.lease_s / 3.0, 15.0))
+            while not stop_hb.wait(interval):
+                try:
+                    with self._transaction() as cur:
+                        if stop_hb.is_set():
+                            return
+                        changed = self.backend.execute(cur, "UPDATE runs SET lease_until=? WHERE id=? AND attempt_id=? AND state='running'", (time.time() + self.lease_s, call_id, attempt)).rowcount
+                    if not changed:
+                        return
+                except Exception:
+                    # A failed renewal leaves the existing lease to expire.
+                    return
         try:
             with self._transaction() as cur:
                 active = self.backend.fetchone(cur, "SELECT 1 AS one FROM runs WHERE id=? AND attempt_id=? AND state='running'", (call_id, attempt))
             if active is None:
                 return
+            heartbeat = threading.Thread(target=renew_lease, daemon=True)
+            heartbeat.start()
             if self.legacy:
                 result = self.executor(lane, prompt)
             elif self._accepts_cancel_hook:
@@ -357,6 +374,10 @@ class RouterStore:
                 result = {'ok': True, 'answer': str(result)}
         except Exception as exc:
             result = {'state': 'in_doubt', 'error': str(exc)}
+        finally:
+            stop_hb.set()
+            if heartbeat is not None and heartbeat.ident is not None:
+                heartbeat.join()
         try:
             self._finish(call_id, attempt, result)
         except Exception:
@@ -462,11 +483,9 @@ class RouterStore:
     def reap_stale_runs(self, now=None) -> list[str]:
         now = time.time() if now is None else now
         claimed = []
-        with self.db.tx() as cur:
+        with self._transaction() as cur:
             rows = self.backend.fetchall(cur, "SELECT * FROM runs WHERE state IN ('running', 'cancelling') AND lease_until<?", (now,))
             for row in rows:
-                if pid_matches(row['child_pid'], row['child_start_ticks']):
-                    continue
                 changed = self.backend.execute(cur, "UPDATE runs SET state='cancelling', updated_at=? WHERE id=? AND attempt_id=? AND state IN ('running', 'cancelling') AND lease_until<?", (time.time(), row['id'], row['attempt_id'], now)).rowcount
                 if changed:
                     claimed.append(row)
@@ -484,7 +503,7 @@ class RouterStore:
                     kill_process_group(row['child_pgid'], grace_s=0.0, expected_ticks=row['child_start_ticks'])
                 except Exception:
                     pass
-            with self.db.tx() as cur:
+            with self._transaction() as cur:
                 self.backend.execute(cur, "UPDATE runs SET state='in_doubt', error='lease_expired', updated_at=? WHERE id=? AND attempt_id=? AND state='cancelling'", (time.time(), row['id'], row['attempt_id']))
             self._set_event(row['id'])
             reaped.append(row['id'])
