@@ -89,19 +89,40 @@ class TestA1Failure(unittest.TestCase):
         self.assertEqual(res["state"], "failed")
         self.assertEqual(res["answer"], "")
         self.assertIn("Unexpected server error", res["error"])
+        self.assertIsInstance(res["failure"], dict)
+        self.assertTrue(res["failure"].get("kind"))
 
     def test_exit0_structured_json_error_event_fails(self):
-        res = _run_vendor({"ok": True, "state": "done", "returncode": 0, "answer": '{"type":"error","error":{"message":"groq_auth_missing"}}\n', "error": ""})
+        res_ok = _run_vendor({"ok": True, "state": "done", "returncode": 0, "answer": '{"type":"text","part":{"text":"SOVOK123456"}}', "error": ""})
+        self.assertIs(res_ok["ok"], True)
+        self.assertEqual(res_ok["state"], "done")
+        self.assertEqual(res_ok["answer"], "SOVOK123456")
+        res = _run_vendor({"ok": True, "state": "done", "returncode": 0, "answer": '{"type": "step_start", "error": "ignore_non_error"}\n{"type": "error", "error": {"message": "groq_auth_missing"}}\n', "error": ""})
         self.assertIs(res["ok"], False)
         self.assertEqual(res["state"], "failed")
         self.assertEqual(res["answer"], "")
-        self.assertIn("groq_auth_missing", res["error"])
-
-    def test_opencode_success_still_works(self):
-        res = _run_vendor({"ok": True, "state": "done", "returncode": 0, "answer": '{"type":"text","part":{"text":"SOVOK123456"}}', "error": ""})
-        self.assertIs(res["ok"], True)
-        self.assertEqual(res["state"], "done")
-        self.assertEqual(res["answer"], "SOVOK123456")
+        self.assertEqual(res["error"], "groq_auth_missing")
+        self.assertIsInstance(res["failure"], dict)
+        self.assertTrue(res["failure"].get("kind"))
+        res_top = _run_vendor({"ok": True, "state": "done", "returncode": 0, "answer": '{"type": "error", "message": "top_level_err_msg"}\n', "error": ""})
+        self.assertIs(res_top["ok"], False)
+        self.assertEqual(res_top["state"], "failed")
+        self.assertEqual(res_top["answer"], "")
+        self.assertEqual(res_top["error"], "top_level_err_msg")
+        self.assertIsInstance(res_top["failure"], dict)
+        self.assertTrue(res_top["failure"].get("kind"))
+        res_nested = _run_vendor({"ok": True, "state": "done", "returncode": 0, "answer": '{"type": "error", "error": {"message": "nested_err_msg"}}\n', "error": ""})
+        self.assertIs(res_nested["ok"], False)
+        self.assertEqual(res_nested["state"], "failed")
+        self.assertEqual(res_nested["answer"], "")
+        self.assertEqual(res_nested["error"], "nested_err_msg")
+        self.assertIsInstance(res_nested["failure"], dict)
+        self.assertTrue(res_nested["failure"].get("kind"))
+        res_detail = _run_vendor({"ok": True, "state": "done", "returncode": 0, "answer": '{"type": "error", "error": {"detail": "deep_detail_err"}}\n', "error": ""})
+        self.assertIs(res_detail["ok"], False)
+        self.assertEqual(res_detail["state"], "failed")
+        self.assertEqual(res_detail["answer"], "")
+        self.assertEqual(res_detail["error"], "deep_detail_err")
 
 
 class TestA1Sandbox(unittest.TestCase):
@@ -174,8 +195,9 @@ class TestA2Migration(unittest.TestCase):
                 finally:
                     check.close()
                 self.assertIn("family", cols)
+                lane_key = store.lanes[0].key
                 now = time.time()
-                values = {"id": "call-mig-1", "caller": "caller1", "idempotency_key": None, "request_hash": "h1", "lane_key": "lane1", "family": "meta", "state": "done", "attempt_id": "att1", "lease_until": 0.0, "child_pid": None, "child_pgid": None, "child_start_ticks": None, "cost_micros": 0, "cost_reserved_micros": 0, "cost_actual_micros": 0, "answer": "ok", "error": "", "session_id": None, "failure_kind": None, "privacy_tier": "standard", "created_at": now, "updated_at": now}
+                values = {"id": "call-mig-1", "caller": "caller1", "idempotency_key": None, "request_hash": "h1", "lane_key": lane_key, "family": "meta", "state": "done", "attempt_id": "att1", "lease_until": 0.0, "child_pid": None, "child_pgid": None, "child_start_ticks": None, "cost_micros": 0, "cost_reserved_micros": 0, "cost_actual_micros": 0, "answer": "ok", "error": "", "session_id": None, "failure_kind": None, "privacy_tier": "standard", "created_at": now, "updated_at": now}
                 names = [row[1] for row in info if row[1] in values]
                 ins = sqlite3.connect(str(db_path))
                 try:
@@ -186,6 +208,16 @@ class TestA2Migration(unittest.TestCase):
                 row = store.get_run("call-mig-1", caller="caller1")
                 self.assertIsNotNone(row)
                 self.assertEqual(row["family"], "meta")
+                expected_family = "meta"
+                upd = sqlite3.connect(str(db_path))
+                try:
+                    upd.execute("UPDATE runs SET family = NULL WHERE id = ?", ("call-mig-1",))
+                    upd.commit()
+                finally:
+                    upd.close()
+                row = store.get_run("call-mig-1", caller="caller1")
+                self.assertIsNotNone(row)
+                self.assertEqual(row["family"], expected_family)
             finally:
                 store.close()
             mig = Path(__file__).resolve().parents[1] / "migrations" / "0002_add_run_family.sql"
@@ -217,9 +249,9 @@ class TestA2LiveServe(unittest.TestCase):
             cmd = [sys.executable, "-m", "sov_agent_lite.cli", "serve", "--db", db_path, "--config", str(config_path), "--tokens-file", str(tokens_path), "--host", "127.0.0.1", "--port", str(port)]
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             post_status = None
-            post_data = {}
+            post_body = {}
             get_status = None
-            get_data = {}
+            get_body = {}
             call_id = None
             try:
                 connected = False
@@ -233,30 +265,54 @@ class TestA2LiveServe(unittest.TestCase):
                     if not connected:
                         time.sleep(0.1)
                 self.assertTrue(connected)
+                expected_family = "meta"
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
                 try:
                     body = json.dumps({"prompt": "hi", "input_tiers": ["external_ok"], "wait_s": 5})
                     conn.request("POST", "/v1/calls", body=body, headers={"Authorization": AUTH, "Content-Type": "application/json"})
                     resp = conn.getresponse()
                     post_status = resp.status
-                    post_data = json.loads(resp.read().decode("utf-8") or "{}")
+                    post_body = json.loads(resp.read().decode("utf-8") or "{}")
                 finally:
                     conn.close()
                 self.assertEqual(post_status, 200)
-                self.assertEqual(_find(post_data, ("state", "status")), "done")
-                self.assertEqual(_find(post_data, ("family",)), "meta")
-                call_id = _find(post_data, ("id", "call_id", "run_id"))
+                self.assertEqual(_find(post_body, ("state", "status")), "done")
+                self.assertEqual(post_body.get("family"), expected_family)
+                call_id = _find(post_body, ("id", "call_id", "run_id"))
                 self.assertIsNotNone(call_id)
                 conn2 = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
                 try:
                     conn2.request("GET", "/v1/calls/" + str(call_id), headers={"Authorization": AUTH})
                     resp2 = conn2.getresponse()
                     get_status = resp2.status
-                    get_data = json.loads(resp2.read().decode("utf-8") or "{}")
+                    get_body = json.loads(resp2.read().decode("utf-8") or "{}")
                 finally:
                     conn2.close()
                 self.assertEqual(get_status, 200)
-                self.assertEqual(_find(get_data, ("family",)), "meta")
+                self.assertEqual(get_body.get("family"), expected_family)
+                db_check = sqlite3.connect(db_path)
+                try:
+                    db_row = db_check.execute("SELECT family FROM runs WHERE id = ?", (str(call_id),)).fetchone()
+                finally:
+                    db_check.close()
+                self.assertIsNotNone(db_row)
+                self.assertEqual(db_row[0], expected_family)
+                upd = sqlite3.connect(db_path)
+                try:
+                    upd.execute("UPDATE runs SET family = NULL WHERE id = ?", (str(call_id),))
+                    upd.commit()
+                finally:
+                    upd.close()
+                conn3 = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                try:
+                    conn3.request("GET", "/v1/calls/" + str(call_id), headers={"Authorization": AUTH})
+                    resp3 = conn3.getresponse()
+                    get_status = resp3.status
+                    get_body = json.loads(resp3.read().decode("utf-8") or "{}")
+                finally:
+                    conn3.close()
+                self.assertEqual(get_status, 200)
+                self.assertEqual(get_body.get("family"), expected_family)
             finally:
                 if proc.poll() is None:
                     proc.terminate()
