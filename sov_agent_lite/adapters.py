@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 import urllib.request
+import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 from .privacy import is_verified_loopback_url, redact_text, scrubbed_env
@@ -36,22 +37,66 @@ def pid_matches(pid: int | None, expected_ticks: str | None = None) -> bool:
     return True
 
 
-def kill_process_group(pgid: int | None, grace_s: float = 1.0, expected_ticks: str | None = None) -> None:
+def kill_process_group(pgid: int | None, grace_s: float = 1.0, expected_ticks: str | None = None, *, force_group: bool = False) -> None:
     if pgid is None or pgid <= 0:
         return
-    if expected_ticks is not None and not pid_matches(pgid, expected_ticks):
-        return
+    if expected_ticks is not None and not force_group:
+        current_ticks = read_proc_start_ticks(pgid)
+        if current_ticks is not None and current_ticks != expected_ticks:
+            return
+        # A missing leader may leave descendants in the original process group.
     try:
         os.kill(-pgid, signal.SIGTERM)
     except ProcessLookupError:
-        return
+        if not force_group:
+            return
     time.sleep(max(0.0, grace_s))
-    if not pid_matches(pgid, expected_ticks):
-        return
+    # The leader may have exited while descendants still occupy this group.
     try:
         os.kill(-pgid, signal.SIGKILL)
     except ProcessLookupError:
         pass
+
+
+def _attach_call_cgroup(pid):
+    root_value = os.environ.get('SOV_AGENT_CGROUP_ROOT')
+    if not root_value or not sys.platform.startswith('linux'):
+        return None
+    group = None
+    try:
+        root = Path(root_value)
+        if not (root / 'cgroup.controllers').is_file() or not os.access(root, os.W_OK | os.X_OK):
+            return None
+        candidate = root / f'sov-call-{uuid.uuid4().hex}'
+        candidate.mkdir()
+        group = candidate
+        (group / 'cgroup.procs').write_text(str(pid), encoding='ascii')
+        return group
+    except OSError:
+        if group is not None:
+            _cleanup_call_cgroup(group)
+        return None
+
+
+def _cleanup_call_cgroup(group):
+    if group is None:
+        return
+    try:
+        kill_file = group / 'cgroup.kill'
+        if kill_file.exists():
+            kill_file.write_text('1', encoding='ascii')
+    except OSError:
+        pass
+    # cgroup.kill can return before the last killed task has left the cgroup.
+    for attempt in range(11):
+        try:
+            group.rmdir()
+            return
+        except FileNotFoundError:
+            return
+        except OSError:
+            if attempt < 10:
+                time.sleep(0.01)
 
 
 def _result(ok, state, answer='', error='', returncode=None):
@@ -71,7 +116,10 @@ def _drain(pipe, output, remaining, lock, truncated=None):
     except (OSError, ValueError):
         pass
     finally:
-        pipe.close()
+        try:
+            pipe.close()
+        except OSError:
+            pass
 
 
 def _feed(pipe, prompt):
@@ -95,9 +143,12 @@ def run_subprocess_adapter(argv, prompt, *, timeout_s=60.0, max_output_bytes=Non
     deadline = time.monotonic() + timeout_s
     proc = None
     ticks = None
+    cgroup = None
+    started_threads = []
     try:
         proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False, start_new_session=True, env=scrubbed_env(extra_env), cwd=cwd, bufsize=0)
         ticks = read_proc_start_ticks(proc.pid)
+        cgroup = _attach_call_cgroup(proc.pid)
         if on_spawn is not None:
             on_spawn(proc.pid, proc.pid, ticks)
         outputs = [bytearray(), bytearray()]
@@ -108,7 +159,10 @@ def run_subprocess_adapter(argv, prompt, *, timeout_s=60.0, max_output_bytes=Non
         threads.append(threading.Thread(target=_feed, args=(proc.stdin, prompt), daemon=True))
         for thread in threads:
             thread.start()
+            started_threads.append(thread)
         proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+        _cleanup_call_cgroup(cgroup)
+        cgroup = None
         for thread in threads:
             thread.join(max(0.0, deadline - time.monotonic()))
         if any(thread.is_alive() for thread in threads):
@@ -118,17 +172,31 @@ def run_subprocess_adapter(argv, prompt, *, timeout_s=60.0, max_output_bytes=Non
             return _result(False, 'failed', answer='', error='output_truncated', returncode=proc.returncode)
         return _result(proc.returncode == 0, 'done' if proc.returncode == 0 else 'failed', answer, error, returncode=proc.returncode)
     except subprocess.TimeoutExpired:
-        kill_process_group(proc.pid, expected_ticks=ticks)
-        proc.wait()
+        if proc is not None:
+            kill_process_group(proc.pid, grace_s=0.1, expected_ticks=ticks, force_group=True)
+            _cleanup_call_cgroup(cgroup)
+            cgroup = None
+            proc.wait()
         return _result(False, 'in_doubt', error='timeout')
     except Exception as exc:
         if proc is not None:
-            kill_process_group(proc.pid, expected_ticks=ticks)
+            kill_process_group(proc.pid, grace_s=0.1, expected_ticks=ticks, force_group=True)
+            _cleanup_call_cgroup(cgroup)
+            cgroup = None
             proc.wait()
-            for pipe in (proc.stdin, proc.stdout, proc.stderr):
-                if pipe is not None and not pipe.closed:
-                    pipe.close()
         return _result(False, 'failed', error=str(exc))
+    finally:
+        _cleanup_call_cgroup(cgroup)
+        cleanup_deadline = time.monotonic() + 1.0
+        for thread in started_threads:
+            thread.join(max(0.0, cleanup_deadline - time.monotonic()))
+        if proc is not None:
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
 
 
 class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
