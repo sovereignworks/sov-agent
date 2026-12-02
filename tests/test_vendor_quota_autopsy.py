@@ -1,8 +1,10 @@
+import concurrent.futures
 import http.client
 import json
 import math
 import os
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -92,10 +94,10 @@ class VendorQuotaAutopsyTests(unittest.TestCase):
     def test_vendor_argv_and_extraction(self):
         sid = "sess_abc12345"
         muse_flags = ["--approval-mode", "never", "--approval-judge", "off", "--user-input-auto-resolve", "--no-foreign-personal-context", "--disable-write", "--disable-shell"]
-        agy_settings = ['--settings', '{"permissions":{"allow":["command(*)"],"deny":["write_file(*)"]}}']
+        agy_settings = ['--settings', '{"permissions":{"allow":[],"deny":["write_file(*)","command(*)"]}}']
         agy_base = ["agy", "--add-dir", ".", "--mode", "plan", "--disable-slash-commands", "--input-format", "stream-json", "--output-format", "stream-json", "--model", "m1"]
         cases = [
-            ("codex", ["codex", "exec", "--json", "--color", "never", "--skip-git-repo-check", "--sandbox", "read-only", "--model", "m1", "-"], ["codex", "exec", "resume", "--json", "--skip-git-repo-check", "--model", "m1", sid, "-"]),
+            ("codex", ["codex", "exec", "--json", "--color", "never", "--skip-git-repo-check", "--sandbox", "read-only", "--model", "m1", "-"], ["codex", "exec", "resume", "--json", "--skip-git-repo-check", "--sandbox", "read-only", "--model", "m1", sid, "-"]),
             ("agy", agy_base + agy_settings, agy_base + ["--conversation", sid] + agy_settings),
             ("muse", ["muse", "exec", "--json", "--model", "m1"] + muse_flags, ["muse", "exec", "--json", "--model", "m1"] + muse_flags + ["--session-id", sid]),
             ("grok", ["grok", "--output-format", "streaming-json", "--model", "m1"], ["grok", "--output-format", "streaming-json", "--model", "m1", "--resume", sid]),
@@ -228,15 +230,22 @@ class VendorQuotaAutopsyTests(unittest.TestCase):
                 self.assertEqual(extract_session_and_answer("muse", "\n".join(map(json.dumps, events))), (sid, "fallback"))
         self.assertEqual(extract_session_and_answer("muse", '{"result":"intermediate"}\n{"payload_type":"run.terminal.completed","payload":{"text":""}}'), (None, ""))
 
-    def test_vendor_prompt_transport_and_cleanup(self):
+    @patch("shutil.which", return_value=sys.executable)
+    def test_vendor_prompt_transport_and_cleanup(self, _mock_which):
         prompt = "Remember this exact test prompt."
         for client in ("codex", "claude", "agy", "muse", "grok", "grok-build", "opencode"):
             paths = []
             workspaces = []
 
             def fake(argv, stdin_prompt, *, timeout_s, on_spawn, cwd, **kwargs):
-                self.assertNotIn(prompt, ' '.join(argv))
-                for arg in argv:
+                self.assertEqual(argv[0], sys.executable)
+                self.assertIn("--unshare-pid", argv)
+                self.assertIn("--die-with-parent", argv)
+                self.assertIn("--", argv)
+                inner_argv = argv[argv.index("--") + 1:]
+                self.assertTrue(inner_argv)
+                self.assertNotIn(prompt, ' '.join(inner_argv))
+                for arg in inner_argv:
                     self.assertNotIn(prompt, arg)
                 self.assertEqual(timeout_s, 60.0)
                 if client in ("codex", "claude", "opencode"):
@@ -252,15 +261,15 @@ class VendorQuotaAutopsyTests(unittest.TestCase):
                         self.assertEqual(content, [{'type': 'text', 'text': prompt}])
                     else:
                         self.assertEqual(content, prompt)
-                    self.assertEqual(argv[argv.index('--input-format') + 1], 'stream-json')
-                    self.assertEqual(argv[argv.index('--output-format') + 1], 'stream-json')
-                    self.assertEqual(argv[argv.index('--add-dir') + 1], cwd)
-                    settings = json.loads(argv[argv.index('--settings') + 1])
-                    self.assertEqual(settings, {'permissions': {'allow': ['command(*)'], 'deny': ['write_file(*)']}})
+                    self.assertEqual(inner_argv[inner_argv.index('--input-format') + 1], 'stream-json')
+                    self.assertEqual(inner_argv[inner_argv.index('--output-format') + 1], 'stream-json')
+                    self.assertEqual(inner_argv[inner_argv.index('--add-dir') + 1], cwd)
+                    settings = json.loads(inner_argv[inner_argv.index('--settings') + 1])
+                    self.assertEqual(settings, {'permissions': {'allow': [], 'deny': ['write_file(*)', 'command(*)']}})
                 else:
                     self.assertEqual(stdin_prompt, '')
                 if client in ("muse", "grok", "grok-build"):
-                    path = argv[argv.index("--prompt-file") + 1]
+                    path = inner_argv[inner_argv.index("--prompt-file") + 1]
                     paths.append(path)
                     self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
                     with open(path, encoding="utf-8") as stream:
@@ -269,12 +278,12 @@ class VendorQuotaAutopsyTests(unittest.TestCase):
                     self.assertTrue(os.path.isdir(cwd))
                     workspaces.append(cwd)
                 if client == "muse":
-                    self.assertEqual(argv[argv.index("--workspace") + 1], cwd)
-                    self.assertNotIn("--no-session-log", argv)
+                    self.assertEqual(inner_argv[inner_argv.index("--workspace") + 1], cwd)
+                    self.assertNotIn("--no-session-log", inner_argv)
                 if client == 'codex':
-                    self.assertEqual(argv[argv.index('--sandbox') + 1], 'read-only')
+                    self.assertEqual(inner_argv[inner_argv.index('--sandbox') + 1], 'read-only')
                 if client == 'claude':
-                    self.assertEqual(argv[argv.index('--permission-mode') + 1], 'plan')
+                    self.assertEqual(inner_argv[inner_argv.index('--permission-mode') + 1], 'plan')
                 return {"ok": True, "state": "done", "answer": '{"result":"ok"}', "error": ""}
 
             with self.subTest(client=client), patch("sov_agent_lite.vendor_adapters.run_subprocess_adapter", side_effect=fake) as runner:
@@ -286,8 +295,11 @@ class VendorQuotaAutopsyTests(unittest.TestCase):
             paths = []
 
             def broken(argv, stdin_prompt, **kwargs):
-                self.assertNotIn(prompt, ' '.join(argv))
-                paths.append(argv[argv.index("--prompt-file") + 1])
+                self.assertEqual(argv[0], sys.executable)
+                self.assertIn("--", argv)
+                inner_argv = argv[argv.index("--") + 1:]
+                self.assertNotIn(prompt, ' '.join(inner_argv))
+                paths.append(inner_argv[inner_argv.index("--prompt-file") + 1])
                 raise RuntimeError("test launch failure")
 
             with patch("sov_agent_lite.vendor_adapters.run_subprocess_adapter", side_effect=broken):
@@ -433,8 +445,6 @@ class VendorQuotaAutopsyTests(unittest.TestCase):
         queue_entered = threading.Event()
         queue_done = threading.Event()
         seen = []
-        results = []
-        errors = []
 
         def executor(lane, prompt, timeout_s, on_spawn, on_cancel_hook=None, resume_session_id=None):
             seen.append((lane.client, prompt))
@@ -451,7 +461,6 @@ class VendorQuotaAutopsyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             store = RouterStore(folder + '/db.sqlite', lanes, executor=executor,
                                 caller_policies={'reader': {'allowed_clients': ['muse']}})
-            waiter = None
             try:
                 with self.assertRaises(PermissionError):
                     store.submit_call('reader', 'forbidden', select={'client': 'codex'}, wait_s=1.0)
@@ -463,32 +472,28 @@ class VendorQuotaAutopsyTests(unittest.TestCase):
                 def submit_waiting():
                     queue_entered.set()
                     try:
-                        results.append(store.submit_call('reader', 'queued', select={'client': 'muse'}, wait_s=5.0))
-                    except Exception as exc:
-                        errors.append(exc)
+                        return store.submit_call('reader', 'queued', select={'client': 'muse'}, wait_s=5.0)
                     finally:
                         queue_done.set()
 
-                waiter = threading.Thread(target=submit_waiting, daemon=True)
-                waiter.start()
-                self.assertTrue(queue_entered.wait(2))
-                self.assertFalse(queue_done.wait(0.2), 'An occupied worker must queue a waiting call')
-                self.assertEqual(seen, [('muse', 'occupied')])
-                release.set()
-                self.assertTrue(queue_done.wait(6))
-                waiter.join(2)
-                self.assertFalse(waiter.is_alive())
-                self.assertEqual(errors, [])
-                self.assertEqual(len(results), 1)
-                status, queued = results[0]
-                self.assertEqual((status, queued['state']), (200, 'done'))
-                self.assertNotEqual(queued['id'], occupied['id'])
-                self.assertEqual(store.get_run(occupied['id'], caller='reader')['state'], 'done')
-                self.assertEqual(seen, [('muse', 'occupied'), ('muse', 'queued')])
+                thread_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+                try:
+                    future = thread_pool.submit(submit_waiting)
+                    self.assertTrue(queue_entered.wait(2))
+                    self.assertFalse(queue_done.wait(0.2), 'An occupied worker must queue a waiting call')
+                    self.assertEqual(seen, [('muse', 'occupied')])
+                    release.set()
+                    self.assertTrue(queue_done.wait(6))
+                    status, queued = future.result(timeout=6)
+                    self.assertEqual((status, queued['state']), (200, 'done'))
+                    self.assertNotEqual(queued['id'], occupied['id'])
+                    self.assertEqual(store.get_run(occupied['id'], caller='reader')['state'], 'done')
+                    self.assertEqual(seen, [('muse', 'occupied'), ('muse', 'queued')])
+                finally:
+                    release.set()
+                    thread_pool.shutdown(wait=False, cancel_futures=True)
             finally:
                 release.set()
-                if waiter is not None:
-                    waiter.join(6)
                 store.close()
 
     def test_settle_in_doubt_exact(self):
