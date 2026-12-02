@@ -8,6 +8,8 @@ from pathlib import Path
 
 from .db_backend import migrate_pg
 from .doctor import run_doctor
+# The supplied rate_limits.py names the limit dataclass CallerLimit.
+from .rate_limits import CallerLimit as CallerRateLimit, CallerRateLimiter
 from .router import LaneSpec, RouterStore
 from .secrets_loader import load_secret_file
 
@@ -28,6 +30,32 @@ def _load_config(path):
     lanes = [LaneSpec(**item) if isinstance(item, dict) else item
              for item in data.get('lanes', [])]
     return lanes, dict(data.get('aliases', {})), data
+
+
+def _rate_limiter_from_config(data):
+    if 'rate_limits' not in data or data['rate_limits'] is None:
+        return None
+    raw = data['rate_limits']
+    if not isinstance(raw, dict):
+        raise ValueError('invalid rate_limits')
+    limits = {}
+    try:
+        for caller, entry in raw.items():
+            if not isinstance(caller, str) or not isinstance(entry, dict):
+                raise ValueError('invalid rate_limits')
+            if 'rpm' in entry or 'max_in_flight' in entry:
+                if set(entry) != {'rpm', 'max_in_flight'}:
+                    raise ValueError('invalid rate_limits')
+                limit = CallerRateLimit(
+                    max_calls_per_window=entry['rpm'], window_s=60.0,
+                    max_concurrent=entry['max_in_flight'])
+            else:
+                limit = CallerRateLimit(**entry)
+            limits[caller] = limit
+        # An empty mapping intentionally denies every caller.
+        return CallerRateLimiter(limits)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError('invalid rate_limits') from None
 
 
 def _tokens(raw):
@@ -83,6 +111,8 @@ def _serve(args, tokens):
     interval = args.reap_interval_s
     if not 0 < interval < float('inf'):
         raise ValueError('invalid reap interval')
+    _, _, data = _load_config(args.config)
+    rate_limiter = _rate_limiter_from_config(data)
     store = _store(args.db, args.config)
     server = None
     stop = threading.Event()
@@ -90,7 +120,8 @@ def _serve(args, tokens):
     previous = {}
     try:
         server = create_server(store, tokens, host=args.host, port=args.port,
-                               allow_non_loopback=args.allow_non_loopback)
+                               allow_non_loopback=args.allow_non_loopback,
+                               rate_limiter=rate_limiter)
         def reaper():
             while not stop.wait(interval):
                 try:

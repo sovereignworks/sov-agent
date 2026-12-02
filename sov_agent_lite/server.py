@@ -10,6 +10,7 @@ from . import __version__
 from .doctor import run_doctor
 from .metrics import CONTENT_TYPE as METRICS_CONTENT_TYPE, render_prometheus_metrics
 from .privacy import PRIVACY_ORDER, effective_privacy_tier
+from .rate_limits import CallerRateLimiter, RateLimitExceeded
 from .router import RouterStore
 
 
@@ -83,7 +84,9 @@ def _submit(store, caller, data):
     return store.submit_call(caller, resume_session_id=resume, **body)
 
 
-def create_server(store: RouterStore, tokens: dict[str, str], host: str = '127.0.0.1', port: int = 0, *, allow_non_loopback: bool = False, max_body_bytes: int = 2 * 1024 * 1024) -> ThreadingHTTPServer:
+def create_server(store: RouterStore, tokens: dict[str, str], host: str = '127.0.0.1', port: int = 0, *, allow_non_loopback: bool = False, max_body_bytes: int = 2 * 1024 * 1024, rate_limiter: CallerRateLimiter | None = None) -> ThreadingHTTPServer:
+    if rate_limiter is not None and not isinstance(rate_limiter, CallerRateLimiter):
+        raise TypeError('invalid rate_limiter')
     if host not in ('127.0.0.1', 'localhost', '::1') and not (allow_non_loopback and bool(tokens)):
         raise ValueError('non_loopback_bind_refused')
     if type(max_body_bytes) is not int or max_body_bytes < 0:
@@ -148,6 +151,9 @@ def create_server(store: RouterStore, tokens: dict[str, str], host: str = '127.0
                 aliases = parse_qs(parsed.query).get('alias', [])
                 return 200, run_doctor(store, aliases=aliases)
             if method == 'POST' and path == '/v1/calls':
+                if rate_limiter is not None:
+                    with rate_limiter.acquire(caller):
+                        return _submit(store, caller, _body(self, max_body_bytes))
                 return _submit(store, caller, _body(self, max_body_bytes))
             if path.startswith('/v1/calls/') and method in ('GET', 'DELETE'):
                 cid = path[len('/v1/calls/'):]
@@ -160,6 +166,7 @@ def create_server(store: RouterStore, tokens: dict[str, str], host: str = '127.0
             self.close_connection = True
             self.connection.settimeout(5.0)
             content_type = 'application/json'
+            retry_after = None
             try:
                 if self.headers.get_all('Transfer-Encoding'):
                     raise _HTTPError(400, 'transfer_encoding_not_supported')
@@ -174,6 +181,16 @@ def create_server(store: RouterStore, tokens: dict[str, str], host: str = '127.0
                 else:
                     status, result = response
                     payload = json.dumps(result).encode('utf-8')
+            except RateLimitExceeded as exc:
+                content_type = 'application/json'
+                result = {'ok': False, 'error': exc.reason}
+                if exc.reason in ('caller_not_configured', 'unconfigured', 'caller_limit_not_configured'):
+                    status = 403
+                else:
+                    status = 429
+                    result['retry_after_s'] = exc.retry_after_s
+                    retry_after = str(max(1, math.ceil(exc.retry_after_s)))
+                payload = json.dumps(result).encode('utf-8')
             except Exception as exc:
                 content_type = 'application/json'
                 status, error = 500, 'internal_error'
@@ -181,6 +198,9 @@ def create_server(store: RouterStore, tokens: dict[str, str], host: str = '127.0
                     status, error = exc.status, exc.error
                 elif isinstance(exc, PermissionError):
                     status, error = 403, 'forbidden'
+                    # The supplied limiter uses PermissionError for this case.
+                    if str(exc) == 'caller_limit_not_configured':
+                        error = 'caller_limit_not_configured'
                 elif isinstance(exc, LookupError):
                     status, error = 503, 'unavailable'
                 elif isinstance(exc, ValueError):
@@ -195,6 +215,8 @@ def create_server(store: RouterStore, tokens: dict[str, str], host: str = '127.0
                 self.send_header('Content-Type', content_type)
                 self.send_header('Content-Length', str(len(payload)))
                 self.send_header('Connection', 'close')
+                if retry_after is not None:
+                    self.send_header('Retry-After', retry_after)
                 self.end_headers()
                 self.wfile.write(payload)
             except OSError:
