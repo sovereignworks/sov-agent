@@ -149,6 +149,7 @@ class CatalogLane:
         values["client"] = self.name
         values["family"] = (self.metadata or {}).get("family", self.service or self.name)
         values["endpoint_url"] = self.endpoint_url or ""
+        values["model"] = self.model or ""
         values["cost_mode"] = (
             "metered" if self.cost_mode == "metered"
             else ("free" if self.is_local else "subscription")

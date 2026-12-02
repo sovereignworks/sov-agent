@@ -6,6 +6,7 @@ import sys
 import threading
 from pathlib import Path
 
+from .catalog import load_catalog, parse_catalog
 from .db_backend import migrate_pg
 from .doctor import run_doctor
 from .router import LaneSpec, RouterStore
@@ -19,12 +20,28 @@ class _SafeArgumentParser(argparse.ArgumentParser):
         self.exit(2, f'{self.prog}: error: invalid arguments; use --help\n')
 
 
-def _load_config(path):
+def _catalog_values(catalog):
+    lanes = [lane.to_lane_spec() for lane in catalog.lanes if lane.enabled]
+    data = {'aliases': catalog.aliases,
+            'budget_cap_micros': catalog.budget_cap_micros,
+            'caller_policies': catalog.caller_policies}
+    return lanes, catalog.aliases, data
+
+
+def _load_config(path, *, allow_stub=False, allow_metered=False,
+                 allowed_house_hosts=()):
     if not path:
         return [], {}, {}
+    options = dict(allow_stub=allow_stub, allow_metered=allow_metered,
+                   allowed_house_hosts=allowed_house_hosts)
+    if Path(path).suffix.lower() == '.toml':
+        return _catalog_values(load_catalog(path, **options))
     data = json.loads(Path(path).read_text(encoding='utf-8'))
     if not isinstance(data, dict):
         raise ValueError('invalid config')
+    if any(isinstance(item, dict) and 'adapter_kind' in item
+           for item in data.get('lanes', [])):
+        return _catalog_values(load_catalog(path, **options))
     lanes = [LaneSpec(**item) if isinstance(item, dict) else item
              for item in data.get('lanes', [])]
     return lanes, dict(data.get('aliases', {})), data
@@ -51,8 +68,18 @@ def _tokens(raw):
     return tokens
 
 
-def _store(db, config=None):
-    lanes, aliases, data = _load_config(config)
+def _store(db, config=None, *, catalog=None, allowed_house_hosts=(),
+           allow_metered=False, allow_stub=False):
+    if config is not None and catalog is not None:
+        raise ValueError('choose --config or --catalog')
+    options = dict(allow_stub=allow_stub, allow_metered=allow_metered,
+                   allowed_house_hosts=allowed_house_hosts)
+    if catalog is not None:
+        lanes, aliases, data = _catalog_values(load_catalog(catalog, **options))
+    elif allow_stub or allow_metered or allowed_house_hosts:
+        lanes, aliases, data = _load_config(config, **options)
+    else:
+        lanes, aliases, data = _load_config(config)
     kwargs = {}
     if isinstance(data.get('aliases'), dict):
         kwargs['aliases'] = aliases
@@ -63,6 +90,20 @@ def _store(db, config=None):
     if isinstance(data.get('caller_policies'), dict):
         kwargs['caller_policies'] = data['caller_policies']
     return RouterStore(db, lanes, **kwargs)
+
+
+def _catalog_options(args):
+    options = {}
+    catalog = getattr(args, 'catalog', None)
+    if catalog is not None:
+        options['catalog'] = catalog
+    hosts = getattr(args, 'allowed_house_host', ())
+    if hosts:
+        options['allowed_house_hosts'] = hosts
+    for name in ('allow_metered', 'allow_stub'):
+        if getattr(args, name, False):
+            options[name] = True
+    return options
 
 
 def _database(args):
@@ -83,7 +124,7 @@ def _serve(args, tokens):
     interval = args.reap_interval_s
     if not 0 < interval < float('inf'):
         raise ValueError('invalid reap interval')
-    store = _store(args.db, args.config)
+    store = _store(args.db, args.config, **_catalog_options(args))
     server = None
     stop = threading.Event()
     thread = None
@@ -132,7 +173,7 @@ def _execute(args, tokens):
             return 0
         if args.command == 'serve':
             return _serve(args, tokens)
-        store = _store(args.db, args.config)
+        store = _store(args.db, args.config, **_catalog_options(args))
         try:
             if args.command == 'doctor':
                 result = run_doctor(store, fix=args.fix)
@@ -162,7 +203,11 @@ def main(argv=None) -> int:
         p = sub.add_parser(command, allow_abbrev=False)
         p.add_argument('--db')
         p.add_argument('--dsn-file')
-        p.add_argument('--config', required=command == 'serve')
+        p.add_argument('--config')
+        p.add_argument('--catalog')
+        p.add_argument('--allowed-house-host', action='append', default=[])
+        p.add_argument('--allow-metered', action='store_true', default=False)
+        p.add_argument('--allow-stub', action='store_true', default=False)
         if command == 'doctor':
             p.add_argument('--fix', action='store_true')
             p.add_argument('--json', action='store_true')
@@ -183,7 +228,11 @@ def main(argv=None) -> int:
             args.dsn = load_secret_file('SOV_AGENT_DSN',
                                         file_path=args.dsn_file, required=True)
         else:
+            if args.config is not None and args.catalog is not None:
+                raise ValueError('choose --config or --catalog')
             if args.command == 'serve':
+                if args.config is None and args.catalog is None:
+                    parser.error('serve requires --config or --catalog')
                 if args.tokens_env is not None:
                     raise ValueError('tokens_env_forbidden: pass --tokens-file, '
                                      'SOV_AGENT_TOKENS_FILE, or CREDENTIALS_DIRECTORY')
