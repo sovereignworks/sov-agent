@@ -93,17 +93,6 @@ def _start_server(lane_specs):
     return server
 
 
-def _run_smoke(url, token, out, extra):
-    cmd = [sys.executable, str(SMOKE), '--url', url, '--token-file',
-           str(token), '--out', str(out), '--timeout-s', '30'] + list(extra)
-    env = dict(os.environ)
-    env['PYTHONPATH'] = str(ROOT)
-    env.pop('SOV_AGENT_SMOKE_TOKEN', None)
-    run = subprocess.run(cmd, capture_output=True, text=True, timeout=120, env=env)
-    report = json.loads(Path(out).read_text(encoding='utf-8'))
-    return run, report
-
-
 class LiveSmokeScriptAttackTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -127,10 +116,22 @@ class LiveSmokeScriptAttackTests(unittest.TestCase):
         self.addCleanup(Path(handle.name).unlink, missing_ok=True)
         return Path(handle.name)
 
+    def _run_smoke(self, url, token, out, extra):
+        self.assertTrue(SMOKE.is_file(), f"missing live smoke script: {SMOKE}")
+        cmd = [sys.executable, str(SMOKE), '--url', url, '--token-file',
+               str(token), '--out', str(out), '--timeout-s', '30'] + list(extra)
+        env = dict(os.environ)
+        env['PYTHONPATH'] = str(ROOT)
+        env.pop('SOV_AGENT_SMOKE_TOKEN', None)
+        run = subprocess.run(cmd, capture_output=True, text=True, timeout=120, env=env)
+        self.assertTrue(Path(out).is_file() and Path(out).stat().st_size > 0, f"smoke script did not write report: {run.stderr}")
+        report = json.loads(Path(out).read_text(encoding='utf-8'))
+        return run, report
+
     def test_passing_lane_baseline_and_redacted_report(self):
         self.assertTrue(self.server['ready'])
         out = self._out()
-        run, report = _run_smoke(self.server['url'], self.server['token'],
+        run, report = self._run_smoke(self.server['url'], self.server['token'],
                                  out, ['--no-require-family'])
         self.assertEqual(run.returncode, 0)
         self.assertTrue(report['ok'])
@@ -154,7 +155,7 @@ class LiveSmokeScriptAttackTests(unittest.TestCase):
     def test_metered_lane_skipped_by_default(self):
         self.assertTrue(self.server['ready'])
         out = self._out()
-        run, report = _run_smoke(self.server['url'], self.server['token'],
+        run, report = self._run_smoke(self.server['url'], self.server['token'],
                                  out, ['--no-require-family'])
         self.assertEqual(run.returncode, 0)
         self.assertGreaterEqual(report['summary']['skipped'], 1)
@@ -169,7 +170,7 @@ class LiveSmokeScriptAttackTests(unittest.TestCase):
         self.addCleanup(_stop, server['proc'])
         self.assertTrue(server['ready'])
         out = self._out()
-        run, report = _run_smoke(server['url'], server['token'], out,
+        run, report = self._run_smoke(server['url'], server['token'], out,
                                  ['--no-require-family'])
         self.assertEqual(run.returncode, 1)
         self.assertFalse(report['ok'])
@@ -179,7 +180,7 @@ class LiveSmokeScriptAttackTests(unittest.TestCase):
     def test_require_family_fails_when_family_missing(self):
         self.assertTrue(self.server['ready'])
         out = self._out()
-        run, report = _run_smoke(self.server['url'], self.server['token'],
+        run, report = self._run_smoke(self.server['url'], self.server['token'],
                                  out, ['--require-family'])
         self.assertIn(report['lanes']['cli/cli/stub-ok']['family'], (None, ''))
         self.assertEqual(run.returncode, 1)
