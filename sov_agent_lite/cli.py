@@ -63,9 +63,14 @@ def _tokens(raw):
     return tokens
 
 
-def _store(db, config=None, *, loaded=None):
+def _store(db, config=None, *, loaded=None, workspace_root=None):
     lanes, aliases, data = _load_config(config) if loaded is None else loaded
     kwargs = {}
+    effective_root = workspace_root if workspace_root is not None else data.get('workspace_root')
+    if effective_root is not None:
+        if not isinstance(effective_root, str) or not effective_root.strip():
+            raise ValueError('invalid workspace_root')
+        kwargs['workspace_root'] = effective_root
     if isinstance(data.get('aliases'), dict):
         kwargs['aliases'] = aliases
     if type(data.get('budget_cap_micros')) is int:
@@ -101,7 +106,7 @@ def _serve(args, tokens):
     preflight_result = run_preflight(raw_lanes, data, tokens=tokens,
                   tokens_file=args.tokens_file, dsn_file=args.dsn_file,
                   db=getattr(args, '_explicit_db', args.db))
-    store = _store(args.db, loaded=loaded)
+    store = _store(args.db, loaded=loaded, workspace_root=args.workspace_root)
     store.set_preflight_holds(preflight_result.get("held_lanes", {}))
     server = None
     stop = threading.Event()
@@ -154,7 +159,7 @@ def _execute(args, tokens):
             return 0
         if args.command == 'serve':
             return _serve(args, tokens)
-        store = _store(args.db, args.config)
+        store = _store(args.db, args.config, workspace_root=args.workspace_root)
         try:
             if args.command == 'doctor':
                 result = run_doctor(store, fix=args.fix)
@@ -187,6 +192,7 @@ def main(argv=None) -> int:
         p.add_argument('--db')
         p.add_argument('--dsn-file')
         p.add_argument('--config', required=command == 'serve')
+        p.add_argument('--workspace-root')
         if command == 'doctor':
             p.add_argument('--fix', action='store_true')
             p.add_argument('--json', action='store_true')

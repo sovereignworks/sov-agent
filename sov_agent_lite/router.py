@@ -11,6 +11,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from .adapters import kill_process_group, pid_matches, run_local_http_adapter, run_subprocess_adapter
 from .db_backend import open_backend
 from .http_adapters import run_ollama_http_adapter, run_openai_http_adapter
@@ -18,6 +19,7 @@ from .privacy import PRIVACY_ORDER, contains_sensitive_data, effective_privacy_t
 from .quota import QuotaTracker, QuotaWindow
 from .router_lifecycle import RouterLifecycleMixin, _classify_returncode
 from .vendor_adapters import SESSION_ID_RE, VENDOR_SPECS, execute_vendor_lane, validate_session_id
+from .workspaces import create_author_workspace, resolve_deadline_s
 
 
 @dataclass(frozen=True)
@@ -53,7 +55,8 @@ class LaneSpec:
     def key(self):
         return '/'.join((self.client, self.service, self.model))
 
-def _default_executor(lane, prompt, timeout_s, on_spawn, on_cancel_hook=None, resume_session_id=None):
+def _default_executor(lane, prompt, timeout_s, on_spawn, on_cancel_hook=None, resume_session_id=None, workspace_dir=None):
+    cwd = str(workspace_dir) if workspace_dir is not None else None
     if lane.adapter_kind == 'openai-http':
         return run_openai_http_adapter(lane.endpoint_url, lane.model, prompt, timeout_s=timeout_s, allowed_hosts=lane.allowed_hosts, on_cancel_hook=on_cancel_hook)
     if lane.adapter_kind == 'ollama-http':
@@ -64,8 +67,8 @@ def _default_executor(lane, prompt, timeout_s, on_spawn, on_cancel_hook=None, re
     if "--continue" in tokens:
         raise ValueError("blind_continue_forbidden")
     if lane.client in VENDOR_SPECS:
-        return execute_vendor_lane(lane, prompt, timeout_s=timeout_s, resume_session_id=resume_session_id, on_spawn=on_spawn, on_cancel_hook=on_cancel_hook)
-    return run_subprocess_adapter(tokens, prompt, timeout_s=timeout_s, on_spawn=on_spawn)
+        return execute_vendor_lane(lane, prompt, timeout_s=timeout_s, resume_session_id=resume_session_id, on_spawn=on_spawn, on_cancel_hook=on_cancel_hook, cwd=cwd)
+    return run_subprocess_adapter(tokens, prompt, timeout_s=timeout_s, on_spawn=on_spawn, cwd=cwd)
 
 def _validate_bounds(wait_s, deadline_s):
     if isinstance(wait_s, bool) or not isinstance(wait_s, (int, float)) or not math.isfinite(wait_s) or not 0 <= wait_s <= 60.0:
@@ -79,7 +82,7 @@ class _NoCapacity(LookupError, RuntimeError):
         self.busy = busy
 
 class RouterStore(RouterLifecycleMixin):
-    def __init__(self, db_path, lanes, *, aliases=None, budget_cap_micros=0, executor=None, max_workers=4, lease_s=120.0, privacy_floor='external_ok', auto_migrate=True, caller_policies=None, in_doubt_release_s: float = 3600.0, preflight_holds: dict[str, str] | None = None):
+    def __init__(self, db_path, lanes, *, aliases=None, budget_cap_micros=0, executor=None, max_workers=4, lease_s=120.0, privacy_floor='external_ok', auto_migrate=True, caller_policies=None, in_doubt_release_s: float = 3600.0, preflight_holds: dict[str, str] | None = None, workspace_root: str | Path | None = None):
         if privacy_floor not in PRIVACY_ORDER or lease_s <= 0:
             raise ValueError('invalid privacy floor or lease')
         if type(budget_cap_micros) is not int or budget_cap_micros < 0:
@@ -87,6 +90,7 @@ class RouterStore(RouterLifecycleMixin):
         if isinstance(in_doubt_release_s, bool) or not isinstance(in_doubt_release_s, (int, float)) or not math.isfinite(in_doubt_release_s) or in_doubt_release_s <= 0:
             raise ValueError('invalid in_doubt_release_s')
         self.in_doubt_release_s = float(in_doubt_release_s)
+        self.workspace_root = Path(workspace_root) if workspace_root is not None else None
         self.lanes = list(lanes)
         self._preflight_holds = {str(k): str(v) for k, v in (preflight_holds or {}).items()}
         if len({lane.key for lane in self.lanes}) != len(self.lanes):
@@ -100,6 +104,7 @@ class RouterStore(RouterLifecycleMixin):
         signature = inspect.signature(self.executor)
         self._accepts_cancel_hook = False
         self._accepts_resume = 'resume_session_id' in signature.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in signature.parameters.values())
+        self._accepts_workspace_dir = 'workspace_dir' in signature.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in signature.parameters.values())
         try:
             signature.bind(None, '', 60.0, None, on_cancel_hook=None)
             self.legacy = False
@@ -240,10 +245,18 @@ class RouterStore(RouterLifecycleMixin):
                 continue
             return lane
         raise _NoCapacity('no_capacity_or_budget', busy=busy)
-    def submit_call(self, caller, prompt, *, select=None, input_tiers=('local_only',), exclude_family=None, idempotency_key=None, wait_s=0.0, timeout_s=60.0, deadline_s=None, resume_session_id: str | None = None, effort=None) -> tuple[int, dict]:
+    def submit_call(self, caller, prompt, *, select=None, input_tiers=('local_only',), exclude_family=None, idempotency_key=None, wait_s=0.0, timeout_s=60.0, deadline_s=None, resume_session_id: str | None = None, effort=None, writable_workspace: bool = False) -> tuple[int, dict]:
         if deadline_s is not None:
             timeout_s = deadline_s
         _validate_bounds(wait_s, timeout_s)
+        if type(writable_workspace) is not bool:
+            raise ValueError('invalid writable_workspace')
+        policy = self.caller_policies.get(caller)
+        if writable_workspace and not (isinstance(policy, dict) and policy.get('allow_writable_workspace') is True and self.workspace_root is not None):
+            raise PermissionError('writable_workspace_forbidden')
+        policy = dict(policy) if isinstance(policy, dict) else None
+        if self.caller_policies or self.workspace_root is not None:
+            timeout_s = resolve_deadline_s(timeout_s, caller_policy=policy)
         if effort is not None and not isinstance(effort, str):
             raise ValueError('invalid effort')
         select = self.resolve_select(select)
@@ -257,7 +270,10 @@ class RouterStore(RouterLifecycleMixin):
                 raise ValueError("invalid_session_id") from None
             if not SESSION_ID_RE.fullmatch(resume_session_id):
                 raise ValueError("invalid_session_id")
-        request = json.dumps([prompt, select, tier, exclude_family, timeout_s, resume_session_id], sort_keys=True, separators=(',', ':'))
+        request_fields = [prompt, select, tier, exclude_family, timeout_s, resume_session_id]
+        if writable_workspace:
+            request_fields.append({'writable_workspace': True})
+        request = json.dumps(request_fields, sort_keys=True, separators=(',', ':'))
         digest = hashlib.sha256(request.encode()).hexdigest()
         fresh = False
         queue_wait_s = min(float(wait_s), 5.0) if wait_s and float(wait_s) > 0 else 0.0
@@ -303,14 +319,14 @@ class RouterStore(RouterLifecycleMixin):
                 time.sleep(0.1)
         if fresh:
             try:
-                self.pool.submit(self._execute, call_id, attempt, lane, prompt, timeout_s, resume_session_id)
+                self.pool.submit(self._execute, call_id, attempt, lane, prompt, timeout_s, resume_session_id, policy, writable_workspace)
             except Exception as exc:
                 self._finish(call_id, attempt, {'state': 'failed', 'error': str(exc)})
         if wait_s > 0 and event is not None:
             event.wait(wait_s)
         row = self.get_run(call_id, caller=caller)
         return (202 if row['state'] == 'running' else 200), row
-    def _execute(self, call_id, attempt, lane, prompt, timeout_s, resume_session_id=None):
+    def _execute(self, call_id, attempt, lane, prompt, timeout_s, resume_session_id=None, policy=None, writable_workspace=False):
         def on_spawn(pid, pgid, ticks):
             with self._transaction() as cur:
                 changed = self.backend.execute(cur, "UPDATE runs SET child_pid=?, child_pgid=?, child_start_ticks=? WHERE id=? AND attempt_id=? AND state='running'", (pid, pgid, ticks, call_id, attempt)).rowcount
@@ -328,6 +344,17 @@ class RouterStore(RouterLifecycleMixin):
                     return
             hook()
             raise RuntimeError('attempt_no_longer_running')
+        def invoke(workspace_dir=None):
+            kwargs = {}
+            if workspace_dir is not None and self._accepts_workspace_dir:
+                kwargs['workspace_dir'] = workspace_dir
+            if self.legacy:
+                return self.executor(lane, prompt, **kwargs)
+            if self._accepts_cancel_hook:
+                kwargs['on_cancel_hook'] = on_cancel_hook
+            if self._accepts_resume:
+                kwargs['resume_session_id'] = resume_session_id
+            return self.executor(lane, prompt, timeout_s, on_spawn, **kwargs)
         stop_hb = threading.Event()
         heartbeat = None
         def renew_lease():
@@ -350,17 +377,11 @@ class RouterStore(RouterLifecycleMixin):
                 return
             heartbeat = threading.Thread(target=renew_lease, daemon=True)
             heartbeat.start()
-            if self.legacy:
-                result = self.executor(lane, prompt)
-            elif self._accepts_cancel_hook:
-                if self._accepts_resume:
-                    result = self.executor(lane, prompt, timeout_s, on_spawn, on_cancel_hook=on_cancel_hook, resume_session_id=resume_session_id)
-                else:
-                    result = self.executor(lane, prompt, timeout_s, on_spawn, on_cancel_hook=on_cancel_hook)
-            elif self._accepts_resume:
-                result = self.executor(lane, prompt, timeout_s, on_spawn, resume_session_id=resume_session_id)
+            if self.workspace_root is not None:
+                with create_author_workspace(self.workspace_root, call_id, caller_policy=policy, writable=writable_workspace) as ws_path:
+                    result = invoke(ws_path)
             else:
-                result = self.executor(lane, prompt, timeout_s, on_spawn)
+                result = invoke()
             if not isinstance(result, dict):
                 result = {'ok': True, 'answer': str(result)}
         except Exception as exc:
