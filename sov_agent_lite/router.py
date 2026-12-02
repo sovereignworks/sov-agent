@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from .adapters import kill_process_group, pid_matches, run_local_http_adapter, run_subprocess_adapter
 from .db_backend import open_backend
+from .http_adapters import run_ollama_http_adapter, run_openai_http_adapter
 from .privacy import PRIVACY_ORDER, contains_sensitive_data, effective_privacy_tier, is_verified_loopback_url, redact_text
 from .quota import QuotaTracker, QuotaWindow
 from .router_lifecycle import RouterLifecycleMixin, _classify_returncode
@@ -31,6 +32,8 @@ class LaneSpec:
     workers: int = 1
     endpoint_url: str = ''
     binary: str = ''
+    adapter_kind: str = ''
+    allowed_hosts: tuple[str, ...] = ()
     def __post_init__(self):
         if type(self.cost_per_call_micros) is not int or self.cost_per_call_micros < 0:
             raise ValueError('invalid cost_per_call_micros')
@@ -38,14 +41,24 @@ class LaneSpec:
             raise ValueError('invalid workers')
         if self.cost_mode not in ('subscription', 'metered', 'free'):
             raise ValueError('invalid cost_mode')
-        if self.is_local and not (bool(self.endpoint_url) and is_verified_loopback_url(self.endpoint_url)):
+        if not isinstance(self.adapter_kind, str) or self.adapter_kind not in ('', 'cli', 'openai-http', 'ollama-http', 'stub'):
+            raise ValueError('invalid adapter_kind')
+        if isinstance(self.allowed_hosts, list):
+            object.__setattr__(self, 'allowed_hosts', tuple(self.allowed_hosts))
+        if not isinstance(self.allowed_hosts, tuple) or not all(isinstance(host, str) for host in self.allowed_hosts):
+            raise ValueError('invalid allowed_hosts')
+        if self.is_local and not (bool(self.endpoint_url) and (is_verified_loopback_url(self.endpoint_url) or (bool(self.allowed_hosts) and self.adapter_kind in ('openai-http', 'ollama-http')))):
             raise PermissionError('is_local requires verified loopback endpoint_url')
     @property
     def key(self):
         return '/'.join((self.client, self.service, self.model))
 
 def _default_executor(lane, prompt, timeout_s, on_spawn, on_cancel_hook=None, resume_session_id=None):
-    if lane.is_local and lane.endpoint_url:
+    if lane.adapter_kind == 'openai-http':
+        return run_openai_http_adapter(lane.endpoint_url, lane.model, prompt, timeout_s=timeout_s, allowed_hosts=lane.allowed_hosts, on_cancel_hook=on_cancel_hook)
+    if lane.adapter_kind == 'ollama-http':
+        return run_ollama_http_adapter(lane.endpoint_url, lane.model, prompt, timeout_s=timeout_s, allowed_hosts=lane.allowed_hosts, on_cancel_hook=on_cancel_hook)
+    if lane.adapter_kind == '' and lane.is_local and lane.endpoint_url:
         return run_local_http_adapter(lane.endpoint_url, lane.model, prompt, timeout_s=timeout_s, on_cancel_hook=on_cancel_hook)
     tokens = shlex.split(lane.binary) if lane.binary else []
     if "--continue" in tokens:
