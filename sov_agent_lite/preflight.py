@@ -1,0 +1,304 @@
+"""Fail-closed startup checks with sanitized diagnostics."""
+import errno
+import http.client
+import math
+import os
+import re
+import shutil
+import stat
+from urllib.parse import urlsplit
+
+from .openrouter import OPENROUTER_ENDPOINT_URL
+from .router import LaneSpec
+from .vendor_adapters import VENDOR_SPECS
+
+
+MAX_SECRET_BYTES = 65536
+
+
+class PreflightError(RuntimeError):
+    pass
+
+
+def _get(lane, name, default=None):
+    return lane.get(name, default) if isinstance(lane, dict) else getattr(lane, name, default)
+
+
+def _validate_enabled(value):
+    if value is not None and not isinstance(value, bool):
+        raise PreflightError("preflight_failed: invalid enabled flag")
+
+
+def _validate_lanes(lanes):
+    if not isinstance(lanes, (list, tuple)):
+        raise PreflightError("preflight_failed: invalid lanes config")
+    for lane in lanes:
+        if not isinstance(lane, (dict, LaneSpec)):
+            raise PreflightError("preflight_failed: invalid lane config")
+        _validate_enabled(_get(lane, "enabled"))
+
+
+def _openrouter(raw_config):
+    if not isinstance(raw_config, dict):
+        raise PreflightError("preflight_failed: invalid config")
+    config = raw_config.get("openrouter", {})
+    if not isinstance(config, dict):
+        raise PreflightError("preflight_failed: invalid openrouter config")
+    _validate_enabled(config.get("enabled"))
+    return config
+
+
+def validate_preflight_config(lanes, raw_config):
+    _validate_lanes(lanes)
+    _openrouter(raw_config)
+
+
+def _kind(lane):
+    _validate_enabled(_get(lane, "enabled"))
+    if _get(lane, "enabled") is False:
+        return None
+    client = str(_get(lane, "client", "")).lower()
+    service = str(_get(lane, "service", "")).lower()
+    provider = str(_get(lane, "provider", "") or "").strip().lower()
+    if client == "openrouter" or service == "openrouter" or provider == "openrouter":
+        return "openrouter"
+    return "http" if client == "local" or _get(lane, "endpoint_url") else "cli"
+
+
+def _name(value):
+    value = str(value)
+    return value if re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", value) else "invalid"
+
+
+def check_secret_file(path: str, label: str) -> None:
+    label = label if label in {"tokens", "dsn", "credential", "openrouter_api_key"} else "credential"
+
+    def fail(reason):
+        raise PreflightError(f"preflight_failed: {label}: {reason}") from None
+
+    def validate(info):
+        if stat.S_ISLNK(info.st_mode):
+            fail("must not be a symlink")
+        if not stat.S_ISREG(info.st_mode):
+            fail("must be a regular file")
+        if info.st_uid != os.geteuid():
+            fail("wrong credential file owner")
+        if info.st_mode & 0o077:
+            fail("insecure credential file permissions")
+        if not info.st_mode & stat.S_IRUSR:
+            fail("unreadable credential file")
+
+    fd = None
+    try:
+        if not path:
+            fail("missing credential file")
+        before = os.lstat(path)
+        validate(before)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        after = os.fstat(fd)
+        validate(after)
+        if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
+            fail("credential file changed while opening")
+        with os.fdopen(fd, "rb") as stream:
+            fd = None
+            contents = stream.read(MAX_SECRET_BYTES + 1)
+        if len(contents) > MAX_SECRET_BYTES:
+            fail("credential file too large")
+        if not contents.decode("utf-8").strip():
+            fail("empty credential file")
+    except FileNotFoundError:
+        fail("missing credential file")
+    except UnicodeError:
+        fail("invalid UTF-8 credential file")
+    except OSError as exc:
+        fail("must not be a symlink" if exc.errno == errno.ELOOP else "unreadable credential file")
+    except (TypeError, ValueError):
+        fail("invalid credential file path")
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _executable(binary, which):
+    try:
+        path = which(binary)
+        return bool(path and os.path.isfile(path) and os.access(path, os.X_OK))
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def check_bwrap(lanes, *, which=shutil.which):
+    _validate_lanes(lanes)
+    if (
+        "SOV_AGENT_SANDBOX" in os.environ
+        and os.environ["SOV_AGENT_SANDBOX"].strip().lower() not in ("", "bwrap")
+    ):
+        raise PreflightError("preflight_failed: bwrap sandbox cannot be disabled")
+    if any(_kind(lane) == "cli" for lane in lanes) and not _executable("bwrap", which):
+        raise PreflightError("preflight_failed: missing bwrap")
+
+
+def check_lane_binaries(lanes, *, which=shutil.which):
+    _validate_lanes(lanes)
+    errors = []
+    for lane in lanes:
+        if _kind(lane) != "cli":
+            continue
+        client = str(_get(lane, "client", "")).lower()
+        spec = VENDOR_SPECS.get(client)
+        binary = _get(lane, "binary") or (spec["binary"] if spec else None)
+        if not binary:
+            errors.append(f"preflight_failed: unknown lane client: {_name(client)}")
+        elif not _executable(binary, which):
+            errors.append(f"preflight_failed: missing lane binary: {_name(binary)}")
+    if errors:
+        raise PreflightError("; ".join(errors))
+
+
+def check_credentials(raw_config, lanes, *, tokens=None, tokens_file=None,
+                      dsn_file=None, db=None):
+    validate_preflight_config(lanes, raw_config)
+    errors = []
+    if tokens is not None and (
+        not isinstance(tokens, dict)
+        or not any(str(k).strip() and str(v).strip() for k, v in tokens.items())
+    ):
+        errors.append("preflight_failed: empty tokens credential file")
+
+    token_path = tokens_file or os.environ.get("SOV_AGENT_TOKENS_FILE", "").strip()
+    dsn_path = dsn_file or os.environ.get("SOV_AGENT_DSN_FILE", "").strip()
+    cred_dir = os.environ.get("CREDENTIALS_DIRECTORY")
+    if cred_dir:
+        if not token_path:
+            token_path = os.path.join(cred_dir, "sov_agent_tokens")
+        if not dsn_path:
+            candidate = os.path.join(cred_dir, "sov_agent_dsn")
+            if not db:
+                dsn_path = candidate
+            else:
+                try:
+                    # lstat also catches dangling symlinks for rejection below.
+                    os.lstat(candidate)
+                except FileNotFoundError:
+                    pass
+                except (OSError, ValueError):
+                    dsn_path = candidate
+                else:
+                    dsn_path = candidate
+
+    files = [
+        (path, label)
+        for path, label in ((token_path, "tokens"), (dsn_path, "dsn"))
+        if path
+    ]
+    if "credential_files" in raw_config:
+        entries = raw_config["credential_files"]
+        if not isinstance(entries, list):
+            errors.append("preflight_failed: invalid credential_files config")
+        else:
+            for entry in entries:
+                if not isinstance(entry, str) or not entry.strip():
+                    errors.append(
+                        "preflight_failed: credential: invalid credential file path"
+                    )
+                else:
+                    files.append((entry, "credential"))
+
+    config = _openrouter(raw_config)
+    keys = [
+        _get(lane, "api_key_file") or config.get("api_key_file")
+        for lane in lanes if _kind(lane) == "openrouter"
+    ]
+    if config.get("enabled") is True and not keys:
+        keys.append(config.get("api_key_file"))
+    for key in keys:
+        if not isinstance(key, str) or not key.strip():
+            errors.append("preflight_failed: missing openrouter credential file")
+        else:
+            files.append((key, "openrouter_api_key"))
+
+    checked = set()
+    for path, label in files:
+        try:
+            # Normalize the path representation without resolving symlinks.
+            identity = (os.fspath(path), label)
+            if identity in checked:
+                continue
+            checked.add(identity)
+        except (TypeError, ValueError):
+            errors.append(f"preflight_failed: {label}: invalid credential file path")
+            continue
+        try:
+            check_secret_file(path, label)
+        except PreflightError as exc:
+            errors.append(str(exc))
+    if errors:
+        raise PreflightError("; ".join(errors))
+
+
+def check_openrouter_reachability(raw_config, lanes, *, probe_fn=None, timeout_s=5.0):
+    validate_preflight_config(lanes, raw_config)
+    config = _openrouter(raw_config)
+    fallback = config.get("endpoint_url") or OPENROUTER_ENDPOINT_URL
+    urls = [_get(lane, "endpoint_url") or fallback for lane in lanes if _kind(lane) == "openrouter"]
+    if config.get("enabled") is True and not urls:
+        urls.append(fallback)
+    for url in urls:
+        connection = None
+        try:
+            parsed = urlsplit(url)
+            if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                raise ValueError
+            if parsed.username is not None or parsed.password is not None:
+                raise ValueError
+            if not math.isfinite(timeout_s) or timeout_s <= 0:
+                raise ValueError
+            if probe_fn is not None:
+                result = probe_fn(url, timeout_s)
+                if result is False:
+                    raise ValueError
+                status = getattr(result, "status", result if type(result) is int else 200)
+            else:
+                cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+                connection = cls(parsed.hostname, parsed.port, timeout=timeout_s)
+                path = parsed.path or "/"
+                connection.request("GET", path + ("?" + parsed.query if parsed.query else ""))
+                status = connection.getresponse().status
+            if not 200 <= status < 300:
+                raise ValueError
+        except Exception:
+            raise PreflightError("preflight_failed: openrouter unreachable") from None
+        finally:
+            if connection is not None:
+                connection.close()
+
+
+def run_preflight(lanes, raw_config, *, tokens=None, tokens_file=None, dsn_file=None,
+                  db=None, which=shutil.which, openrouter_probe=None,
+                  timeout_s=5.0) -> dict:
+    validate_preflight_config(lanes, raw_config)
+    lanes, errors = list(lanes), []
+    checks = (
+        lambda: check_bwrap(lanes, which=which),
+        lambda: check_lane_binaries(lanes, which=which),
+        lambda: check_credentials(
+            raw_config, lanes, tokens=tokens, tokens_file=tokens_file,
+            dsn_file=dsn_file, db=db,
+        ),
+        lambda: check_openrouter_reachability(
+            raw_config, lanes, probe_fn=openrouter_probe, timeout_s=timeout_s,
+        ),
+    )
+    for check in checks:
+        try:
+            check()
+        except PreflightError as exc:
+            errors.append(str(exc))
+    if errors:
+        raise PreflightError("; ".join(errors))
+    return {
+        "ok": True,
+        "cli_lanes": sum(_kind(lane) == "cli" for lane in lanes),
+        "openrouter_enabled": _openrouter(raw_config).get("enabled") is True
+        or any(_kind(lane) == "openrouter" for lane in lanes),
+    }
