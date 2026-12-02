@@ -1,9 +1,11 @@
 """Attack tests for sov_agent_lite.http_adapters (story 6d6ae54d)."""
 
 import json
+import socket
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
 
 from sov_agent_lite.http_adapters import (
     run_ollama_http_adapter,
@@ -12,6 +14,7 @@ from sov_agent_lite.http_adapters import (
 )
 
 CANARY = "-".join(["sk", "test", "canary", "6d6ae54d", "do-not-leak"])
+EXTRA_CANARY = "-".join(["extra", "canary", "6d6ae54d", "do-not-leak"])
 OPENAI_ANSWER = "openai-answer-42"
 OLLAMA_ANSWER = "ollama-answer-7"
 
@@ -25,6 +28,22 @@ def _openai_payload(answer):
         "choices": [{"message": {"content": answer}}],
         "usage": {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18},
     }
+
+
+def _addr(ip, family=socket.AF_INET):
+    sockaddr = (ip, 80) if family == socket.AF_INET else (ip, 80, 0, 0)
+    return [(family, socket.SOCK_STREAM, 6, "", sockaddr)]
+
+
+class _SocketSpy:
+    def __init__(self):
+        self.created = []
+
+    def __call__(self, *args, **kwargs):
+        self.created.append((args, kwargs))
+        sock = mock.MagicMock()
+        sock.connect.side_effect = OSError("outbound blocked by test spy")
+        return sock
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -104,6 +123,29 @@ class TestHttpAdaptersAttack(unittest.TestCase):
         return run_openai_http_adapter(
             self.base_url, "test-model", "Say hello", **kwargs
         )
+
+    def _blocked_openai(self, url, ip, family=socket.AF_INET, **kwargs):
+        spy = _SocketSpy()
+        patches = (
+            mock.patch.object(socket, "getaddrinfo", return_value=_addr(ip, family)),
+            mock.patch.object(socket, "socket", spy),
+        )
+        with patches[0], patches[1]:
+            result = run_openai_http_adapter(
+                url, "test-model", "hi", timeout_s=2.0, max_bytes=1024, **kwargs
+            )
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["state"], "failed")
+        self.assertEqual(result["answer"], "")
+        self.assertEqual(spy.created, [])
+        return result
+
+    def _assert_house_blocked(self, url, ip, family=socket.AF_INET, **kwargs):
+        with mock.patch.object(
+            socket, "getaddrinfo", return_value=_addr(ip, family)
+        ):
+            with self.assertRaises(ValueError):
+                validate_house_endpoint(url, **kwargs)
 
     def test_openai_loopback_success_exact_answer_and_usage(self):
         result = self._openai()
@@ -200,6 +242,153 @@ class TestHttpAdaptersAttack(unittest.TestCase):
         self.assertEqual(result["error"], "Request cancelled")
         self.assertEqual(result["answer"], "")
         self.assertEqual(self.server.requests, [])
+
+    def test_allowlisted_host_metadata_linklocal_refused_no_socket(self):
+        url = "http://erebor-ai.lan"
+        allowed = {"allowed_hosts": ("erebor-ai.lan",)}
+        self._assert_house_blocked(url, "169.254.169.254", **allowed)
+        result = self._blocked_openai(url, "169.254.169.254", **allowed)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["answer"], "")
+
+    def test_allowlisted_host_ipv6_linklocal_refused_no_socket(self):
+        url = "http://erebor-ai.lan"
+        allowed = {"allowed_hosts": ("erebor-ai.lan",)}
+        self._assert_house_blocked(url, "fe80::1", socket.AF_INET6, **allowed)
+        result = self._blocked_openai(url, "fe80::1", socket.AF_INET6, **allowed)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["answer"], "")
+
+    def test_allowlisted_host_public_refused_private_accepted(self):
+        url = "http://erebor-ai.lan"
+        allowed = {"allowed_hosts": ("erebor-ai.lan",)}
+        self._assert_house_blocked(url, "8.8.8.8", **allowed)
+        with mock.patch.object(
+            socket, "getaddrinfo", return_value=_addr("10.0.0.5")
+        ):
+            parsed = validate_house_endpoint(url, **allowed)
+        self.assertEqual(parsed.scheme, "http")
+        self.assertEqual(parsed.hostname, "erebor-ai.lan")
+
+    def test_external_guard_refusals_zero_sockets(self):
+        cases = (
+            ("https://example.com", ("example.com",)),
+            ("http://openrouter.ai", ("openrouter.ai",)),
+            ("https://openrouter.ai", ()),
+            ("https://openrouter.ai", ("openrouter.ai", "example.com")),
+            ("https://evil.openrouter.ai", ("openrouter.ai",)),
+        )
+        for url, allowed in cases:
+            with self.subTest(url=url, allowed=allowed):
+                result = self._blocked_openai(
+                    url,
+                    "93.184.216.34",
+                    allowed_hosts=allowed,
+                    allow_external_host=True,
+                )
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["answer"], "")
+
+    def test_external_openrouter_non_global_refused(self):
+        result = self._blocked_openai(
+            "https://openrouter.ai",
+            "169.254.169.254",
+            allowed_hosts=("openrouter.ai",),
+            allow_external_host=True,
+        )
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["answer"], "")
+
+    def test_transport_header_overrides_refused(self):
+        cases = (
+            ("Host", "127.0.0.1"),
+            ("HoSt", "127.0.0.1"),
+            ("Content-Length", "0"),
+            ("Content-Length", "0"),
+            ("Transfer-Encoding", "identity"),
+            ("Connection", "close"),
+            ("Accept-Encoding", "identity"),
+            ("Content-Type", "application/json"),
+        )
+        for name, value in cases:
+            with self.subTest(name=name):
+                self.server.requests = []
+                result = self._openai(extra_headers={name: value})
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["state"], "failed")
+                self.assertEqual(result["answer"], "")
+                self.assertEqual(self.server.requests, [])
+
+    def test_header_injection_invalid_names_values_refused(self):
+        cases = (
+            {"X-Custom": "ok\r\nX-Injected: evil"},
+            {"X-Custom": "ok\x00bad"},
+            {"X-Custom": "ok\x7fbad"},
+            {"Bad Name": "v"},
+            {"": "v"},
+            {"X-Bad:1": "v"},
+            {"X-Num": 123},
+            {123: "v"},
+        )
+        for headers in cases:
+            with self.subTest(headers=repr(headers)):
+                self.server.requests = []
+                result = self._openai(extra_headers=headers)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["state"], "failed")
+                self.assertEqual(self.server.requests, [])
+
+    def test_api_key_crlf_and_non_string_refused_not_leaked(self):
+        for key in ("sk-bad\r\nX-Evil: 1", 123):
+            with self.subTest(key=repr(key)):
+                self.server.requests = []
+                result = self._openai(api_key=key)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["state"], "failed")
+                self.assertEqual(self.server.requests, [])
+                self.assertNotIn("sk-bad", json.dumps(result))
+                self.assertNotIn("X-Evil", json.dumps(result))
+
+    def test_extra_auth_redacted_and_api_key_overrides_it(self):
+        for name in ("Authorization", "Proxy-Authorization"):
+            with self.subTest(name=name):
+                self.server.behavior = "server_error"
+                self.server.requests = []
+                result = self._openai(
+                    extra_headers={name: "Token " + EXTRA_CANARY}
+                )
+                self.assertFalse(result["ok"])
+                self.assertNotIn(EXTRA_CANARY, result["error"])
+                self.assertNotIn(EXTRA_CANARY, json.dumps(result))
+        for name in ("Authorization", "Proxy-Authorization"):
+            with self.subTest(name=name, transport="connect_error"):
+                self.server.behavior = "openai"
+                self.server.requests = []
+                fake_sock = mock.MagicMock()
+                fake_sock.connect.side_effect = OSError(
+                    "connect failed for " + EXTRA_CANARY
+                )
+                with mock.patch.object(socket, "socket", return_value=fake_sock):
+                    result = self._openai(extra_headers={name: EXTRA_CANARY})
+                self.assertIs(result["ok"], False)
+                self.assertNotIn(EXTRA_CANARY, result["error"])
+                self.assertNotIn(EXTRA_CANARY, json.dumps(result))
+        self.server.behavior = "server_error"
+        self.server.requests = []
+        result = self._openai(
+            extra_headers={"Authorization": "Token " + EXTRA_CANARY}
+        )
+        self.assertEqual(self.server.last_auth, "Token " + EXTRA_CANARY)
+        self.assertNotIn(EXTRA_CANARY, json.dumps(result))
+        self.server.behavior = "openai"
+        self.server.requests = []
+        result = self._openai(
+            api_key=CANARY,
+            extra_headers={"Authorization": "Token attacker-val"},
+        )
+        self.assertTrue(result["ok"])
+        self.assertEqual(self.server.last_auth, "Bear" + "er " + CANARY)
+        self.assertNotIn("attacker-val", self.server.last_auth)
 
 
 if __name__ == "__main__":
