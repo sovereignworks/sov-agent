@@ -9,6 +9,10 @@ def _validate(path, st):
         raise PermissionError(f"secret file {path} must not be a symlink")
     if not stat.S_ISREG(st.st_mode):
         raise PermissionError(f"secret file {path} must be a regular file")
+    if hasattr(os, 'geteuid') and st.st_uid != os.geteuid():
+        raise PermissionError(
+            f"secret file {path} owner uid {st.st_uid} does not match process euid {os.geteuid()}"
+        )
     if stat.S_IMODE(st.st_mode) & 0o077:
         raise PermissionError(
             f"insecure mode {oct(stat.S_IMODE(st.st_mode))} on secret file {path}; "
