@@ -63,7 +63,11 @@ class ReaperLeasesOrphanKillAttackTests(unittest.TestCase):
                 dead = True
                 break
             if stat_path.exists():
-                stat_parts = stat_path.read_text(encoding="utf-8").rsplit(") ", 1)
+                try:
+                    stat_parts = stat_path.read_text(encoding="utf-8").rsplit(") ", 1)
+                except (FileNotFoundError, ProcessLookupError):
+                    dead = True
+                    break
                 state = stat_parts[-1].split(" ", 1)[0] if len(stat_parts) == 2 else ""
                 if state == "Z":
                     dead = True
