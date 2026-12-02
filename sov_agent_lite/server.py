@@ -2,11 +2,13 @@ import hmac
 import json
 import math
 import socket
+from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
 from .doctor import run_doctor
+from .metrics import CONTENT_TYPE as METRICS_CONTENT_TYPE, render_prometheus_metrics
 from .privacy import PRIVACY_ORDER, effective_privacy_tier
 from .router import RouterStore
 
@@ -116,6 +118,28 @@ def create_server(store: RouterStore, tokens: dict[str, str], host: str = '127.0
             if method == 'GET' and path == '/health':
                 return 200, {'ok': True, 'service': 'sov-agent-lite', 'version': __version__}
             caller = self._caller()
+            if method == 'GET' and path == '/metrics':
+                metrics_snapshot = dict(store.capacity_snapshot())
+                metadata = {lane.key: lane for lane in store.lanes}
+                lanes = metrics_snapshot.get('lanes', [])
+                rows = lanes.items() if isinstance(lanes, Mapping) else (
+                    (row.get('key', row.get('lane_key')), row) for row in lanes
+                )
+                enriched = []
+                for key, row in rows:
+                    lane = metadata.get(key)
+                    entry = dict(row)
+                    if lane is not None:
+                        entry.update(client=lane.client, service=lane.service,
+                                     model=lane.model, workers=lane.workers)
+                    hold = row.get('hold')
+                    held = hold.get('active', True) is not False if isinstance(hold, Mapping) else bool(hold)
+                    entry.update(key=key, in_flight=row.get('running', 0),
+                                 held=bool(row.get('held', row.get('hold_active', held))))
+                    enriched.append(entry)
+                metrics_snapshot['lanes'] = enriched
+                payload = render_prometheus_metrics(metrics_snapshot).encode('utf-8')
+                return 200, payload, METRICS_CONTENT_TYPE
             if method == 'GET' and path == '/v1/me':
                 return 200, {'ok': True, 'caller': caller}
             if method == 'GET' and path == '/v1/capacity':
@@ -135,6 +159,7 @@ def create_server(store: RouterStore, tokens: dict[str, str], host: str = '127.0
         def _handle(self):
             self.close_connection = True
             self.connection.settimeout(5.0)
+            content_type = 'application/json'
             try:
                 if self.headers.get_all('Transfer-Encoding'):
                     raise _HTTPError(400, 'transfer_encoding_not_supported')
@@ -143,9 +168,14 @@ def create_server(store: RouterStore, tokens: dict[str, str], host: str = '127.0
                     raise _HTTPError(400, 'invalid_content_length')
                 if lengths and int(lengths[0]) > max_body_bytes:
                     raise _HTTPError(413, 'body_too_large')
-                status, result = self._route()
-                payload = json.dumps(result).encode('utf-8')
+                response = self._route()
+                if len(response) == 3:
+                    status, payload, content_type = response
+                else:
+                    status, result = response
+                    payload = json.dumps(result).encode('utf-8')
             except Exception as exc:
+                content_type = 'application/json'
                 status, error = 500, 'internal_error'
                 if isinstance(exc, _HTTPError):
                     status, error = exc.status, exc.error
@@ -162,7 +192,7 @@ def create_server(store: RouterStore, tokens: dict[str, str], host: str = '127.0
                 payload = json.dumps({'ok': False, 'error': error}).encode('utf-8')
             try:
                 self.send_response(status)
-                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Type', content_type)
                 self.send_header('Content-Length', str(len(payload)))
                 self.send_header('Connection', 'close')
                 self.end_headers()
