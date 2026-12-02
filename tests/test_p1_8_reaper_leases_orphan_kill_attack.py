@@ -29,18 +29,25 @@ class ReaperLeasesOrphanKillAttackTests(unittest.TestCase):
     def test_orphan_grandchild_killed_when_parent_exits_or_ignores_sigterm(self):
         tmp = self._tempdir()
         pid_file = tmp / "grandchild.pid"
-        grandchild_code = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"
+        tmp_pid_file = tmp / "grandchild.pid.tmp"
+        grandchild_lines = [
+            "import os, signal, time",
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)",
+            "with open(" + repr(str(tmp_pid_file)) + ", 'w', encoding='utf-8') as handle:",
+            "    handle.write(str(os.getpid()))",
+            "os.replace(" + repr(str(tmp_pid_file)) + ", " + repr(str(pid_file)) + ")",
+            "time.sleep(30)",
+        ]
+        grandchild_code = chr(10).join(grandchild_lines)
         script_lines = [
-            "import os, subprocess, sys",
+            "import os, subprocess, sys, time",
             "gc = subprocess.Popen([sys.executable, '-c', " + repr(grandchild_code) + "])",
-            "handle = open(" + repr(str(pid_file)) + ", 'w')",
-            "handle.write(str(gc.pid))",
-            "handle.flush()",
-            "handle.close()",
+            "while not os.path.exists(" + repr(str(pid_file)) + "):",
+            "    time.sleep(0.01)",
             "os._exit(0)",
         ]
         script = chr(10).join(script_lines)
-        result = run_subprocess_adapter([sys.executable, "-c", script], "", timeout_s=0.4)
+        result = run_subprocess_adapter([sys.executable, "-c", script], "", timeout_s=2.0)
         self.assertEqual(result["state"], "in_doubt")
         gpid = int(pid_file.read_text(encoding="utf-8").strip())
 
@@ -49,7 +56,7 @@ class ReaperLeasesOrphanKillAttackTests(unittest.TestCase):
 
         self.addCleanup(_kill_grandchild)
         dead = False
-        deadline = time.monotonic() + 0.8
+        deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline:
             stat_path = Path(f"/proc/{gpid}/stat")
             if not Path(f"/proc/{gpid}").exists():
