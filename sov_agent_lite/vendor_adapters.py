@@ -14,6 +14,7 @@ from pathlib import Path
 from .adapters import run_local_http_adapter, run_subprocess_adapter
 from .autopsy import classify_failure
 from .privacy import is_verified_loopback_url, redact_text
+from .vendor_sandbox import VENDOR_LOGIN_DIRS, _sandbox_argv
 
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{7,127}$")
 _SESSION_RE = SESSION_ID_RE
@@ -30,25 +31,6 @@ VENDOR_SPECS = {
     "opencode": {"binary": "opencode", "kind": "cli"},
     "claude": {"binary": "claude", "kind": "cli"},
     "local": {"binary": "", "kind": "http"},
-}
-
-# Bind login paths directly; never copy credentials into the throwaway home.
-# Preserve writable session/OAuth storage, including supported alternate paths.
-VENDOR_LOGIN_DIRS = {
-    # RW for authentication refresh and session/history writes.
-    "codex": ((".codex", True),),
-    # Both paths remain RW for OAuth refresh and session/config persistence.
-    "agy": ((".gemini", True), (".config/agy", True)),
-    # Both paths remain RW for authentication refresh and session/log writes.
-    "muse": ((".muse", True), (".config/muse", True)),
-    # Both paths remain RW for authentication refresh and session persistence.
-    "grok": ((".grok", True), (".config/grok", True)),
-    "grok-build": ((".grok", True), (".config/grok", True)),
-    # Config and data paths remain RW for provider auth/config and session writes.
-    "opencode": ((".config/opencode", True), (".local/share/opencode", True)),
-    # .claude is RW for OAuth refresh and session logs; .claude.json is also
-    # mutable CLI state/configuration, so retain RW access for CLI updates.
-    "claude": ((".claude", True), (".claude.json", True)),
 }
 
 
@@ -382,56 +364,6 @@ def _result_returncode(result):
             except (TypeError, ValueError):
                 return None
     return None
-
-
-def _sandbox_argv(argv, client, resources, run_cwd, prompt_file):
-    if "SOV_AGENT_SANDBOX" in os.environ:
-        val = os.environ["SOV_AGENT_SANDBOX"]
-        if val.strip().lower() not in ("", "bwrap"):
-            raise RuntimeError(f"bwrap sandbox cannot be disabled or weakened via SOV_AGENT_SANDBOX={val!r}")
-    bwrap_bin = shutil.which("bwrap")
-    if not bwrap_bin or not os.path.isfile(bwrap_bin) or not os.access(bwrap_bin, os.X_OK):
-        raise RuntimeError("bwrap sandbox required but binary unavailable: bwrap")
-    real_host_home = Path(os.path.abspath(os.path.expanduser("~")))
-    throwaway_home = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="sov-agent-home-")))
-    os.chmod(throwaway_home, 0o700)
-    home = str(throwaway_home)
-    # Override inherited XDG homes in both the subprocess environment and bwrap.
-    extra_env = {
-        "HOME": home,
-        "XDG_CONFIG_HOME": f"{home}/.config",
-        "XDG_DATA_HOME": f"{home}/.local/share",
-        "XDG_STATE_HOME": f"{home}/.local/state",
-        "XDG_CACHE_HOME": f"{home}/.cache",
-    }
-    # Create .local explicitly so intermediate directories are also private.
-    for rel in (".config", ".local", ".local/share", ".local/state", ".cache"):
-        directory = throwaway_home / rel
-        directory.mkdir(mode=0o700)
-        os.chmod(directory, 0o700)
-    # Isolate IPC and host identity; retain networking for vendor HTTPS APIs.
-    wrapped = [bwrap_bin, "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--die-with-parent", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--ro-bind", "/usr", "/usr"]
-    for path in ("/bin", "/lib", "/lib64", "/etc", "/opt"):
-        wrapped.extend(["--ro-bind-try", path, path])
-    wrapped.extend(["--bind", home, home])
-    for key, value in extra_env.items():
-        wrapped.extend(["--setenv", key, value])
-    wrapped.extend(["--bind", run_cwd, run_cwd, "--chdir", run_cwd])
-    if prompt_file and os.path.exists(prompt_file):
-        wrapped.extend(["--ro-bind", prompt_file, prompt_file])
-    executable = argv[0]
-    if os.path.isabs(executable):
-        executable = os.path.abspath(executable)
-        if not executable.startswith(("/usr/", "/bin/")):
-            binary_dir = os.path.dirname(executable)
-            wrapped.extend(["--ro-bind", binary_dir, binary_dir])
-    for rel, rw in VENDOR_LOGIN_DIRS.get(client, ()):
-        host_path = real_host_home / rel
-        if host_path.exists():
-            target = throwaway_home / rel
-            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            wrapped.extend(["--bind" if rw else "--ro-bind", str(host_path), str(target)])
-    return (wrapped + ["--"] + argv), extra_env
 
 
 def execute_vendor_lane(lane, prompt: str, *, timeout_s: float = 60.0, resume_session_id: str | None = None, on_spawn=None, on_cancel_hook=None, cwd=None) -> dict:
