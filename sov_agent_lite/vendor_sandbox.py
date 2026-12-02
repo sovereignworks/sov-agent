@@ -24,6 +24,8 @@ VENDOR_LOGIN_DIRS = {
     # .claude is RW for OAuth refresh and session logs; .claude.json is also
     # mutable CLI state/configuration, so retain RW access for CLI updates.
     "claude": ((".claude", True), (".claude.json", True)),
+    "claude-code": ((".claude", True), (".claude.json", True)),
+    "cursor-agent": ((".cursor", True), (".config/cursor", True)),
 }
 
 

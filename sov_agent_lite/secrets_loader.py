@@ -30,6 +30,7 @@ def load_secret_file(
             f"use {env_name}_FILE or CREDENTIALS_DIRECTORY"
         )
     path = file_path or os.environ.get(f'{env_name}_FILE', '').strip()
+    candidate = None
     if not path:
         cred_dir = os.environ.get('CREDENTIALS_DIRECTORY', '')
         if cred_dir:
@@ -38,14 +39,21 @@ def load_secret_file(
                 path = candidate
     if not path:
         if required:
-            raise ValueError(f"missing secret file for {env_name}")
+            location = f": {candidate}" if candidate is not None else ''
+            raise ValueError(f"missing secret file for {env_name}{location}; credential not delivered")
         return None
-    before = os.lstat(path)
+    missing_message = f"missing secret file for {env_name}: {path}; credential not delivered"
+    try:
+        before = os.lstat(path)
+    except FileNotFoundError:
+        raise FileNotFoundError(errno.ENOENT, missing_message, path) from None
     _validate(path, before)
     flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
     try:
         fd = os.open(path, flags)
     except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            raise FileNotFoundError(errno.ENOENT, missing_message, path) from None
         if exc.errno == errno.ELOOP:
             raise PermissionError(f"secret file {path} must not be a symlink") from None
         raise

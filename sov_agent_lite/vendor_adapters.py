@@ -30,6 +30,8 @@ VENDOR_SPECS = {
     "grok-build": {"binary": "grok-build", "kind": "cli"},
     "opencode": {"binary": "opencode", "kind": "cli"},
     "claude": {"binary": "claude", "kind": "cli"},
+    "claude-code": {"binary": "claude", "kind": "cli"},
+    "cursor-agent": {"binary": "cursor-agent", "kind": "cli"},
     "local": {"binary": "", "kind": "http"},
 }
 
@@ -85,7 +87,12 @@ def build_vendor_argv(client: str, model: str, *, binary: str = "", resume_sessi
         argv = [bin_name, "run", "--format", "json"] + model_args
         if resume_session_id:
             argv.extend(["--session", resume_session_id])
-    else:
+    elif name == "cursor-agent":
+        workspace_value = os.fspath(workspace) if workspace else "."
+        argv = [bin_name, "--sandbox", "disabled", "--print", "--mode=ask", "--trust", "--workspace", workspace_value, "--output-format", "stream-json"] + model_args
+        if resume_session_id:
+            argv.extend(["--resume", resume_session_id])
+    elif name in ("claude", "claude-code"):
         argv = [bin_name, "-p", "--output-format", "json", "--permission-mode", "plan"] + model_args
         if resume_session_id:
             argv.extend(["--resume", resume_session_id])
@@ -403,7 +410,7 @@ def execute_vendor_lane(lane, prompt: str, *, timeout_s: float = 60.0, resume_se
             if client == "agy":
                 stdin_prompt = json.dumps({"event": "user", "message": {"role": "user", "content": [{"type": "text", "text": prompt}]}}, ensure_ascii=False) + "\n"
                 extra_env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "1"
-            elif client in ("codex", "claude", "opencode"):
+            elif client in ("codex", "claude", "claude-code", "opencode", "cursor-agent"):
                 stdin_prompt = prompt
             else:
                 stdin_prompt = ""

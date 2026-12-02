@@ -11,6 +11,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
+from . import openrouter
 from .adapters import kill_process_group, pid_matches, run_local_http_adapter, run_subprocess_adapter
 from .db_backend import open_backend
 from .http_adapters import run_ollama_http_adapter, run_openai_http_adapter
@@ -34,15 +35,25 @@ class LaneSpec:
     binary: str = ''
     adapter_kind: str = ''
     allowed_hosts: tuple[str, ...] = ()
+    api_key_file: str | None = ''
+    budget_cap_micros: int = 0
     def __post_init__(self):
         if type(self.cost_per_call_micros) is not int or self.cost_per_call_micros < 0:
             raise ValueError('invalid cost_per_call_micros')
         if type(self.workers) is not int or self.workers < 1:
             raise ValueError('invalid workers')
+        if self.api_key_file is None:
+            object.__setattr__(self, 'api_key_file', '')
+        elif not isinstance(self.api_key_file, str):
+            raise ValueError('invalid api_key_file')
+        if type(self.budget_cap_micros) is not int or self.budget_cap_micros < 0:
+            raise ValueError('invalid budget_cap_micros')
         if self.cost_mode not in ('subscription', 'metered', 'free'):
             raise ValueError('invalid cost_mode')
-        if not isinstance(self.adapter_kind, str) or self.adapter_kind not in ('', 'cli', 'openai-http', 'ollama-http', 'stub'):
+        if not isinstance(self.adapter_kind, str) or self.adapter_kind not in ('', 'cli', 'openai-http', 'openrouter-http', 'ollama-http', 'stub'):
             raise ValueError('invalid adapter_kind')
+        if self.adapter_kind in ('openai-http', 'openrouter-http') and (self.service == 'openrouter' or self.client == 'openrouter' or self.adapter_kind == 'openrouter-http') and self.is_local is not False:
+            raise PermissionError('openrouter requires is_local=False')
         if isinstance(self.allowed_hosts, list):
             object.__setattr__(self, 'allowed_hosts', tuple(self.allowed_hosts))
         if not isinstance(self.allowed_hosts, tuple) or not all(isinstance(host, str) for host in self.allowed_hosts):
@@ -54,6 +65,18 @@ class LaneSpec:
         return '/'.join((self.client, self.service, self.model))
 
 def _default_executor(lane, prompt, timeout_s, on_spawn, on_cancel_hook=None, resume_session_id=None):
+    if lane.adapter_kind in ('openai-http', 'openrouter-http') and (lane.service == 'openrouter' or lane.client == 'openrouter' or lane.adapter_kind == 'openrouter-http'):
+        if lane.is_local is not False:
+            raise PermissionError('openrouter requires is_local=False')
+        try:
+            return openrouter.execute_openrouter(
+                openrouter.OpenRouterConfig(enabled=True, api_key_file=lane.api_key_file or None, budget_cap_micros=lane.budget_cap_micros),
+                model=lane.model, prompt=prompt,
+                estimated_cost_micros=lane.cost_per_call_micros, spent_micros=0,
+                input_tiers=('external_ok',), timeout_s=timeout_s, on_cancel_hook=on_cancel_hook,
+            )
+        except (PermissionError, ValueError) as exc:
+            return {'ok': False, 'state': 'failed', 'answer': '', 'error': str(exc)}
     if lane.adapter_kind == 'openai-http':
         return run_openai_http_adapter(lane.endpoint_url, lane.model, prompt, timeout_s=timeout_s, allowed_hosts=lane.allowed_hosts, on_cancel_hook=on_cancel_hook)
     if lane.adapter_kind == 'ollama-http':

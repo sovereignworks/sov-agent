@@ -101,7 +101,7 @@ class VendorQuotaAutopsyTests(unittest.TestCase):
             ("claude", ["claude", "-p", "--output-format", "json", "--permission-mode", "plan", "--model", "m1"], ["claude", "-p", "--output-format", "json", "--permission-mode", "plan", "--model", "m1", "--resume", sid]),
             ("grok-build", ["grok-build", "--output-format", "streaming-json", "--model", "m1"], ["grok-build", "--output-format", "streaming-json", "--model", "m1", "--resume", sid]),
         ]
-        self.assertEqual(set(VENDOR_SPECS), {"codex", "agy", "muse", "grok", "grok-build", "opencode", "claude", "local"})
+        self.assertEqual(set(VENDOR_SPECS), {"codex", "agy", "muse", "grok", "grok-build", "opencode", "claude", "local", "cursor-agent", "claude-code"})
         for client, plain, resumed in cases:
             with self.subTest(client=client):
                 self.assertEqual(build_vendor_argv(client, "m1"), plain)
