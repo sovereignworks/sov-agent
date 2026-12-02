@@ -45,6 +45,11 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+        if type(self).mode == "server_error":
+            self.send_response(500)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if type(self).mode == "large":
             self._send_json(LARGE_PAYLOAD)
             return
@@ -116,6 +121,23 @@ class HttpAdaptersGuardsAttackTests(unittest.TestCase):
         self.assertEqual(result["state"], "failed")
         self.assertEqual(result["error"], "HTTP adapter request failed")
         self.assertEqual(_Handler.followed_hits, [])
+
+    def test_extra_authorization_headers_are_redacted_in_error(self):
+        _Handler.mode = "server_error"
+        result = run_openai_http_adapter(
+            self.base_url, "m", "hi", extra_headers={"Authorization": "adapter"}
+        )
+        self.assertIs(result["ok"], False)
+        self.assertEqual(result["state"], "failed")
+        self.assertEqual(result["error"], "HTTP [REDACTED] request failed")
+        self.assertNotIn("adapter", result["error"])
+        proxy_result = run_openai_http_adapter(
+            self.base_url, "m", "hi", extra_headers={"Proxy-Authorization": "request"}
+        )
+        self.assertIs(proxy_result["ok"], False)
+        self.assertEqual(proxy_result["state"], "failed")
+        self.assertEqual(proxy_result["error"], "HTTP adapter [REDACTED] failed")
+        self.assertNotIn("request", proxy_result["error"])
 
     def test_response_exceeds_max_bytes(self):
         _Handler.mode = "large"
