@@ -1,3 +1,4 @@
+import errno
 import http.client
 import json
 import os
@@ -20,9 +21,6 @@ from sov_agent_lite.router import LaneSpec, RouterStore
 from sov_agent_lite.server import build_server, create_server, make_server
 
 _MASK = "[" + "REDACTED" + "]"
-
-# Findings: the old privacy test expected silent external prompt rewriting;
-# output truncation and PostgreSQL Decimal report serialization lacked coverage.
 
 
 class DoctorDecimalTests(unittest.TestCase):
@@ -67,7 +65,7 @@ class RouterServerTests(unittest.TestCase):
         self.secret = 'ghp_' + 'A' * 20
         self.hostname = 'host.example' + '.ts.' + 'net'
         self.ip = '.'.join(str(part) for part in (192, 168, 1, 23))
-        self.local = LaneSpec('local', 'test', 'small', 'local', is_local=True, workers=4, binary=sys.executable)
+        self.local = LaneSpec('local', 'test', 'small', 'local', is_local=True, endpoint_url="http://127.0.0.1:11434", workers=4, binary=sys.executable)
         self.remote = LaneSpec('remote', 'test', 'large', 'remote', workers=4, binary=sys.executable,
                                cost_per_call_micros=5)
         self.store = RouterStore(self.path, [self.local, self.remote], aliases={'sol': {'client': 'remote'}},
@@ -271,11 +269,12 @@ class RouterServerTests(unittest.TestCase):
             '    json.dump([os.getpid(), child.pid], stream)',
             'time.sleep(60)',
         ])
-        lane = LaneSpec('process', 'test', 'model', 'local', is_local=True,
+        # Local Python subprocess without an HTTP endpoint; P1 #9 forbids is_local=True without a verified loopback endpoint_url.
+        lane = LaneSpec('process', 'test', 'model', 'local', is_local=False,
                         binary=shlex.join(['python3', '-c', script, str(pidfile)]))
         store = RouterStore(Path(self.temp.name) / 'process.db', [lane])
         self.addCleanup(store.close)
-        status, run = store.submit_call('A', '', timeout_s=2, wait_s=6)
+        status, run = store.submit_call('A', '', timeout_s=2, wait_s=6, input_tiers=['external_ok'])
         self.assertEqual((status, run['state'], run['error']), (200, 'in_doubt', 'timeout'))
         parent, child = json.loads(pidfile.read_text())
         self.assertEqual(parent, run['child_pgid'])
@@ -289,9 +288,10 @@ class RouterServerTests(unittest.TestCase):
     @staticmethod
     def process_running(pid):
         try:
-            state = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0]
-            return state not in ('Z', 'X')
-        except FileNotFoundError:
+            state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+            return state not in ("Z", "X")
+        except FileNotFoundError as exc:
+            assert exc.errno == errno.ENOENT
             return False
 
 

@@ -2,16 +2,18 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
 import tempfile
+import time
 from contextlib import ExitStack
 from pathlib import Path
 
 from .adapters import run_local_http_adapter, run_subprocess_adapter
 from .autopsy import classify_failure
-from .privacy import redact_text
+from .privacy import is_verified_loopback_url, redact_text
 
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{7,127}$")
 _SESSION_RE = SESSION_ID_RE
@@ -194,6 +196,54 @@ def _parse_objects(text):
         if isinstance(item, (dict, list)):
             objects.append(item)
     return objects
+
+
+def _extract_quota_windows(text, service):
+    windows = []
+    observed_at = time.time()
+    fields = ('service', 'window', 'used', 'limit', 'resets_at', 'observed_at', 'confidence')
+    for obj in _parse_objects(text):
+        for node in _walk(obj):
+            candidates = []
+            if node.get('type') in ('allowance', 'quota', 'quota_window'):
+                candidates.append(node)
+                for key in ('data', 'payload'):
+                    if isinstance(node.get(key), dict):
+                        candidates.append(node[key])
+            if isinstance(node.get('quota_window'), dict):
+                candidates.append(node['quota_window'])
+            for candidate in candidates:
+                if not all(key in candidate for key in ('used', 'limit', 'window')):
+                    continue
+                window_name = candidate['window']
+                if not isinstance(window_name, str) or not window_name.strip():
+                    continue
+                limit = candidate['limit']
+                used = candidate['used']
+                resets_at = candidate.get('resets_at')
+                try:
+                    if isinstance(limit, bool) or not isinstance(limit, (int, float)) or not math.isfinite(limit) or limit <= 0:
+                        continue
+                    if used is not None and (isinstance(used, bool) or not isinstance(used, (int, float)) or not math.isfinite(used) or used < 0):
+                        continue
+                    if resets_at is not None and (isinstance(resets_at, bool) or not isinstance(resets_at, (int, float)) or not math.isfinite(resets_at) or resets_at < 0):
+                        continue
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                window = {key: candidate[key] for key in fields if key in candidate}
+                window.setdefault('service', node.get('service') or service)
+                observation = candidate.get('observed_at', observed_at)
+                try:
+                    if isinstance(observation, bool) or not isinstance(observation, (int, float)) or not math.isfinite(observation) or observation < 0:
+                        observation = observed_at
+                except (TypeError, ValueError, OverflowError):
+                    observation = observed_at
+                window['observed_at'] = observation
+                confidence = candidate.get('confidence')
+                window['confidence'] = confidence if isinstance(confidence, str) and confidence.strip() else 'observed'
+                if window not in windows:
+                    windows.append(window)
+    return windows
 
 
 def extract_session_and_answer(client: str, stdout: str) -> tuple[str | None, str]:
@@ -390,6 +440,8 @@ def execute_vendor_lane(lane, prompt: str, *, timeout_s: float = 60.0, resume_se
     binary = str(_lane_value(lane, "binary", "binary_path", default="") or "")
     endpoint = _lane_value(lane, "endpoint_url", "base_url", "endpoint", "url", default=None)
     is_local = bool(_lane_value(lane, "is_local", default=False)) or client == "local"
+    if is_local and not (endpoint and is_verified_loopback_url(str(endpoint))):
+        return {"ok": False, "state": "failed", "answer": "", "error": "is_local lane requires verified loopback endpoint_url", "session_id": None, "failure": classify_failure(1, "is_local lane requires verified loopback endpoint_url", "")}
     resources = ExitStack()
     try:
         if resume_session_id is not None:
@@ -430,6 +482,7 @@ def execute_vendor_lane(lane, prompt: str, *, timeout_s: float = 60.0, resume_se
         resources.close()
     raw_output = str(result.get("answer", "") or "")
     session_id, answer = extract_session_and_answer(client, raw_output)
+    quota_windows = _extract_quota_windows(raw_output, _lane_value(lane, "service", default=client))
     if is_local and endpoint and not answer:
         answer = raw_output
     ok = bool(result.get("ok"))
@@ -441,4 +494,7 @@ def execute_vendor_lane(lane, prompt: str, *, timeout_s: float = 60.0, resume_se
         real_rc = _result_returncode(result)
         failure_rc = real_rc if real_rc is not None else (None if timed else 1)
         failure = classify_failure(failure_rc, error, raw_output, timed_out=timed)
-    return {"ok": ok, "state": state, "answer": redact_text(answer), "error": redact_text(error), "session_id": session_id, "failure": failure}
+    response = {"ok": ok, "state": state, "answer": redact_text(answer), "error": redact_text(error), "session_id": session_id, "failure": failure}
+    if quota_windows:
+        response["quota_windows"] = quota_windows
+    return response
