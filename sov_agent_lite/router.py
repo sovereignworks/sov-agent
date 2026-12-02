@@ -286,7 +286,7 @@ class RouterStore(RouterLifecycleMixin):
                         call_id, attempt = uuid.uuid4().hex, uuid.uuid4().hex
                         cost = lane.cost_per_call_micros
                         self.backend.execute(cur, 'UPDATE budget SET reserved_micros=reserved_micros+? WHERE id=1', (cost,))
-                        self.backend.execute(cur, "INSERT INTO runs (id, caller, idempotency_key, request_hash, lane_key, state, attempt_id, lease_until, cost_micros, cost_reserved_micros, cost_actual_micros, answer, error, privacy_tier, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, 0, '', '', ?, ?, ?)", (call_id, caller, idempotency_key, digest, lane.key, attempt, lease_until, cost, cost, tier, now, now))
+                        self.backend.execute(cur, "INSERT INTO runs (id, caller, idempotency_key, request_hash, lane_key, family, state, attempt_id, lease_until, cost_micros, cost_reserved_micros, cost_actual_micros, answer, error, privacy_tier, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, 0, '', '', ?, ?, ?)", (call_id, caller, idempotency_key, digest, lane.key, lane.family, attempt, lease_until, cost, cost, tier, now, now))
                         self._events[call_id] = threading.Event()
                         self._prune_events()
                         fresh = True
@@ -376,7 +376,12 @@ class RouterStore(RouterLifecycleMixin):
     def get_run(self, call_id, *, caller) -> dict | None:
         with self._transaction() as cur:
             row = self.backend.fetchone(cur, 'SELECT * FROM runs WHERE id=? AND caller=?', (call_id, caller))
-            return dict(row) if row is not None else None
+            if row is None:
+                return None
+            result = dict(row)
+            if result.get('family') in (None, ''):
+                result['family'] = next((lane.family for lane in self.lanes if lane.key == row['lane_key']), result.get('family'))
+            return result
     def close(self):
         with self.lock:
             if self.closed:

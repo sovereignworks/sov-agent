@@ -98,7 +98,7 @@ def _skip_answer_node(node):
     role = str(node.get("role") or "").lower()
     kind = str(node.get("type") or "").lower()
     blocked = ("user", "tool", "reasoning", "thinking")
-    return role in blocked or any(word in kind for word in blocked)
+    return kind == "error" or role in blocked or any(word in kind for word in blocked)
 
 
 def _walk(value, depth=0, max_depth=_MAX_DEPTH, *, answers_only=True):
@@ -180,6 +180,25 @@ def _parse_objects(text):
     return objects
 
 
+def _extract_error(text):
+    for obj in _parse_objects(text):
+        for node in _walk(obj, answers_only=False):
+            if str(node.get("type") or "").lower() != "error":
+                continue
+            for key in ("error", "message"):
+                payload = node.get(key)
+                message = _response_text(payload).strip()
+                if message:
+                    return message[:2000]
+                for detail in _walk(payload, answers_only=False):
+                    for field in ("message", "error", "text", "detail"):
+                        message = _response_text(detail.get(field)).strip()
+                        if message:
+                            return message[:2000]
+            return json.dumps(node, ensure_ascii=False)[:2000]
+    return ""
+
+
 def _extract_quota_windows(text, service):
     windows = []
     observed_at = time.time()
@@ -247,7 +266,7 @@ def extract_session_and_answer(client: str, stdout: str) -> tuple[str | None, st
     agy_answer = ""
     muse_terminal_answer = None
     for obj in objects:
-        if isinstance(obj, dict):
+        if isinstance(obj, dict) and str(obj.get("type") or "").lower() != "error":
             if client in ("grok", "grok-build"):
                 if obj.get("type") == "text" and isinstance(obj.get("data"), str):
                     grok_parts.append(obj["data"])
@@ -295,7 +314,7 @@ def extract_session_and_answer(client: str, stdout: str) -> tuple[str | None, st
                         if isinstance(delta_obj, dict) and isinstance(delta_obj.get("text"), str):
                             agy_parts.append(delta_obj["text"])
                         else:
-                            for sub in _walk(obj, answers_only=False):
+                            for sub in _walk(obj):
                                 td = sub.get("text_delta")
                                 if isinstance(td, str):
                                     agy_parts.append(td)
@@ -409,23 +428,32 @@ def execute_vendor_lane(lane, prompt: str, *, timeout_s: float = 60.0, resume_se
                 stdin_prompt = ""
             result = run_subprocess_adapter(argv, stdin_prompt, timeout_s=timeout_s, on_spawn=on_spawn, cwd=run_cwd, extra_env=extra_env)
     except Exception as exc:
-        return {"ok": False, "state": "failed", "answer": "", "error": redact_text(str(exc)), "session_id": None, "failure": classify_failure(1, str(exc), "")}
+        error = str(exc).strip() or type(exc).__name__
+        return {"ok": False, "state": "failed", "answer": "", "error": redact_text(error), "session_id": None, "failure": classify_failure(1, error, "")}
     finally:
         resources.close()
     raw_output = str(result.get("answer", "") or "")
     session_id, answer = extract_session_and_answer(client, raw_output)
     quota_windows = _extract_quota_windows(raw_output, _lane_value(lane, "service", default=client))
-    if is_local and endpoint and not answer:
+    structured_error = _extract_error(raw_output) if not answer.strip() else ""
+    if is_local and endpoint and not answer and not structured_error:
         answer = raw_output
     ok = bool(result.get("ok"))
     state = str(result.get("state") or ("done" if ok else "failed"))
     error = str(result.get("error", "") or "")
     failure = None
-    if not ok:
+    if ok and structured_error:
+        ok, state, answer, error = False, "failed", "", structured_error
+        failure = classify_failure(1, error, raw_output)
+    if not ok or state != "done":
         timed = state == "in_doubt" or bool(result.get("timed_out"))
         real_rc = _result_returncode(result)
         failure_rc = real_rc if real_rc is not None else (None if timed else 1)
-        failure = classify_failure(failure_rc, error, raw_output, timed_out=timed)
+        if failure is None:
+            failure = classify_failure(failure_rc, error, raw_output, timed_out=timed)
+        if not error.strip():
+            error = (answer.strip() or structured_error or raw_output.strip())[:2000] or (failure or {}).get("kind") or f"cli_failed_rc_{failure_rc}"
+        answer = ""
     response = {"ok": ok, "state": state, "answer": redact_text(answer), "error": redact_text(error), "session_id": session_id, "failure": failure}
     if quota_windows:
         response["quota_windows"] = quota_windows

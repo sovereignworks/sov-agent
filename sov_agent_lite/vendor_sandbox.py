@@ -19,8 +19,8 @@ VENDOR_LOGIN_DIRS = {
     # Both paths remain RW for authentication refresh and session persistence.
     "grok": ((".grok", True), (".config/grok", True)),
     "grok-build": ((".grok", True), (".config/grok", True)),
-    # Config and data paths remain RW for provider auth/config and session writes.
-    "opencode": ((".config/opencode", True), (".local/share/opencode", True)),
+    # Config, auth, state and cache paths remain RW for provider CLI updates.
+    "opencode": ((".config/opencode", True), (".local/share/opencode", True), (".local/state/opencode", True), (".cache/opencode", True), (".opencode", True)),
     # .claude is RW for OAuth refresh and session logs; .claude.json is also
     # mutable CLI state/configuration, so retain RW access for CLI updates.
     "claude": ((".claude", True), (".claude.json", True)),
@@ -71,6 +71,10 @@ def _sandbox_argv(argv, client, resources, run_cwd, prompt_file):
     for rel, rw in VENDOR_LOGIN_DIRS.get(client, ()):
         host_path = real_host_home / rel
         if host_path.exists():
+            if host_path.is_symlink():
+                host_path = host_path.resolve()
+                if not host_path.exists():
+                    continue
             target = throwaway_home / rel
             target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             wrapped.extend(["--bind" if rw else "--ro-bind", str(host_path), str(target)])
