@@ -1,12 +1,15 @@
 """Attack tests for scripts/live_smoke.py against a real cli serve."""
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -128,6 +131,80 @@ class LiveSmokeScriptAttackTests(unittest.TestCase):
         report = json.loads(Path(out).read_text(encoding='utf-8'))
         return run, report
 
+    def _start_null_family_stub(self):
+        saved = {'marker': 'NO-TOKEN'}
+
+        class _NullFamilyHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def _authed(self):
+                return self.headers.get("Authorization") == ("Bear" + "er " + SECRET)
+
+            def _send_json(self, code, payload):
+                body = json.dumps(payload).encode('utf-8')
+                self.send_response(code)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _send_text(self, code, text):
+                body = text.encode('utf-8')
+                self.send_response(code)
+                self.send_header('Content-Type', 'text/plain; charset=utf-8')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                if self.path == '/health':
+                    self._send_json(200, {"ok": True})
+                    return
+                if not self._authed():
+                    self._send_json(401, {"error": "unauthorized"})
+                    return
+                if self.path == '/v1/me':
+                    self._send_json(200, {"caller": "smoke"})
+                elif self.path == '/v1/calls/c-null-fam':
+                    self._send_json(200, {"id": "c-null-fam", "state": "done", "answer": saved['marker'], "family": None})
+                elif self.path == '/metrics':
+                    self._send_text(200, "sov_agent_lane_up 1\n")
+                elif self.path == '/v1/doctor':
+                    self._send_json(200, {"ok": True})
+                elif self.path == '/v1/capacity':
+                    self._send_json(200, {"lanes": {"cli/cli/stub-ok": {"client": "cli", "service": "cli", "model": "stub-ok", "cost_mode": "subscription", "workers": 1}}})
+                else:
+                    self._send_json(404, {"error": "not found"})
+
+            def do_POST(self):
+                if self.path != '/v1/calls':
+                    self._send_json(404, {"error": "not found"})
+                    return
+                if not self._authed():
+                    self._send_json(401, {"error": "unauthorized"})
+                    return
+                length = int(self.headers.get('Content-Length') or 0)
+                raw = self.rfile.read(length) if length > 0 else b''
+                raw_text = raw.decode("utf-8", errors="ignore")
+                match = re.search(r"SOVOK[0-9A-F]+", raw_text)
+                marker = match.group(0) if match else 'NO-TOKEN'
+                saved['marker'] = marker
+                self._send_json(200, {"id": "c-null-fam", "call_id": "c-null-fam", "state": "done", "answer": marker, "family": None})
+
+        server = ThreadingHTTPServer(('127.0.0.1', 0), _NullFamilyHandler)
+        server.daemon_threads = True
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def _cleanup():
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+        self.addCleanup(_cleanup)
+        return 'http://127.0.0.1:' + str(server.server_address[1])
+
     def test_passing_lane_baseline_and_redacted_report(self):
         self.assertTrue(self.server['ready'])
         out = self._out()
@@ -178,14 +255,24 @@ class LiveSmokeScriptAttackTests(unittest.TestCase):
         self.assertFalse(report['lanes']['cli/cli/stub-fail']['pass'])
 
     def test_require_family_fails_when_family_missing(self):
+        url = self._start_null_family_stub()
+        out = self._out()
+        run, report = self._run_smoke(url, self.server['token'],
+                                 out, ['--require-family'])
+        self.assertEqual(run.returncode, 1)
+        self.assertIsNone(report['lanes']['cli/cli/stub-ok']['family'])
+        self.assertFalse(report['lanes']['cli/cli/stub-ok']['pass'])
+        self.assertFalse(report['ok'])
+
+    def test_require_family_passes_against_real_server(self):
         self.assertTrue(self.server['ready'])
         out = self._out()
         run, report = self._run_smoke(self.server['url'], self.server['token'],
                                  out, ['--require-family'])
-        self.assertIn(report['lanes']['cli/cli/stub-ok']['family'], (None, ''))
-        self.assertEqual(run.returncode, 1)
-        self.assertFalse(report['lanes']['cli/cli/stub-ok']['pass'])
-        self.assertFalse(report['ok'])
+        self.assertEqual(run.returncode, 0)
+        self.assertTrue(report['ok'])
+        self.assertTrue(report['lanes']['cli/cli/stub-ok']['pass'])
+        self.assertEqual(report['lanes']['cli/cli/stub-ok']['family'], 'test')
 
     def test_invalid_url_and_missing_token_exit_two(self):
         self.assertTrue(SMOKE.is_file())
