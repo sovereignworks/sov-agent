@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from .adapters import kill_process_group, pid_matches, run_local_http_adapter, run_subprocess_adapter
+from .catalog import VALID_REVIEW_TIERS, TOP_TIER_REVIEW_CAPABILITY, SMOKE_CAPABILITY, is_smoke_only_model
 from .db_backend import open_backend
 from .http_adapters import run_ollama_http_adapter, run_openai_http_adapter
 from .privacy import PRIVACY_ORDER, contains_sensitive_data, effective_privacy_tier, is_verified_loopback_url, redact_text
@@ -36,7 +37,28 @@ class LaneSpec:
     binary: str = ''
     adapter_kind: str = ''
     allowed_hosts: tuple[str, ...] = ()
+    review_tier: str | None = None
+    capabilities: tuple[str, ...] = ()
     def __post_init__(self):
+        if self.review_tier is None:
+            object.__setattr__(self, "review_tier", "smoke_only" if is_smoke_only_model(self.model) else "standard")
+        if not isinstance(self.review_tier, str) or self.review_tier not in VALID_REVIEW_TIERS:
+            raise ValueError('invalid_review_tier')
+        if isinstance(self.capabilities, list):
+            object.__setattr__(self, 'capabilities', tuple(self.capabilities))
+        if not isinstance(self.capabilities, tuple) or not all(
+            isinstance(value, str) and value and value == value.strip()
+            for value in self.capabilities
+        ):
+            raise ValueError('invalid_capabilities')
+        if self.review_tier == 'top' and (
+            not isinstance(self.model, str) or not self.model.strip()
+        ):
+            raise ValueError('top_tier_requires_explicit_model')
+        if is_smoke_only_model(self.model) and self.review_tier != 'smoke_only':
+            raise ValueError('smoke_only_model_requires_smoke_only_tier')
+        if TOP_TIER_REVIEW_CAPABILITY in self.capabilities and self.review_tier != 'top':
+            raise ValueError('top_tier_review_capability_requires_top_tier')
         if type(self.cost_per_call_micros) is not int or self.cost_per_call_micros < 0:
             raise ValueError('invalid cost_per_call_micros')
         if type(self.workers) is not int or self.workers < 1:
@@ -193,13 +215,30 @@ class RouterStore(RouterLifecycleMixin):
             seen.add(name)
             target = self.aliases[name]
             result = {**({'alias': target} if isinstance(target, str) else dict(target)), **result}
-        if set(result) - {'client', 'service', 'model', 'family', 'is_local'}:
+        return self._normalize_select(result)
+    @staticmethod
+    def _normalize_select(select):
+        if select is None:
+            return None
+        if not isinstance(select, dict):
+            raise ValueError('invalid selector')
+        result = dict(select)
+        if set(result) - {'client', 'service', 'model', 'family', 'is_local', 'review_tier', 'capability'}:
             raise ValueError('invalid selector')
         for key, value in result.items():
+            if isinstance(value, (list, dict)):
+                raise ValueError('invalid selector')
             if key != 'is_local' and not isinstance(value, str):
+                raise ValueError('invalid selector')
+            if key == 'review_tier' and value not in VALID_REVIEW_TIERS:
+                raise ValueError('invalid selector')
+            if key == 'capability' and (not value or value != value.strip()):
                 raise ValueError('invalid selector')
         return result
     def _choose(self, cur, select, tier, exclude_family, now, allowed_lane_key=None, caller=None):
+        select = self._normalize_select(select)
+        if exclude_family is not None and not isinstance(exclude_family, str):
+            raise ValueError('invalid selector')
         budget = self.backend.fetchone(cur, 'SELECT * FROM budget WHERE id=1')
         allowed_clients = None
         policy = self.caller_policies.get(caller) if caller is not None else None
@@ -227,9 +266,15 @@ class RouterStore(RouterLifecycleMixin):
                 continue
             if allowed_clients is not None and lane.client not in allowed_clients:
                 continue
-            if (tier == 'local_only' and not lane.is_local) or lane.family == exclude_family:
+            if (tier == 'local_only' and not lane.is_local) or (
+                exclude_family is not None and lane.family.casefold() == exclude_family.casefold()
+            ):
                 continue
-            if any(getattr(lane, key) != value for key, value in (select or {}).items()):
+            if any(
+                value not in lane.capabilities if key == 'capability'
+                else getattr(lane, key) != value
+                for key, value in (select or {}).items()
+            ):
                 continue
             if lane.key in self._preflight_holds:
                 continue
@@ -293,7 +338,7 @@ class RouterStore(RouterLifecycleMixin):
                         if row['request_hash'] != digest:
                             raise RuntimeError('idempotency_conflict')
                         call_id = row['id']
-                        lane = next(item for item in self.lanes if item.key == row['lane_key'])
+                        lane = next((item for item in self.lanes if item.key == row['lane_key']), None)
                     else:
                         allowed_lane_key = None
                         if resume_session_id is not None:
@@ -307,7 +352,7 @@ class RouterStore(RouterLifecycleMixin):
                         call_id, attempt = uuid.uuid4().hex, uuid.uuid4().hex
                         cost = lane.cost_per_call_micros
                         self.backend.execute(cur, 'UPDATE budget SET reserved_micros=reserved_micros+? WHERE id=1', (cost,))
-                        self.backend.execute(cur, "INSERT INTO runs (id, caller, idempotency_key, request_hash, lane_key, family, state, attempt_id, lease_until, cost_micros, cost_reserved_micros, cost_actual_micros, answer, error, privacy_tier, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, 0, '', '', ?, ?, ?)", (call_id, caller, idempotency_key, digest, lane.key, lane.family, attempt, lease_until, cost, cost, tier, now, now))
+                        self.backend.execute(cur, "INSERT INTO runs (id, caller, idempotency_key, request_hash, lane_key, family, review_tier, state, attempt_id, lease_until, cost_micros, cost_reserved_micros, cost_actual_micros, answer, error, privacy_tier, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, 0, '', '', ?, ?, ?)", (call_id, caller, idempotency_key, digest, lane.key, lane.family, lane.review_tier, attempt, lease_until, cost, cost, tier, now, now))
                         self._events[call_id] = threading.Event()
                         self._prune_events()
                         fresh = True
@@ -405,8 +450,11 @@ class RouterStore(RouterLifecycleMixin):
             if row is None:
                 return None
             result = dict(row)
-            if result.get('family') in (None, ''):
-                result['family'] = next((lane.family for lane in self.lanes if lane.key == row['lane_key']), result.get('family'))
+            lane = next((item for item in self.lanes if item.key == row['lane_key']), None)
+            if result.get('family') in (None, '') and lane is not None:
+                result['family'] = lane.family
+            if result.get('review_tier') is None:
+                result['review_tier'] = lane.review_tier if lane is not None else None
             return result
     def close(self):
         with self.lock:
