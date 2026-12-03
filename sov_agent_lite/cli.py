@@ -98,10 +98,11 @@ def _serve(args, tokens):
     loaded = _load_config(args.config)
     _, _, data = loaded
     raw_lanes = data.get('lanes', [])
-    run_preflight(raw_lanes, data, tokens=tokens,
+    preflight_result = run_preflight(raw_lanes, data, tokens=tokens,
                   tokens_file=args.tokens_file, dsn_file=args.dsn_file,
                   db=getattr(args, '_explicit_db', args.db))
     store = _store(args.db, loaded=loaded)
+    store.set_preflight_holds(preflight_result.get("held_lanes", {}))
     server = None
     stop = threading.Event()
     thread = None
