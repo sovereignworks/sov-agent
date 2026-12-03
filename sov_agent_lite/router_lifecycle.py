@@ -205,8 +205,14 @@ class RouterLifecycleMixin:
             for row in self.backend.fetchall(cur, 'SELECT lane_key, state, count(*) AS total FROM runs GROUP BY lane_key, state'):
                 if row['lane_key'] in counts:
                     counts[row['lane_key']][row['state']] = row['total']
-            for row in self.backend.fetchall(cur, 'SELECT lane_key FROM lane_holds WHERE held_until>?', (time.time(),)):
+            for row in self.backend.fetchall(cur, 'SELECT lane_key, reason FROM lane_holds WHERE held_until>?', (time.time(),)):
                 if row['lane_key'] in counts:
                     counts[row['lane_key']]['held'] = True
+                    if row['reason']:
+                        counts[row['lane_key']]['hold_reason'] = row['reason']
+            for lane_key, reason in self._preflight_holds.items():
+                if lane_key in counts:
+                    counts[lane_key]['held'] = True
+                    counts[lane_key]['hold_reason'] = reason
             budget = self.backend.fetchone(cur, 'SELECT * FROM budget WHERE id=1')
             return {'lanes': counts, 'aliases': {name: self.resolve_select({'alias': name}) for name in self.aliases}, 'budget': dict(budget), 'quota': self.quota_tracker.snapshot()}

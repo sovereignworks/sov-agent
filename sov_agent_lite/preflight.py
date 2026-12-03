@@ -1,12 +1,14 @@
 """Fail-closed startup checks with sanitized diagnostics."""
 import errno
 import http.client
+import logging
 import math
 import os
 import re
 import shlex
 import shutil
 import stat
+import sys
 from urllib.parse import urlsplit
 
 from .openrouter import OPENROUTER_ENDPOINT_URL
@@ -220,7 +222,7 @@ def check_credentials(raw_config, lanes, *, tokens=None, tokens_file=None,
 
     config = _openrouter(raw_config)
     keys = [
-        _get(lane, "api_key_file") or config.get("api_key_file")
+        _get(lane, "api_key_file") or _get(lane, "credential_file") or config.get("api_key_file")
         for lane in lanes if _kind(lane) == "openrouter"
     ]
     if config.get("enabled") is True and not keys:
@@ -291,28 +293,63 @@ def run_preflight(lanes, raw_config, *, tokens=None, tokens_file=None, dsn_file=
                   db=None, which=shutil.which, openrouter_probe=None,
                   timeout_s=5.0) -> dict:
     validate_preflight_config(lanes, raw_config)
-    lanes, errors = list(lanes), []
-    checks = (
-        lambda: check_bwrap(lanes, which=which),
-        lambda: check_lane_binaries(lanes, which=which),
-        lambda: check_credentials(
-            raw_config, lanes, tokens=tokens, tokens_file=tokens_file,
-            dsn_file=dsn_file, db=db,
-        ),
-        lambda: check_openrouter_reachability(
-            raw_config, lanes, probe_fn=openrouter_probe, timeout_s=timeout_s,
-        ),
-    )
-    for check in checks:
-        try:
-            check()
-        except PreflightError as exc:
-            errors.append(str(exc))
-    if errors:
-        raise PreflightError("; ".join(errors))
-    return {
-        "ok": True,
-        "cli_lanes": sum(_kind(lane) == "cli" for lane in lanes),
-        "openrouter_enabled": _openrouter(raw_config).get("enabled") is True
-        or any(_kind(lane) == "openrouter" for lane in lanes),
-    }
+    lanes = list(lanes)
+    check_bwrap(lanes, which=which)
+    config = _openrouter(raw_config)
+    has_openrouter_lanes = any(_kind(lane) == "openrouter" for lane in lanes)
+    if has_openrouter_lanes:
+        global_config = dict(raw_config)
+        global_config["openrouter"] = {**config, "enabled": False}
+        global_lanes = [lane for lane in lanes if _kind(lane) != "openrouter"]
+    else:
+        global_config = raw_config
+        global_lanes = lanes
+    check_credentials(global_config, global_lanes, tokens=tokens, tokens_file=tokens_file, dsn_file=dsn_file, db=db)
+    if config.get("enabled") is True and not has_openrouter_lanes:
+        check_openrouter_reachability(raw_config, lanes, probe_fn=openrouter_probe, timeout_s=timeout_s)
+    enabled_lanes = [lane for lane in lanes if _kind(lane) is not None]
+    usable_lanes = []
+    held_lanes = {}
+    all_lane_errors = []
+    for lane in enabled_lanes:
+        lane_key = f"{_get(lane, 'client', '')}/{_get(lane, 'service', '')}/{_get(lane, 'model', '')}"
+        lane_errors = []
+        kind = _kind(lane)
+        if kind == "cli":
+            try:
+                check_lane_binaries([lane], which=which)
+            except PreflightError as exc:
+                lane_errors.append(str(exc))
+        if kind == "openrouter":
+            key = _get(lane, "api_key_file") or _get(lane, "credential_file") or config.get("api_key_file")
+            if not isinstance(key, str) or not key.strip():
+                lane_errors.append("preflight_failed: missing openrouter credential file")
+            else:
+                try:
+                    check_secret_file(key, "openrouter_api_key")
+                except PreflightError as exc:
+                    lane_errors.append(str(exc))
+            try:
+                check_openrouter_reachability(raw_config, [lane], probe_fn=openrouter_probe, timeout_s=timeout_s)
+            except PreflightError as exc:
+                lane_errors.append(str(exc))
+        if kind != "openrouter":
+            for field in ("api_key_file", "credential_file"):
+                path = _get(lane, field)
+                if path is not None:
+                    try:
+                        check_secret_file(path, "credential")
+                    except PreflightError as exc:
+                        lane_errors.append(str(exc))
+        if lane_errors:
+            reason = "; ".join(lane_errors)
+            held_lanes[lane_key] = reason
+            all_lane_errors.append(reason)
+            safe_lane_key = f"{_name(_get(lane, 'client', ''))}/{_name(_get(lane, 'service', ''))}/{_name(_get(lane, 'model', ''))}"
+            logging.getLogger(__name__).error("preflight_lane_unavailable lane=%s reason=%s", safe_lane_key, reason)
+            sys.stderr.write(f"preflight_lane_unavailable: {safe_lane_key}: {reason}\n")
+        else:
+            usable_lanes.append(lane_key)
+    if enabled_lanes and len(usable_lanes) == 0:
+        raise PreflightError("; ".join(all_lane_errors))
+    return {"ok": True, "cli_lanes": sum(_kind(lane) == "cli" for lane in lanes), "openrouter_enabled": _openrouter(raw_config).get("enabled") is True or any(_kind(lane) == "openrouter" for lane in lanes), "usable_lanes": usable_lanes, "held_lanes": held_lanes}

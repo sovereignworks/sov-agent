@@ -79,7 +79,7 @@ class _NoCapacity(LookupError, RuntimeError):
         self.busy = busy
 
 class RouterStore(RouterLifecycleMixin):
-    def __init__(self, db_path, lanes, *, aliases=None, budget_cap_micros=0, executor=None, max_workers=4, lease_s=120.0, privacy_floor='external_ok', auto_migrate=True, caller_policies=None, in_doubt_release_s: float = 3600.0):
+    def __init__(self, db_path, lanes, *, aliases=None, budget_cap_micros=0, executor=None, max_workers=4, lease_s=120.0, privacy_floor='external_ok', auto_migrate=True, caller_policies=None, in_doubt_release_s: float = 3600.0, preflight_holds: dict[str, str] | None = None):
         if privacy_floor not in PRIVACY_ORDER or lease_s <= 0:
             raise ValueError('invalid privacy floor or lease')
         if type(budget_cap_micros) is not int or budget_cap_micros < 0:
@@ -88,6 +88,7 @@ class RouterStore(RouterLifecycleMixin):
             raise ValueError('invalid in_doubt_release_s')
         self.in_doubt_release_s = float(in_doubt_release_s)
         self.lanes = list(lanes)
+        self._preflight_holds = {str(k): str(v) for k, v in (preflight_holds or {}).items()}
         if len({lane.key for lane in self.lanes}) != len(self.lanes):
             raise ValueError('duplicate lane')
         self.aliases = dict(aliases or {})
@@ -122,6 +123,8 @@ class RouterStore(RouterLifecycleMixin):
             self.backend.execute(cur, 'INSERT INTO budget (id, cap_micros, spent_micros, reserved_micros) VALUES (?, ?, 0, 0) ON CONFLICT(id) DO UPDATE SET cap_micros = excluded.cap_micros', (1, budget_cap_micros))
         self._load_persisted_quota()
         self.pool = ThreadPoolExecutor(max_workers=max_workers)
+    def set_preflight_holds(self, holds: dict[str, str]) -> None:
+        self._preflight_holds = {str(k): str(v) for k, v in (holds or {}).items()}
     @contextmanager
     def _transaction(self):
         with self.lock:
@@ -222,6 +225,8 @@ class RouterStore(RouterLifecycleMixin):
             if (tier == 'local_only' and not lane.is_local) or lane.family == exclude_family:
                 continue
             if any(getattr(lane, key) != value for key, value in (select or {}).items()):
+                continue
+            if lane.key in self._preflight_holds:
                 continue
             if self.backend.fetchone(cur, 'SELECT 1 AS one FROM lane_holds WHERE lane_key=? AND held_until>?', (lane.key, now)):
                 continue
