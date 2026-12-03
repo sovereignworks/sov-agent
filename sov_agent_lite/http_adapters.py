@@ -15,6 +15,10 @@ _HOUSE_NETS = tuple(ipaddress.ip_network(net) for net in (
 ))
 
 
+class _RedirectProhibitedError(ValueError):
+    pass
+
+
 def _ip(value):
     address = ipaddress.ip_address(value)
     if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
@@ -209,7 +213,7 @@ def _run(endpoint_url, model, prompt, *, ollama, timeout_s, max_bytes,
         response = conn.getresponse()
         received = True
         if 300 <= response.status < 400:
-            raise ValueError('HTTP redirects are prohibited')
+            raise _RedirectProhibitedError('HTTP redirects are prohibited')
         if not 200 <= response.status < 300:
             raise ValueError('HTTP status ' + str(response.status))
         if response.getheader('Content-Encoding', 'identity').lower() != 'identity':
@@ -244,7 +248,9 @@ def _run(endpoint_url, model, prompt, *, ollama, timeout_s, max_bytes,
         # Never expose server bodies, reason phrases, headers, or exception text.
         # Fixed diagnostics also prevent encoded or transformed credential leaks.
         state = 'in_doubt' if sending and (not received or cancelled.is_set()) else 'failed'
-        error = 'Request cancelled' if cancelled.is_set() else 'HTTP adapter request failed'
+        error = ('Request cancelled' if cancelled.is_set() else
+                 'HTTP redirects are prohibited' if isinstance(exc, _RedirectProhibitedError) else
+                 'HTTP adapter request failed')
         for secret in secrets:
             error = error.replace(secret, '[REDACTED]')
         return _result(state, error=error)
