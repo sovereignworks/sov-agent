@@ -12,7 +12,7 @@ import sys
 from urllib.parse import urlsplit
 
 from .openrouter import OPENROUTER_ENDPOINT_URL
-from .router import LaneSpec
+from .router import LaneSpec, _normalize_credential_env
 from .vendor_adapters import VENDOR_SPECS
 
 
@@ -51,9 +51,22 @@ def _openrouter(raw_config):
     return config
 
 
+def _lane_credentials(lane):
+    value = _get(lane, 'credential_env')
+    if isinstance(lane, LaneSpec):
+        return value or ()
+    try:
+        return _normalize_credential_env(value) or ()
+    except ValueError:
+        raise PreflightError('preflight_failed: invalid credential_env') from None
+
+
 def validate_preflight_config(lanes, raw_config):
     _validate_lanes(lanes)
     _openrouter(raw_config)
+    for lane in lanes:
+        if _get(lane, 'enabled') is not False:
+            _lane_credentials(lane)
 
 
 def _kind(lane):
@@ -73,7 +86,7 @@ def _name(value):
     return value if re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", value) else "invalid"
 
 
-def check_secret_file(path: str, label: str) -> None:
+def check_secret_file(path: str, label: str, *, _return_contents=False) -> str | None:
     label = label if label in {"tokens", "dsn", "credential", "openrouter_api_key"} else "credential"
 
     def fail(reason):
@@ -107,8 +120,14 @@ def check_secret_file(path: str, label: str) -> None:
             contents = stream.read(MAX_SECRET_BYTES + 1)
         if len(contents) > MAX_SECRET_BYTES:
             fail("credential file too large")
-        if not contents.decode("utf-8").strip():
+        decoded = contents.decode("utf-8")
+        if not decoded.strip():
             fail("empty credential file")
+        if _return_contents:
+            secret_value = decoded.rstrip('\r\n')
+            if '\x00' in secret_value:
+                fail("invalid credential file contents")
+            return secret_value
     except FileNotFoundError:
         fail("missing credential file")
     except UnicodeError:
@@ -175,6 +194,18 @@ def check_credentials(raw_config, lanes, *, tokens=None, tokens_file=None,
                       dsn_file=None, db=None):
     validate_preflight_config(lanes, raw_config)
     errors = []
+    for lane in lanes:
+        if _get(lane, 'enabled') is False:
+            continue
+        safe_key = '/'.join(_name(_get(lane, field, '')) for field in ('client', 'service', 'model'))
+        for env_name, file_path in _lane_credentials(lane):
+            safe_filename = _name(os.path.basename(file_path))
+            try:
+                check_secret_file(file_path, 'credential')
+            except Exception:
+                raise PreflightError(
+                    f'preflight_failed: credential not delivered for lane {safe_key}: {safe_filename}'
+                ) from None
     if tokens is not None and (
         not isinstance(tokens, dict)
         or not any(str(k).strip() and str(v).strip() for k, v in tokens.items())
