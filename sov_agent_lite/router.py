@@ -23,6 +23,44 @@ from .vendor_adapters import SESSION_ID_RE, VENDOR_SPECS, execute_vendor_lane, v
 from .workspaces import create_author_workspace, resolve_deadline_s
 
 
+def _normalize_credential_env(value):
+    import re
+
+    if value is None:
+        return None
+    forbidden = {
+        'HOME', 'PATH', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'PYTHONPATH',
+        'PYTHONSTARTUP', 'BASH_ENV', 'ENV', 'XDG_CONFIG_HOME',
+        'XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME',
+        'SOV_AGENT_SANDBOX', 'GROK_SANDBOX', 'OPENCODE_DISABLE_WRITE',
+        'GIT_TERMINAL_PROMPT', 'AGY_CLI_DISABLE_AUTO_UPDATE',
+    }
+    entries = [value] if isinstance(value, dict) else value
+    if not isinstance(entries, (list, tuple)):
+        raise ValueError('invalid credential_env')
+    normalized = []
+    for entry in entries:
+        if isinstance(entry, dict):
+            if set(entry) != {'env', 'file'}:
+                raise ValueError('invalid credential_env')
+            env_name, file_path = entry['env'], entry['file']
+        elif isinstance(entry, (list, tuple)) and len(entry) == 2:
+            env_name, file_path = entry
+        else:
+            raise ValueError('invalid credential_env')
+        if (
+            not isinstance(env_name, str)
+            or re.fullmatch(r'\A[A-Z_][A-Z0-9_]{0,127}\Z', env_name) is None
+            or env_name in forbidden
+            or not isinstance(file_path, str)
+            or not file_path
+            or any(char in file_path for char in ('\x00', '\r', '\n'))
+        ):
+            raise ValueError('invalid credential_env')
+        normalized.append((env_name, file_path))
+    return tuple(normalized)
+
+
 @dataclass(frozen=True)
 class LaneSpec:
     client: str
@@ -40,7 +78,9 @@ class LaneSpec:
     review_tier: str | None = None
     capabilities: tuple[str, ...] = ()
     allowed_roles: tuple[str, ...] = ()
+    credential_env: dict | tuple | list | None = None
     def __post_init__(self):
+        object.__setattr__(self, 'credential_env', _normalize_credential_env(self.credential_env))
         if self.review_tier is None:
             object.__setattr__(self, "review_tier", "smoke_only" if is_smoke_only_model(self.model) else "standard")
         if not isinstance(self.review_tier, str) or self.review_tier not in VALID_REVIEW_TIERS:

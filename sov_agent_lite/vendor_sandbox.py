@@ -27,7 +27,26 @@ VENDOR_LOGIN_DIRS = {
 }
 
 
-def _sandbox_argv(argv, client, resources, run_cwd, prompt_file, *, writable_cwd: bool = False):
+ALLOWED_BASE_ENV_VARS = (
+    "PATH", "LANG", "LC_ALL", "TERM", "TMPDIR", "SSL_CERT_FILE",
+    "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "TZ",
+)
+
+
+ALLOWED_GUARD_ENV_VARS = frozenset({"GROK_SANDBOX", "OPENCODE_DISABLE_WRITE", "GIT_TERMINAL_PROMPT"})
+
+
+def _coerce_env(source):
+    if not source:
+        return {}
+    items = source.items() if isinstance(source, dict) else source
+    coerced = {}
+    for key, value in items:
+        coerced[str(key)] = str(value)
+    return coerced
+
+
+def _sandbox_argv(argv, client, resources, run_cwd, prompt_file, *, writable_cwd: bool = False, lane_env=None, extra_env=None, credential_env=None):
     if "SOV_AGENT_SANDBOX" in os.environ:
         val = os.environ["SOV_AGENT_SANDBOX"]
         if val.strip().lower() not in ("", "bwrap"):
@@ -40,13 +59,15 @@ def _sandbox_argv(argv, client, resources, run_cwd, prompt_file, *, writable_cwd
     os.chmod(throwaway_home, 0o700)
     home = str(throwaway_home)
     # Override inherited XDG homes in both the subprocess environment and bwrap.
-    extra_env = {
+    sandbox_env = {
         "HOME": home,
         "XDG_CONFIG_HOME": f"{home}/.config",
         "XDG_DATA_HOME": f"{home}/.local/share",
         "XDG_STATE_HOME": f"{home}/.local/state",
         "XDG_CACHE_HOME": f"{home}/.cache",
     }
+    if client == "agy":
+        sandbox_env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "1"
     # Create .local explicitly so intermediate directories are also private.
     for rel in (".config", ".local", ".local/share", ".local/state", ".cache"):
         directory = throwaway_home / rel
@@ -57,7 +78,19 @@ def _sandbox_argv(argv, client, resources, run_cwd, prompt_file, *, writable_cwd
     for path in ("/bin", "/lib", "/lib64", "/etc", "/opt"):
         wrapped.extend(["--ro-bind-try", path, path])
     wrapped.extend(["--bind", home, home])
-    for key, value in extra_env.items():
+    base_env = {key: os.environ[key] for key in ALLOWED_BASE_ENV_VARS if key in os.environ}
+    base_env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
+    base_env["NO_PROXY"] = "127.0.0.1,localhost,::1"
+    subprocess_env = {}
+    subprocess_env.update(base_env)
+    subprocess_env.update(_coerce_env(credential_env))
+    subprocess_env.update(_coerce_env(lane_env))
+    subprocess_env.update(_coerce_env(extra_env))
+    subprocess_env.update(sandbox_env)
+    setenv_env = {}
+    setenv_env.update({key: value for key, value in _coerce_env(extra_env).items() if key in ALLOWED_GUARD_ENV_VARS})
+    setenv_env.update(sandbox_env)
+    for key, value in setenv_env.items():
         wrapped.extend(["--setenv", key, value])
     wrapped.extend(["--bind" if writable_cwd else "--ro-bind", run_cwd, run_cwd, "--chdir", run_cwd])
     if prompt_file and os.path.exists(prompt_file):
@@ -79,4 +112,4 @@ def _sandbox_argv(argv, client, resources, run_cwd, prompt_file, *, writable_cwd
             target = throwaway_home / rel
             target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             wrapped.extend(["--bind" if rw else "--ro-bind", str(host_path), str(target)])
-    return (wrapped + ["--"] + argv), extra_env
+    return (wrapped + ["--"] + argv), subprocess_env

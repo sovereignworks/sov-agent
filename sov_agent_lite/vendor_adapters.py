@@ -407,7 +407,25 @@ def _execute_vendor_lane_with_effort(effort: str | None, lane, prompt: str, *, t
     if is_local and not (endpoint and is_verified_loopback_url(str(endpoint))):
         return {"ok": False, "state": "failed", "answer": "", "error": "is_local lane requires verified loopback endpoint_url", "session_id": None, "failure": classify_failure(1, "is_local lane requires verified loopback endpoint_url", "")}
     resources = ExitStack()
+    lane_env = {}
+    credential_failure = None
     try:
+        from .preflight import check_secret_file
+        from .router import LaneSpec, _normalize_credential_env
+
+        credential_env = _lane_value(lane, "credential_env", default=None)
+        if not isinstance(lane, LaneSpec):
+            credential_env = _normalize_credential_env(credential_env)
+        lane_key = _lane_value(lane, "key", default=None)
+        if lane_key is None:
+            lane_key = '/'.join(str(_lane_value(lane, name, default='')) for name in ('client', 'service', 'model'))
+        for env_name, file_path in credential_env or ():
+            credential_failure = f"credential not delivered for lane {lane_key}: {os.path.basename(file_path)}"
+            try:
+                lane_env[env_name] = check_secret_file(file_path, "credential", _return_contents=True)
+            except Exception:
+                raise RuntimeError(credential_failure) from None
+        credential_failure = None
         if resume_session_id is not None:
             validate_session_id(resume_session_id)
         if is_local and endpoint:
@@ -431,23 +449,25 @@ def _execute_vendor_lane_with_effort(effort: str | None, lane, prompt: str, *, t
                     if fd is not None:
                         os.close(fd)
             argv = build_vendor_argv(client, model, binary=binary, resume_session_id=resume_session_id, prompt=prompt, prompt_file=prompt_file, workspace=run_cwd, timeout_s=timeout_s, effort=effort or "medium")
-            argv, extra_env = _sandbox_argv(argv, client, resources, run_cwd, prompt_file, writable_cwd=writable_workspace)
+            guard_env = {}
             if not writable_workspace and client in ("grok", "grok-build"):
-                extra_env["GROK_SANDBOX"] = "read-only"
-                extra_env["GIT_TERMINAL_PROMPT"] = "0"
+                guard_env["GROK_SANDBOX"] = "read-only"
+                guard_env["GIT_TERMINAL_PROMPT"] = "0"
             elif not writable_workspace and client == "opencode":
-                extra_env["OPENCODE_DISABLE_WRITE"] = "1"
-                extra_env["GIT_TERMINAL_PROMPT"] = "0"
+                guard_env["OPENCODE_DISABLE_WRITE"] = "1"
+                guard_env["GIT_TERMINAL_PROMPT"] = "0"
+            argv, subprocess_env = _sandbox_argv(argv, client, resources, run_cwd, prompt_file, writable_cwd=writable_workspace, extra_env=guard_env, credential_env=lane_env)
             if client == "agy":
                 stdin_prompt = json.dumps({"event": "user", "message": {"role": "user", "content": [{"type": "text", "text": prompt}]}}, ensure_ascii=False) + "\n"
-                extra_env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "1"
             elif client in ("codex", "claude", "opencode"):
                 stdin_prompt = prompt
             else:
                 stdin_prompt = ""
-            result = run_subprocess_adapter(argv, stdin_prompt, timeout_s=timeout_s, on_spawn=on_spawn, cwd=run_cwd, extra_env=extra_env)
+            result = run_subprocess_adapter(argv, stdin_prompt, timeout_s=timeout_s, on_spawn=on_spawn, cwd=run_cwd, extra_env=subprocess_env, exact_env=True)
     except Exception as exc:
-        error = str(exc).strip() or type(exc).__name__
+        error = credential_failure if credential_failure is not None else (str(exc).strip() or type(exc).__name__)
+        for secret_value in lane_env.values():
+            error = error.replace(secret_value, '[redacted]')
         return {"ok": False, "state": "failed", "answer": "", "error": redact_text(error), "session_id": None, "failure": classify_failure(1, error, "")}
     finally:
         resources.close()

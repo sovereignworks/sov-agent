@@ -135,7 +135,7 @@ def _feed(pipe, prompt):
             pass
 
 
-def run_subprocess_adapter(argv, prompt, *, timeout_s=60.0, max_output_bytes=None, max_stdout_bytes=2 * 1024 * 1024, max_stderr_bytes=256 * 1024, cwd=None, on_spawn=None, extra_env: dict[str, str] | None = None) -> dict:
+def run_subprocess_adapter(argv, prompt, *, timeout_s=60.0, max_output_bytes=None, max_stdout_bytes=2 * 1024 * 1024, max_stderr_bytes=256 * 1024, cwd=None, on_spawn=None, extra_env: dict[str, str] | None = None, exact_env: bool = False) -> dict:
     if max_output_bytes is not None:
         max_stdout_bytes = max_output_bytes
     if timeout_s <= 0 or max_stdout_bytes < 0 or max_stderr_bytes < 0:
@@ -146,7 +146,12 @@ def run_subprocess_adapter(argv, prompt, *, timeout_s=60.0, max_output_bytes=Non
     cgroup = None
     started_threads = []
     try:
-        proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False, start_new_session=True, env=scrubbed_env(extra_env), cwd=cwd, bufsize=0)
+        if exact_env and extra_env is not None:
+            popen_env = {str(k): str(v) for k, v in extra_env.items()}
+            popen_env.setdefault("NO_PROXY", "127.0.0.1,localhost,::1")
+        else:
+            popen_env = scrubbed_env(extra_env)
+        proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False, start_new_session=True, env=popen_env, cwd=cwd, bufsize=0)
         ticks = read_proc_start_ticks(proc.pid)
         cgroup = _attach_call_cgroup(proc.pid)
         if on_spawn is not None:
