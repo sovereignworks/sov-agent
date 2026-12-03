@@ -1,0 +1,2 @@
+# Helm approved 2026-12-03T00:00Z: VENDOR_SPECS gained cursor-agent and claude-code
+tests/test_vendor_quota_autopsy.py::VendorQuotaAutopsyTests.test_vendor_argv_and_extraction

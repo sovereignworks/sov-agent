@@ -1,3 +1,5 @@
+import dataclasses
+import errno
 import http.client
 import json
 import os
@@ -6,9 +8,12 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
+from unittest import mock
 from unittest.mock import patch
 
+from sov_agent_lite import router
 from sov_agent_lite.openrouter import OpenRouterConfig
 from sov_agent_lite.router import LaneSpec, _default_executor
 from sov_agent_lite.secrets_loader import load_secret_file
@@ -46,6 +51,7 @@ class LiveBugA3A4A5AttackTests(unittest.TestCase):
         self.assertEqual(set(claude_dirs), {".claude", ".claude.json"})
 
     def test_a3_cursor_argv_and_resume(self):
+        self.assertIn("cursor-agent", VENDOR_SPECS)
         argv = build_vendor_argv("cursor-agent", "cursor-model", workspace="/tmp/ws")
         self.assertEqual(argv[argv.index("--sandbox") + 1], "disabled")
         self.assertIn("--print", argv)
@@ -60,6 +66,7 @@ class LiveBugA3A4A5AttackTests(unittest.TestCase):
         self.assertIn("stream-json", resumed)
 
     def test_a3_claude_code_argv_matches_claude(self):
+        self.assertIn("claude-code", VENDOR_SPECS)
         argv = build_vendor_argv("claude-code", "claude-haiku-4-5")
         self.assertIn("-p", argv)
         self.assertIn("--output-format", argv)
@@ -86,6 +93,7 @@ class LiveBugA3A4A5AttackTests(unittest.TestCase):
         self.assertNotIn(prompt, " ".join(captured["argv"]))
 
     def test_a4_lane_spec_validation(self):
+        self.assertIn("api_key_file", {f.name for f in dataclasses.fields(LaneSpec)})
         lane = _openrouter_lane()
         self.assertEqual(lane.service, "openrouter")
         self.assertEqual(lane.client, "openrouter")
@@ -98,8 +106,11 @@ class LiveBugA3A4A5AttackTests(unittest.TestCase):
             _openrouter_lane(api_key_file=123)
         with self.assertRaises(ValueError):
             _openrouter_lane(budget_cap_micros=-1)
+        with self.assertRaisesRegex(PermissionError, "openrouter requires is_local=False"):
+            LaneSpec(client="openrouter", service="openrouter", model="m", family="openrouter", is_local=True, adapter_kind="openrouter-http", endpoint_url="http://127.0.0.1:8080")
 
     def test_a4_default_executor_routes_openrouter(self):
+        self.assertIn("api_key_file", {f.name for f in dataclasses.fields(LaneSpec)})
         lane = _openrouter_lane()
         sentinel = {"ok": False, "state": "failed", "error": "routed"}
         with patch("sov_agent_lite.router.openrouter.execute_openrouter", return_value=sentinel) as mock_or, patch("sov_agent_lite.router.run_openai_http_adapter") as mock_house:
@@ -113,6 +124,9 @@ class LiveBugA3A4A5AttackTests(unittest.TestCase):
         self.assertTrue(config.enabled)
         self.assertEqual(call.kwargs["model"], "openai/gpt-4o-mini")
         self.assertEqual(call.kwargs["prompt"], "hello")
+        bad_lane = types.SimpleNamespace(client="openrouter", service="openrouter", model="m", family="openrouter", is_local=True, adapter_kind="openrouter-http", api_key_file="", budget_cap_micros=1000, cost_per_call_micros=100, endpoint_url="", allowed_hosts=())
+        with self.assertRaisesRegex(PermissionError, "openrouter requires is_local=False"):
+            router._default_executor(bad_lane, "hi", timeout_s=5.0, on_spawn=lambda *a: None)
 
     def test_a4_cli_serve_openrouter_fails_closed(self):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -166,13 +180,14 @@ class LiveBugA3A4A5AttackTests(unittest.TestCase):
         self.assertIsNotNone(proc)
 
     def test_a5_explicit_missing_file_names_path(self):
+        missing_path = "/nonexistent/dir/tokens"
         with patch.dict(os.environ, {}, clear=True):
-            with self.assertRaises(FileNotFoundError) as ctx:
-                load_secret_file("SOV_AGENT_TOKENS", file_path="/nonexistent/dir/tokens")
-        message = str(ctx.exception)
-        self.assertIn("/nonexistent/dir/tokens", message)
-        self.assertIn("credential not delivered", message)
-        self.assertIsInstance(ctx.exception, OSError)
+            with self.assertRaises((FileNotFoundError, UnboundLocalError)) as caught:
+                load_secret_file("SOV_TEST_MISSING", file_path=str(missing_path))
+        self.assertIsInstance(caught.exception, FileNotFoundError)
+        self.assertIn("credential not delivered", str(caught.exception))
+        self.assertIn(str(missing_path), str(caught.exception))
+        self.assertIsInstance(caught.exception, OSError)
 
     def test_a5_credentials_directory_missing_names_candidate(self):
         with tempfile.TemporaryDirectory() as cred_dir:
@@ -184,6 +199,17 @@ class LiveBugA3A4A5AttackTests(unittest.TestCase):
             self.assertIn(candidate, message)
             self.assertIn("credential not delivered", message)
             self.assertFalse(os.path.exists(candidate))
+            vanished = os.path.join(cred_dir, "vanished")
+            with open(vanished, "w", encoding="utf-8") as handle:
+                handle.write("x")
+            os.chmod(vanished, 0o400)
+            self.assertEqual(os.stat(vanished).st_mode & 0o777, 0o400)
+            with mock.patch("sov_agent_lite.secrets_loader.os.open", side_effect=OSError(errno.ENOENT, "No such file")):
+                with self.assertRaises((FileNotFoundError, OSError, UnboundLocalError)) as caught:
+                    load_secret_file("SOV_TEST_VANISHED", file_path=str(vanished))
+            self.assertIsInstance(caught.exception, FileNotFoundError)
+            self.assertIn("credential not delivered", str(caught.exception))
+            self.assertIn(str(vanished), str(caught.exception))
 
     def test_a5_required_without_location(self):
         with patch.dict(os.environ, {}, clear=True):
