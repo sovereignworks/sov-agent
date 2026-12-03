@@ -41,9 +41,13 @@ jobs:
           SOV_AGENT_TEST_DSN: postgresql://postgres:testpass@127.0.0.1:5432/sov_agent_test
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          python3 -m pip install --no-deps "git+https://github.com/sovereignworks/sov-qa.git@7d67e2c62a5464939d49e02183bdd82fbe2b6b1d"
-          CHANGED=$(git diff --name-only "$BASE_SHA"...HEAD -- 'tests/*.py')
-          if [ -n "$CHANGED" ]; then
-            for f in $CHANGED; do python3 -W error -m sov_qa.test_gate "$f"; done
+          python3 -m pip install --no-deps "git+https://github.com/sovereignworks/sov-qa.git@2556c491"
+          CHANGED_TESTS=$(git diff --name-only "$BASE_SHA"...HEAD -- 'tests/*.py')
+          CHANGED_PROD=$(git diff --name-only "$BASE_SHA"...HEAD -- 'sov_agent_lite/*.py' 'scripts/*.py')
+          if [ -n "$CHANGED_PROD" ] && [ -z "$CHANGED_TESTS" ]; then
+            echo "production_change_requires_tests" >&2; exit 1
+          fi
+          if [ -n "$CHANGED_TESTS" ]; then
+            for f in $CHANGED_TESTS; do python3 -W error -m sov_qa.test_gate "$f"; done
             python3 -W error -m sov_qa.red_green_gate --repo . --base "$BASE_SHA" --test-cmd python3 -W error -m unittest discover -s tests -v
           fi

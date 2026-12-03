@@ -166,14 +166,31 @@ class TestA1Sandbox(unittest.TestCase):
                 stack.enter_context(mock.patch("shutil.which", return_value="/usr/bin/env"))
                 stack.enter_context(mock.patch("os.path.expanduser", side_effect=fake_expand))
                 stack.enter_context(mock.patch.dict(os.environ, {"HOME": str(home)}))
+                stack.enter_context(mock.patch.dict(os.environ, {"SOV_AGENT_SANDBOX": "bwrap"}))
                 with contextlib.ExitStack() as resources:
-                    argv, extra_env = _sandbox_argv(["opencode", "run"], "opencode", resources, work, prompt_file)
-            self.assertIn("HOME", extra_env)
-            self.assertIn("--bind", argv)
-            self.assertIn(str(share), argv)
-            self.assertIn(str(real_state.resolve()), argv)
-            self.assertIn(str(Path(extra_env["HOME"]) / ".local" / "state" / "opencode"), argv)
-            self.assertIn(str(real_state), argv)
+                    with self.assertRaisesRegex(PermissionError, "symlink"):
+                        _sandbox_argv(["opencode", "run"], "opencode", resources, work, prompt_file)
+                state_link.unlink()
+                legit_state = home / ".local" / "state" / "opencode"
+                legit_state.mkdir(parents=True, exist_ok=True)
+                with contextlib.ExitStack() as resources:
+                    argv, extra_env = _sandbox_argv(
+                        ["opencode", "run"], "opencode", resources,
+                        str(work), str(prompt_file),
+                    )
+                    self.assertIn("HOME", extra_env)
+                    self.assertIn(str(legit_state), argv)
+                    self.assertIn(str(legit_state.resolve()), argv)
+                    self.assertIn(str(Path(extra_env["HOME"]) / ".local" / "state" / "opencode"), argv)
+                    self.assertIn(str(share), argv)
+                    self.assertIn(
+                        ["--ro-bind", str(work), str(work)],
+                        [argv[index:index + 3] for index in range(len(argv) - 2)],
+                    )
+                    self.assertIn(
+                        ["--bind", str(legit_state.resolve()), str(Path(extra_env["HOME"]) / ".local" / "state" / "opencode")],
+                        [argv[index:index + 3] for index in range(len(argv) - 2)],
+                    )
 
 
 class TestA2Migration(unittest.TestCase):

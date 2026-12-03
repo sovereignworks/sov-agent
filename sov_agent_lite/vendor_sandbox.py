@@ -27,7 +27,7 @@ VENDOR_LOGIN_DIRS = {
 }
 
 
-def _sandbox_argv(argv, client, resources, run_cwd, prompt_file):
+def _sandbox_argv(argv, client, resources, run_cwd, prompt_file, *, writable_cwd: bool = False):
     if "SOV_AGENT_SANDBOX" in os.environ:
         val = os.environ["SOV_AGENT_SANDBOX"]
         if val.strip().lower() not in ("", "bwrap"):
@@ -59,7 +59,7 @@ def _sandbox_argv(argv, client, resources, run_cwd, prompt_file):
     wrapped.extend(["--bind", home, home])
     for key, value in extra_env.items():
         wrapped.extend(["--setenv", key, value])
-    wrapped.extend(["--bind", run_cwd, run_cwd, "--chdir", run_cwd])
+    wrapped.extend(["--bind" if writable_cwd else "--ro-bind", run_cwd, run_cwd, "--chdir", run_cwd])
     if prompt_file and os.path.exists(prompt_file):
         wrapped.extend(["--ro-bind", prompt_file, prompt_file])
     executable = argv[0]
@@ -70,11 +70,12 @@ def _sandbox_argv(argv, client, resources, run_cwd, prompt_file):
             wrapped.extend(["--ro-bind", binary_dir, binary_dir])
     for rel, rw in VENDOR_LOGIN_DIRS.get(client, ()):
         host_path = real_host_home / rel
+        _cursor = real_host_home
+        for _part in Path(rel).parts:
+            _cursor = _cursor / _part
+            if _cursor.is_symlink():
+                raise PermissionError("symlinked_vendor_login_dir_forbidden: vendor_login_symlink_escapes_home")
         if host_path.exists():
-            if host_path.is_symlink():
-                host_path = host_path.resolve()
-                if not host_path.exists():
-                    continue
             target = throwaway_home / rel
             target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             wrapped.extend(["--bind" if rw else "--ro-bind", str(host_path), str(target)])

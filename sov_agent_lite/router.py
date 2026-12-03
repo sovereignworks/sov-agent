@@ -80,7 +80,7 @@ class LaneSpec:
     def key(self):
         return '/'.join((self.client, self.service, self.model))
 
-def _default_executor(lane, prompt, timeout_s, on_spawn, on_cancel_hook=None, resume_session_id=None, workspace_dir=None, effort=None):
+def _default_executor(lane, prompt, timeout_s, on_spawn, on_cancel_hook=None, resume_session_id=None, workspace_dir=None, effort=None, writable_workspace=False):
     cwd = str(workspace_dir) if workspace_dir is not None else None
     if lane.adapter_kind == 'openai-http':
         return run_openai_http_adapter(lane.endpoint_url, lane.model, prompt, timeout_s=timeout_s, allowed_hosts=lane.allowed_hosts, on_cancel_hook=on_cancel_hook)
@@ -92,7 +92,7 @@ def _default_executor(lane, prompt, timeout_s, on_spawn, on_cancel_hook=None, re
     if "--continue" in tokens:
         raise ValueError("blind_continue_forbidden")
     if lane.client in VENDOR_SPECS:
-        return execute_vendor_lane(lane, prompt, timeout_s=timeout_s, resume_session_id=resume_session_id, on_spawn=on_spawn, on_cancel_hook=on_cancel_hook, cwd=cwd, **({'effort': effort} if effort is not None else {}))
+        return execute_vendor_lane(lane, prompt, timeout_s=timeout_s, resume_session_id=resume_session_id, on_spawn=on_spawn, on_cancel_hook=on_cancel_hook, cwd=cwd, **({'effort': effort} if effort is not None else {}), **({'writable_workspace': True} if writable_workspace else {}))
     return run_subprocess_adapter(tokens, prompt, timeout_s=timeout_s, on_spawn=on_spawn, cwd=cwd)
 
 def _validate_bounds(wait_s, deadline_s):
@@ -413,6 +413,20 @@ class RouterStore(RouterLifecycleMixin):
             )
             if accepts_effort:
                 kwargs['effort'] = effort
+            if writable_workspace:
+                writable_parameter = parameters.get('writable_workspace')
+                accepts_writable = (
+                    writable_parameter is not None
+                    and writable_parameter.kind in (
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                        inspect.Parameter.KEYWORD_ONLY,
+                    )
+                ) or any(
+                    parameter.kind == inspect.Parameter.VAR_KEYWORD
+                    for parameter in parameters.values()
+                )
+                if accepts_writable:
+                    kwargs['writable_workspace'] = writable_workspace
             if workspace_dir is not None and self._accepts_workspace_dir:
                 kwargs['workspace_dir'] = workspace_dir
             if self.legacy:
