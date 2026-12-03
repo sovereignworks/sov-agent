@@ -149,6 +149,8 @@ class CatalogLane:
     metadata: dict | None = None
     review_tier: str | None = None
     capabilities: tuple[str, ...] = ()
+    allowed_hosts: tuple[str, ...] = ()
+    cost_per_call_micros: int = 0
 
     def __post_init__(self):
         if self.review_tier is None:
@@ -173,28 +175,29 @@ class CatalogLane:
 
         if not self.enabled:
             raise ValueError("disabled_lane_cannot_be_routed")
-        values = asdict(self)
-        values["client"] = self.name
-        values["family"] = (self.metadata or {}).get("family", self.service or self.name)
-        values["endpoint_url"] = self.endpoint_url or ""
-        values["cost_mode"] = (
-            "metered" if self.cost_mode == "metered"
-            else ("free" if self.is_local else "subscription")
+        import shlex
+
+        metadata = self.metadata or {}
+        return LaneSpec(
+            client=self.name,
+            service=self.service,
+            model=self.model,
+            family=metadata.get("family", self.service or self.name),
+            workers=metadata.get("workers", 1),
+            is_local=self.is_local,
+            endpoint_url=self.endpoint_url or "",
+            binary=shlex.join(self.command),
+            cost_mode=(
+                "metered" if self.cost_mode == "metered"
+                else ("free" if self.is_local else "subscription")
+            ),
+            cost_per_call_micros=self.cost_per_call_micros,
+            adapter_kind=self.adapter_kind,
+            allowed_hosts=self.allowed_hosts,
+            review_tier=self.review_tier,
+            capabilities=self.capabilities,
+            allowed_roles=self.allowed_roles,
         )
-        parameters = inspect.signature(LaneSpec).parameters
-        for target, source in (("lane_id", "name"), ("provider", "service")):
-            if target in parameters and target not in values:
-                values[target] = values[source]
-        kwargs = {
-            name: values[name]
-            for name, parameter in parameters.items()
-            if name in values and parameter.kind in (
-                inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                inspect.Parameter.KEYWORD_ONLY,
-            )
-        }
-        inspect.signature(LaneSpec).bind(**kwargs)
-        return LaneSpec(**kwargs)
 
 
 @dataclass(frozen=True)
@@ -203,6 +206,7 @@ class CatalogConfig:
     aliases: dict
     budget_cap_micros: int
     caller_policies: dict
+    allowed_house_hosts: tuple[str, ...] = ()
 
 
 def parse_catalog(
@@ -215,6 +219,7 @@ def parse_catalog(
     _boolean(allow_metered, "allow_metered")
     if isinstance(allowed_house_hosts, (str, bytes, Mapping)):
         raise ValueError("allowed_house_hosts_must_be_host_sequence")
+    allowed_house_hosts = tuple(allowed_house_hosts)
     house_hosts = frozenset(_hostname(host) for host in allowed_house_hosts)
     if set(data) - {"lanes", "aliases", "budget_cap_micros", "caller_policies"}:
         raise ValueError("unknown_catalog_field")
@@ -275,6 +280,8 @@ def parse_catalog(
             raise ValueError("http_adapter_requires_endpoint_url")
         if lane["is_local"] and not _verified_local(endpoint, house_hosts):
             raise ValueError("unverified_local_endpoint")
+        lane["allowed_hosts"] = tuple(allowed_house_hosts) if lane["is_local"] and endpoint else ()
+        lane["cost_per_call_micros"] = _budget(lane.get("cost_per_call_micros", 0))
         cost_mode = lane["cost_mode"] = _text(lane.get("cost_mode", "unmetered"), "cost_mode")
         lane["budget_cap_micros"] = _budget(lane.get("budget_cap_micros", budget))
         if service.casefold() == "openrouter" or cost_mode.casefold() == "metered":
@@ -296,7 +303,10 @@ def parse_catalog(
         if alias in names or target not in names:
             raise ValueError("invalid_alias_target_or_collision")
     policies = _mapping(data.get("caller_policies", {}), "caller_policies")
-    return CatalogConfig(tuple(lanes), aliases, budget, policies)
+    return CatalogConfig(
+        tuple(lanes), aliases, budget, policies,
+        allowed_house_hosts=tuple(allowed_house_hosts),
+    )
 
 
 def load_catalog(

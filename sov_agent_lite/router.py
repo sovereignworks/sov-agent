@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from .adapters import kill_process_group, pid_matches, run_local_http_adapter, run_subprocess_adapter
-from .catalog import VALID_REVIEW_TIERS, TOP_TIER_REVIEW_CAPABILITY, SMOKE_CAPABILITY, is_smoke_only_model
+from .catalog import VALID_REVIEW_TIERS, TOP_TIER_REVIEW_CAPABILITY, is_smoke_only_model
 from .db_backend import open_backend
 from .http_adapters import run_ollama_http_adapter, run_openai_http_adapter
 from .privacy import PRIVACY_ORDER, contains_sensitive_data, effective_privacy_tier, is_verified_loopback_url, redact_text
@@ -39,11 +39,14 @@ class LaneSpec:
     allowed_hosts: tuple[str, ...] = ()
     review_tier: str | None = None
     capabilities: tuple[str, ...] = ()
+    allowed_roles: tuple[str, ...] = ()
     def __post_init__(self):
         if self.review_tier is None:
             object.__setattr__(self, "review_tier", "smoke_only" if is_smoke_only_model(self.model) else "standard")
         if not isinstance(self.review_tier, str) or self.review_tier not in VALID_REVIEW_TIERS:
             raise ValueError('invalid_review_tier')
+        if self.review_tier == "smoke_only" and "review" in self.allowed_roles:
+            raise ValueError("smoke_only_cannot_review")
         if isinstance(self.capabilities, list):
             object.__setattr__(self, 'capabilities', tuple(self.capabilities))
         if not isinstance(self.capabilities, tuple) or not all(
@@ -77,7 +80,7 @@ class LaneSpec:
     def key(self):
         return '/'.join((self.client, self.service, self.model))
 
-def _default_executor(lane, prompt, timeout_s, on_spawn, on_cancel_hook=None, resume_session_id=None, workspace_dir=None):
+def _default_executor(lane, prompt, timeout_s, on_spawn, on_cancel_hook=None, resume_session_id=None, workspace_dir=None, effort=None):
     cwd = str(workspace_dir) if workspace_dir is not None else None
     if lane.adapter_kind == 'openai-http':
         return run_openai_http_adapter(lane.endpoint_url, lane.model, prompt, timeout_s=timeout_s, allowed_hosts=lane.allowed_hosts, on_cancel_hook=on_cancel_hook)
@@ -89,7 +92,7 @@ def _default_executor(lane, prompt, timeout_s, on_spawn, on_cancel_hook=None, re
     if "--continue" in tokens:
         raise ValueError("blind_continue_forbidden")
     if lane.client in VENDOR_SPECS:
-        return execute_vendor_lane(lane, prompt, timeout_s=timeout_s, resume_session_id=resume_session_id, on_spawn=on_spawn, on_cancel_hook=on_cancel_hook, cwd=cwd)
+        return execute_vendor_lane(lane, prompt, timeout_s=timeout_s, resume_session_id=resume_session_id, on_spawn=on_spawn, on_cancel_hook=on_cancel_hook, cwd=cwd, **({'effort': effort} if effort is not None else {}))
     return run_subprocess_adapter(tokens, prompt, timeout_s=timeout_s, on_spawn=on_spawn, cwd=cwd)
 
 def _validate_bounds(wait_s, deadline_s):
@@ -316,6 +319,8 @@ class RouterStore(RouterLifecycleMixin):
             if not SESSION_ID_RE.fullmatch(resume_session_id):
                 raise ValueError("invalid_session_id")
         request_fields = [prompt, select, tier, exclude_family, timeout_s, resume_session_id]
+        if effort is not None:
+            request_fields.append({"effort": effort})
         if writable_workspace:
             request_fields.append({'writable_workspace': True})
         request = json.dumps(request_fields, sort_keys=True, separators=(',', ':'))
@@ -364,14 +369,14 @@ class RouterStore(RouterLifecycleMixin):
                 time.sleep(0.1)
         if fresh:
             try:
-                self.pool.submit(self._execute, call_id, attempt, lane, prompt, timeout_s, resume_session_id, policy, writable_workspace)
+                self.pool.submit(self._execute, call_id, attempt, lane, prompt, timeout_s, resume_session_id, policy, writable_workspace, effort=effort)
             except Exception as exc:
                 self._finish(call_id, attempt, {'state': 'failed', 'error': str(exc)})
         if wait_s > 0 and event is not None:
             event.wait(wait_s)
         row = self.get_run(call_id, caller=caller)
         return (202 if row['state'] == 'running' else 200), row
-    def _execute(self, call_id, attempt, lane, prompt, timeout_s, resume_session_id=None, policy=None, writable_workspace=False):
+    def _execute(self, call_id, attempt, lane, prompt, timeout_s, resume_session_id=None, policy=None, writable_workspace=False, effort=None):
         def on_spawn(pid, pgid, ticks):
             with self._transaction() as cur:
                 changed = self.backend.execute(cur, "UPDATE runs SET child_pid=?, child_pgid=?, child_start_ticks=? WHERE id=? AND attempt_id=? AND state='running'", (pid, pgid, ticks, call_id, attempt)).rowcount
@@ -391,6 +396,23 @@ class RouterStore(RouterLifecycleMixin):
             raise RuntimeError('attempt_no_longer_running')
         def invoke(workspace_dir=None):
             kwargs = {}
+            try:
+                parameters = inspect.signature(self.executor).parameters
+            except (TypeError, ValueError):
+                parameters = {}
+            effort_parameter = parameters.get('effort')
+            accepts_effort = (
+                effort_parameter is not None
+                and effort_parameter.kind in (
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    inspect.Parameter.KEYWORD_ONLY,
+                )
+            ) or any(
+                parameter.kind == inspect.Parameter.VAR_KEYWORD
+                for parameter in parameters.values()
+            )
+            if accepts_effort:
+                kwargs['effort'] = effort
             if workspace_dir is not None and self._accepts_workspace_dir:
                 kwargs['workspace_dir'] = workspace_dir
             if self.legacy:

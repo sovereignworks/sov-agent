@@ -201,8 +201,18 @@ def run_live_smoke(base_url, token, *, timeout_s=90.0, lane=None,
                         record['error'] = 'non-done call has answer without error (A1)'
                         break
                     if state not in ('queued', 'running', 'pending'):
+                        family_ok = True
+                        if require_family:
+                            family_ok = bool(family)
+                            expected_family = metadata.get('family')
+                            if isinstance(expected_family, str) and expected_family:
+                                family_ok = (
+                                    family_ok
+                                    and isinstance(family, str)
+                                    and family.casefold() == expected_family.casefold()
+                                )
                         record['pass'] = (state == 'done' and marker in answer
-                                          and (bool(family) if require_family else True))
+                                          and family_ok)
                         break
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
@@ -221,7 +231,7 @@ def run_live_smoke(base_url, token, *, timeout_s=90.0, lane=None,
     for result in report['lanes'].values():
         category = 'skipped' if result.get('skipped') else ('passed' if result['pass'] else 'failed')
         report['summary'][category] += 1
-    report['ok'] = bool(healthy and report['summary']['failed'] == 0)
+    report['ok'] = bool(healthy and report['summary']['failed'] == 0 and report['summary']['passed'] > 0)
     return redact(report, token)
 
 
