@@ -54,10 +54,15 @@ def build_vendor_argv(client: str, model: str, *, binary: str = "", resume_sessi
     bin_name = binary or spec["binary"]
     model_args = ["--model", model] if model else []
     if name == "codex":
+        effort_args = []
+        if effort and effort != "medium":
+            if effort not in ("low", "medium", "high", "xhigh"):
+                raise ValueError("invalid_effort")
+            effort_args = ["-c", f"model_reasoning_effort={effort}"]
         if resume_session_id:
-            argv = [bin_name, "exec", "resume", "--json", "--skip-git-repo-check", "--sandbox", "read-only"] + model_args + [resume_session_id, "-"]
+            argv = [bin_name, "exec", "resume", "--json", "--skip-git-repo-check", "--sandbox", "read-only"] + effort_args + model_args + [resume_session_id, "-"]
         else:
-            argv = [bin_name, "exec", "--json", "--color", "never", "--skip-git-repo-check", "--sandbox", "read-only"] + model_args + ["-"]
+            argv = [bin_name, "exec", "--json", "--color", "never", "--skip-git-repo-check", "--sandbox", "read-only"] + effort_args + model_args + ["-"]
     elif name == "agy":
         workspace_value = os.fspath(workspace) if workspace else "."
         argv = [bin_name, "--add-dir", workspace_value, "--mode", "plan", "--disable-slash-commands", "--input-format", "stream-json", "--output-format", "stream-json"] + model_args
@@ -204,46 +209,50 @@ def _extract_quota_windows(text, service):
     observed_at = time.time()
     fields = ('service', 'window', 'used', 'limit', 'resets_at', 'observed_at', 'confidence')
     for obj in _parse_objects(text):
-        for node in _walk(obj):
-            candidates = []
-            if node.get('type') in ('allowance', 'quota', 'quota_window'):
-                candidates.append(node)
-                for key in ('data', 'payload'):
-                    if isinstance(node.get(key), dict):
-                        candidates.append(node[key])
-            if isinstance(node.get('quota_window'), dict):
-                candidates.append(node['quota_window'])
-            for candidate in candidates:
-                if not all(key in candidate for key in ('used', 'limit', 'window')):
+        if not isinstance(obj, dict):
+            continue
+        candidates = []
+        if obj.get('type') in ('allowance', 'quota', 'quota_window'):
+            candidates.append(obj)
+            for key in ('data', 'payload'):
+                if isinstance(obj.get(key), dict):
+                    candidates.append(obj[key])
+        if (
+            obj.get('type') not in ('result', 'assistant', 'message', 'text', 'step_update')
+            and isinstance(obj.get('quota_window'), dict)
+        ):
+            candidates.append(obj['quota_window'])
+        for candidate in candidates:
+            if not all(key in candidate for key in ('used', 'limit', 'window')):
+                continue
+            window_name = candidate['window']
+            if not isinstance(window_name, str) or not window_name.strip():
+                continue
+            limit = candidate['limit']
+            used = candidate['used']
+            resets_at = candidate.get('resets_at')
+            try:
+                if isinstance(limit, bool) or not isinstance(limit, (int, float)) or not math.isfinite(limit) or limit <= 0:
                     continue
-                window_name = candidate['window']
-                if not isinstance(window_name, str) or not window_name.strip():
+                if used is not None and (isinstance(used, bool) or not isinstance(used, (int, float)) or not math.isfinite(used) or used < 0):
                     continue
-                limit = candidate['limit']
-                used = candidate['used']
-                resets_at = candidate.get('resets_at')
-                try:
-                    if isinstance(limit, bool) or not isinstance(limit, (int, float)) or not math.isfinite(limit) or limit <= 0:
-                        continue
-                    if used is not None and (isinstance(used, bool) or not isinstance(used, (int, float)) or not math.isfinite(used) or used < 0):
-                        continue
-                    if resets_at is not None and (isinstance(resets_at, bool) or not isinstance(resets_at, (int, float)) or not math.isfinite(resets_at) or resets_at < 0):
-                        continue
-                except (TypeError, ValueError, OverflowError):
+                if resets_at is not None and (isinstance(resets_at, bool) or not isinstance(resets_at, (int, float)) or not math.isfinite(resets_at) or resets_at < 0):
                     continue
-                window = {key: candidate[key] for key in fields if key in candidate}
-                window.setdefault('service', node.get('service') or service)
-                observation = candidate.get('observed_at', observed_at)
-                try:
-                    if isinstance(observation, bool) or not isinstance(observation, (int, float)) or not math.isfinite(observation) or observation < 0:
-                        observation = observed_at
-                except (TypeError, ValueError, OverflowError):
+            except (TypeError, ValueError, OverflowError):
+                continue
+            window = {key: candidate[key] for key in fields if key in candidate}
+            window.setdefault('service', obj.get('service') or service)
+            observation = candidate.get('observed_at', observed_at)
+            try:
+                if isinstance(observation, bool) or not isinstance(observation, (int, float)) or not math.isfinite(observation) or observation < 0:
                     observation = observed_at
-                window['observed_at'] = observation
-                confidence = candidate.get('confidence')
-                window['confidence'] = confidence if isinstance(confidence, str) and confidence.strip() else 'observed'
-                if window not in windows:
-                    windows.append(window)
+            except (TypeError, ValueError, OverflowError):
+                observation = observed_at
+            window['observed_at'] = observation
+            confidence = candidate.get('confidence')
+            window['confidence'] = confidence if isinstance(confidence, str) and confidence.strip() else 'observed'
+            if window not in windows:
+                windows.append(window)
     return windows
 
 
@@ -385,7 +394,11 @@ def _result_returncode(result):
     return None
 
 
-def execute_vendor_lane(lane, prompt: str, *, timeout_s: float = 60.0, resume_session_id: str | None = None, on_spawn=None, on_cancel_hook=None, cwd=None) -> dict:
+def execute_vendor_lane(*args, effort: str | None = None, **kwargs):
+    return _execute_vendor_lane_with_effort(effort, *args, **kwargs)
+
+
+def _execute_vendor_lane_with_effort(effort: str | None, lane, prompt: str, *, timeout_s: float = 60.0, resume_session_id: str | None = None, on_spawn=None, on_cancel_hook=None, cwd=None) -> dict:
     client = str(_lane_value(lane, "client", "vendor", "kind", default="") or "").strip().lower()
     model = str(_lane_value(lane, "model", default="") or "")
     binary = str(_lane_value(lane, "binary", "binary_path", default="") or "")
@@ -417,7 +430,7 @@ def execute_vendor_lane(lane, prompt: str, *, timeout_s: float = 60.0, resume_se
                 finally:
                     if fd is not None:
                         os.close(fd)
-            argv = build_vendor_argv(client, model, binary=binary, resume_session_id=resume_session_id, prompt=prompt, prompt_file=prompt_file, workspace=run_cwd, timeout_s=timeout_s)
+            argv = build_vendor_argv(client, model, binary=binary, resume_session_id=resume_session_id, prompt=prompt, prompt_file=prompt_file, workspace=run_cwd, timeout_s=timeout_s, effort=effort or "medium")
             argv, extra_env = _sandbox_argv(argv, client, resources, run_cwd, prompt_file)
             if client == "agy":
                 stdin_prompt = json.dumps({"event": "user", "message": {"role": "user", "content": [{"type": "text", "text": prompt}]}}, ensure_ascii=False) + "\n"
@@ -433,6 +446,31 @@ def execute_vendor_lane(lane, prompt: str, *, timeout_s: float = 60.0, resume_se
     finally:
         resources.close()
     raw_output = str(result.get("answer", "") or "")
+    if client == "agy":
+        output_streams = (
+            raw_output,
+            str(result.get("stdout", "") or ""),
+            str(result.get("stderr", "") or ""),
+            str(result.get("error", "") or ""),
+        )
+        if any(
+            "[agy] print timeout after" in stream
+            or any(
+                "AGY_ERROR:" in line
+                and ("DEADLINE_EXCEEDED" in line or "print_timeout" in line)
+                for line in stream.splitlines()
+            )
+            for stream in output_streams
+        ):
+            return {
+                "ok": False,
+                "state": "failed",
+                "failure_kind": "timeout",
+                "error": "agy_print_timeout",
+                "answer": "",
+                "session_id": None,
+                "failure": classify_failure(None, "agy_print_timeout", "", timed_out=True),
+            }
     session_id, answer = extract_session_and_answer(client, raw_output)
     quota_windows = _extract_quota_windows(raw_output, _lane_value(lane, "service", default=client))
     structured_error = _extract_error(raw_output) if not answer.strip() else ""

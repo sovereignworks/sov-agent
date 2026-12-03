@@ -14,13 +14,13 @@ _ALLOWED_ENV = frozenset((
 ))
 _TOKENS = re.compile(
     r'\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s/:@\x27\"]+:[^\s/@\x27\"]+@'
-    r'|\b(?:gh[p\u043eos u]_|github_pat_|sk-)[A-Za-z0-9_-]+'
+    r'|\b(?:gh[pous]_|github_pat_|sk-)[A-Za-z0-9_-]+'
     r'|\bgho_[A-Za-z0-9_-]+'
     r'|\bAKIA[0-9A-Z]{16}(?![0-9A-Z])'
     r'|\bxox[bpas]-[A-Za-z0-9-]+'
     r'|\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}'
     r'|\bBasic\s+[A-Za-z0-9+/=]{8,}'
-    r'|\bBearer\s+[^\s,\"\x27]+',
+    r'|\bBearer\s+[A-Za-z0-9._~+/-]{8,}',
     re.I,
 )
 _PEM = re.compile(r'-----BEGIN ([A-Z0-9 ]+)-----.*?-----END \1-----', re.S)
