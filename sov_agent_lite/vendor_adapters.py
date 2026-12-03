@@ -394,11 +394,11 @@ def _result_returncode(result):
     return None
 
 
-def execute_vendor_lane(*args, effort: str | None = None, **kwargs):
-    return _execute_vendor_lane_with_effort(effort, *args, **kwargs)
+def execute_vendor_lane(*args, effort: str | None = None, writable_workspace: bool = False, **kwargs):
+    return _execute_vendor_lane_with_effort(effort, *args, writable_workspace=writable_workspace, **kwargs)
 
 
-def _execute_vendor_lane_with_effort(effort: str | None, lane, prompt: str, *, timeout_s: float = 60.0, resume_session_id: str | None = None, on_spawn=None, on_cancel_hook=None, cwd=None) -> dict:
+def _execute_vendor_lane_with_effort(effort: str | None, lane, prompt: str, *, timeout_s: float = 60.0, resume_session_id: str | None = None, on_spawn=None, on_cancel_hook=None, cwd=None, writable_workspace: bool = False) -> dict:
     client = str(_lane_value(lane, "client", "vendor", "kind", default="") or "").strip().lower()
     model = str(_lane_value(lane, "model", default="") or "")
     binary = str(_lane_value(lane, "binary", "binary_path", default="") or "")
@@ -431,7 +431,13 @@ def _execute_vendor_lane_with_effort(effort: str | None, lane, prompt: str, *, t
                     if fd is not None:
                         os.close(fd)
             argv = build_vendor_argv(client, model, binary=binary, resume_session_id=resume_session_id, prompt=prompt, prompt_file=prompt_file, workspace=run_cwd, timeout_s=timeout_s, effort=effort or "medium")
-            argv, extra_env = _sandbox_argv(argv, client, resources, run_cwd, prompt_file)
+            argv, extra_env = _sandbox_argv(argv, client, resources, run_cwd, prompt_file, writable_cwd=writable_workspace)
+            if not writable_workspace and client in ("grok", "grok-build"):
+                extra_env["GROK_SANDBOX"] = "read-only"
+                extra_env["GIT_TERMINAL_PROMPT"] = "0"
+            elif not writable_workspace and client == "opencode":
+                extra_env["OPENCODE_DISABLE_WRITE"] = "1"
+                extra_env["GIT_TERMINAL_PROMPT"] = "0"
             if client == "agy":
                 stdin_prompt = json.dumps({"event": "user", "message": {"role": "user", "content": [{"type": "text", "text": prompt}]}}, ensure_ascii=False) + "\n"
                 extra_env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "1"
