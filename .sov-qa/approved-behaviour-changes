@@ -1,1 +1,7 @@
 tests/test_live_bug_a1_a2_failure_and_family_attack.py::TestA1Sandbox.test_sandbox_argv_binds_resolved_symlink_target
+# Replace the exact-token echo challenge with randomized arithmetic after grok-build refusals.
+# Includes existing tests that depend on token-producing shared stubs, even without a direct SOVOK assertion.
+tests/test_live_smoke_script_attack.py::LiveSmokeScriptAttackTests.test_passing_lane_baseline_and_redacted_report
+tests/test_live_smoke_script_attack.py::LiveSmokeScriptAttackTests.test_metered_lane_skipped_by_default
+tests/test_live_smoke_script_attack.py::LiveSmokeScriptAttackTests.test_require_family_fails_when_family_missing
+tests/test_live_smoke_script_attack.py::LiveSmokeScriptAttackTests.test_require_family_passes_against_real_server

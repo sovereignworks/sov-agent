@@ -18,8 +18,8 @@ SECRET = '[REDACTED]'
 OK_STUB = (
     "import re, sys\n"
     "text = sys.stdin.read() + ' ' + ' '.join(sys.argv[1:])\n"
-    "m = re.search(r'SOVOK[0-9A-F]+', text)\n"
-    "sys.stdout.write(m.group(0) if m else 'NO-TOKEN')\n"
+    "m = re.search(r'(\\d+)\\s*\\+\\s*(\\d+)', text)\n"
+    "sys.stdout.write(str(int(m.group(1)) + int(m.group(2))) if m else 'NO-SUM')\n"
 )
 FAIL_STUB = "import sys\nsys.stdout.write('WRONG-ANSWER')\nsys.exit(1)\n"
 
@@ -131,8 +131,19 @@ class LiveSmokeScriptAttackTests(unittest.TestCase):
         report = json.loads(Path(out).read_text(encoding='utf-8'))
         return run, report
 
-    def _start_null_family_stub(self):
-        saved = {'marker': 'NO-TOKEN'}
+    def _start_null_family_stub(self, answer_transform=str, *, family=None,
+                                expected_family=None, empty_lanes=False,
+                                metered=False):
+        saved = {'marker': 'NO-SUM', 'prompt': ''}
+        self.null_family_stub = saved
+        lanes = {} if empty_lanes else {
+            'cli/cli/stub-ok': {
+                'client': 'cli', 'service': 'cli', 'model': 'stub-ok',
+                'family': expected_family,
+                'cost_mode': 'metered' if metered else 'subscription',
+                'workers': 1,
+            }
+        }
 
         class _NullFamilyHandler(BaseHTTPRequestHandler):
             def log_message(self, format, *args):
@@ -167,13 +178,13 @@ class LiveSmokeScriptAttackTests(unittest.TestCase):
                 if self.path == '/v1/me':
                     self._send_json(200, {"caller": "smoke"})
                 elif self.path == '/v1/calls/c-null-fam':
-                    self._send_json(200, {"id": "c-null-fam", "state": "done", "answer": saved['marker'], "family": None})
+                    self._send_json(200, {"id": "c-null-fam", "state": "done", "answer": saved['marker'], "family": family})
                 elif self.path == '/metrics':
                     self._send_text(200, "sov_agent_lane_up 1\n")
                 elif self.path == '/v1/doctor':
                     self._send_json(200, {"ok": True})
                 elif self.path == '/v1/capacity':
-                    self._send_json(200, {"lanes": {"cli/cli/stub-ok": {"client": "cli", "service": "cli", "model": "stub-ok", "cost_mode": "subscription", "workers": 1}}})
+                    self._send_json(200, {"lanes": lanes})
                 else:
                     self._send_json(404, {"error": "not found"})
 
@@ -186,11 +197,13 @@ class LiveSmokeScriptAttackTests(unittest.TestCase):
                     return
                 length = int(self.headers.get('Content-Length') or 0)
                 raw = self.rfile.read(length) if length > 0 else b''
-                raw_text = raw.decode("utf-8", errors="ignore")
-                match = re.search(r"SOVOK[0-9A-F]+", raw_text)
-                marker = match.group(0) if match else 'NO-TOKEN'
+                prompt = json.loads(raw.decode('utf-8'))['prompt']
+                saved['prompt'] = prompt
+                match = re.search(r'(\d+)\s*\+\s*(\d+)', prompt)
+                marker = (answer_transform(int(match.group(1)) + int(match.group(2)))
+                          if match else 'NO-SUM')
                 saved['marker'] = marker
-                self._send_json(200, {"id": "c-null-fam", "call_id": "c-null-fam", "state": "done", "answer": marker, "family": None})
+                self._send_json(200, {"id": "c-null-fam", "call_id": "c-null-fam", "state": "done", "answer": marker, "family": family})
 
         server = ThreadingHTTPServer(('127.0.0.1', 0), _NullFamilyHandler)
         server.daemon_threads = True
@@ -223,11 +236,71 @@ class LiveSmokeScriptAttackTests(unittest.TestCase):
         self.assertTrue(lane['pass'])
         self.assertTrue(lane['call_id'])
         self.assertIsInstance(lane['call_id'], str)
-        self.assertIn('SOVOK', lane['answer_head'])
+        self.assertRegex(lane['answer_head'], r'^\d+$')
         self.assertGreaterEqual(report['summary']['skipped'], 1)
         text = out.read_text(encoding='utf-8')
         self.assertEqual(text.count(SECRET), 0)
         self.assertNotIn(SECRET, run.stdout)
+
+    def test_arithmetic_prompt_accepts_correct_sums_and_rejects_wrong_answers(self):
+        cases = [
+            ('number', str, True),
+            ('punctuation', lambda total: f'{total}.', True),
+            ('sentence', lambda total: f'The answer is {total}.', True),
+            ('whitespace', lambda total: f'  {total}\n', True),
+            ('wrong_sum', lambda total: str(total + 1), False),
+            ('embedded_number', lambda total: f'9{total}9', False),
+            ('embedded_word', lambda total: f'x{total}x', False),
+            ('embedded_underscore', lambda total: f'_{total}_', False),
+            ('refusal', lambda total: "I can't comply with that request.", False),
+        ]
+        for name, transform, expected_pass in cases:
+            with self.subTest(name=name):
+                url = self._start_null_family_stub(answer_transform=transform)
+                out = self._out()
+                run, report = self._run_smoke(
+                    url, self.server['token'], out, ['--no-require-family'])
+                prompt = self.null_family_stub['prompt']
+                self.assertNotIn('Reply with ONLY the exact token', prompt)
+                match = re.fullmatch(
+                    r'What is (\d+) \+ (\d+)\? Reply with just the number\.', prompt)
+                self.assertIsNotNone(match)
+                a, b = map(int, match.groups())
+                self.assertTrue(11 <= a <= 90)
+                self.assertTrue(11 <= b <= 90)
+                self.assertEqual(self.null_family_stub['marker'], transform(a + b))
+                self.assertEqual(run.returncode, 0 if expected_pass else 1)
+                self.assertEqual(report['ok'], expected_pass)
+                self.assertEqual(report['lanes']['cli/cli/stub-ok']['pass'], expected_pass)
+                self.assertEqual(report['summary']['failed'], 0 if expected_pass else 1)
+                self.assertEqual(report['summary']['passed'], 1 if expected_pass else 0)
+
+    def test_arithmetic_expected_family_matching(self):
+        cases = [
+            ('exact', 'test', 'test', True, True),
+            ('case_insensitive', 'TeSt', 'test', True, True),
+            ('unicode_casefold', 'Straße', 'STRASSE', True, True),
+            ('mismatch', 'other', 'test', True, False),
+            ('missing', None, 'test', True, False),
+            ('non_string', 123, 'test', True, False),
+            ('unspecified', 'test', None, True, True),
+            ('disabled', 'other', 'test', False, True),
+        ]
+        for name, family, expected_family, require_family, expected_pass in cases:
+            with self.subTest(name=name):
+                url = self._start_null_family_stub(
+                    family=family, expected_family=expected_family)
+                run, report = self._run_smoke(
+                    url, self.server['token'], self._out(),
+                    ['--require-family' if require_family else '--no-require-family'])
+                lane = report['lanes']['cli/cli/stub-ok']
+                self.assertRegex(lane['answer_head'], r'^\d+$')
+                self.assertEqual(lane['family'], family)
+                self.assertEqual(lane['pass'], expected_pass)
+                self.assertEqual(run.returncode, 0 if expected_pass else 1)
+                self.assertEqual(report['ok'], expected_pass)
+                self.assertEqual(report['summary']['passed'], 1 if expected_pass else 0)
+                self.assertEqual(report['summary']['failed'], 0 if expected_pass else 1)
 
     def test_metered_lane_skipped_by_default(self):
         self.assertTrue(self.server['ready'])

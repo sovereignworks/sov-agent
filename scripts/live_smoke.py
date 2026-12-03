@@ -4,9 +4,10 @@ import argparse
 import http.client
 import json
 import math
+import re
+import secrets
 import sys
 import time
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote, urlsplit
@@ -170,10 +171,12 @@ def run_live_smoke(base_url, token, *, timeout_s=90.0, lane=None,
                 selector = {'client': client, 'service': service, 'model': model}
                 if any(not isinstance(v, str) or not v for v in selector.values()):
                     raise ValueError('invalid selector')
-                marker = 'SOVOK' + uuid.uuid4().hex[:6].upper()
+                a = secrets.randbelow(80) + 11
+                b = secrets.randbelow(80) + 11
+                expected_num = str(a + b)
                 deadline = started + timeout_s
                 status, result = request('POST', '/v1/calls', {
-                    'prompt': f'Reply with ONLY the exact token {marker} and nothing else.',
+                    'prompt': f'What is {a} + {b}? Reply with just the number.',
                     'select': selector, 'input_tiers': ['external_ok'],
                     'wait_s': min(30.0, timeout_s), 'deadline_s': timeout_s},
                     budget=max(0.001, deadline - time.monotonic()))
@@ -211,7 +214,9 @@ def run_live_smoke(base_url, token, *, timeout_s=90.0, lane=None,
                                     and isinstance(family, str)
                                     and family.casefold() == expected_family.casefold()
                                 )
-                        record['pass'] = (state == 'done' and marker in answer
+                        record['pass'] = (state == 'done'
+                                          and re.search(rf'\b{re.escape(expected_num)}\b',
+                                                        answer.strip(), re.IGNORECASE) is not None
                                           and family_ok)
                         break
                     remaining = deadline - time.monotonic()
