@@ -520,6 +520,21 @@ class RouterStore(RouterLifecycleMixin):
     def dispatch_call(self, caller, prompt, **kwargs):
         kwargs['wait_s'] = 30.0
         return self.submit_call(caller, prompt, **kwargs)[1]
+    def get_run_attestation(self, call_id) -> dict | None:
+        if not isinstance(call_id, str) or not call_id:
+            return None
+        with self._transaction() as cur:
+            row = self.backend.fetchone(cur, 'SELECT id, state, lane_key, family, review_tier, created_at FROM runs WHERE id=?', (call_id,))
+            if row is None:
+                return None
+            lane = next((item for item in self.lanes if item.key == row['lane_key']), None)
+            family = row['family']
+            review_tier = row['review_tier']
+            if family in (None, '') and lane is not None:
+                family = lane.family
+            if review_tier in (None, ''):
+                review_tier = lane.review_tier if lane is not None else None
+            return {'ok': True, 'id': row['id'], 'state': row['state'], 'lane_key': row['lane_key'], 'family': family, 'review_tier': review_tier, 'created_at': row['created_at']}
     def get_run(self, call_id, *, caller) -> dict | None:
         with self._transaction() as cur:
             row = self.backend.fetchone(cur, 'SELECT * FROM runs WHERE id=? AND caller=?', (call_id, caller))

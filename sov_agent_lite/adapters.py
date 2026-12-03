@@ -99,8 +99,11 @@ def _cleanup_call_cgroup(group):
                 time.sleep(0.01)
 
 
-def _result(ok, state, answer='', error='', returncode=None):
-    return {'ok': ok, 'state': state, 'answer': redact_text(str(answer)), 'error': redact_text(str(error)), 'returncode': returncode}
+def _result(ok, state, answer='', error='', returncode=None, stderr=None):
+    result = {'ok': ok, 'state': state, 'answer': redact_text(str(answer)), 'error': redact_text(str(error)), 'returncode': returncode}
+    if stderr is not None:
+        result['stderr'] = redact_text(str(stderr))
+    return result
 
 
 def _drain(pipe, output, remaining, lock, truncated=None):
@@ -157,10 +160,11 @@ def run_subprocess_adapter(argv, prompt, *, timeout_s=60.0, max_output_bytes=Non
         if on_spawn is not None:
             on_spawn(proc.pid, proc.pid, ticks)
         outputs = [bytearray(), bytearray()]
-        truncated = [False]
+        stdout_truncated = [False]
+        stderr_truncated = [False]
         lock = threading.Lock()
         remainings = [[max_stdout_bytes], [max_stderr_bytes]]
-        threads = [threading.Thread(target=_drain, args=(pipe, out, remaining, lock, truncated), daemon=True) for pipe, out, remaining in zip((proc.stdout, proc.stderr), outputs, remainings)]
+        threads = [threading.Thread(target=_drain, args=(pipe, out, remaining, lock, truncated), daemon=True) for pipe, out, remaining, truncated in zip((proc.stdout, proc.stderr), outputs, remainings, (stdout_truncated, stderr_truncated))]
         threads.append(threading.Thread(target=_feed, args=(proc.stdin, prompt), daemon=True))
         for thread in threads:
             thread.start()
@@ -172,10 +176,12 @@ def run_subprocess_adapter(argv, prompt, *, timeout_s=60.0, max_output_bytes=Non
             thread.join(max(0.0, deadline - time.monotonic()))
         if any(thread.is_alive() for thread in threads):
             raise subprocess.TimeoutExpired(argv, timeout_s)
-        answer, error = (bytes(out).decode('utf-8', 'replace') for out in outputs)
-        if truncated[0] and proc.returncode == 0:
-            return _result(False, 'failed', answer='', error='output_truncated', returncode=proc.returncode)
-        return _result(proc.returncode == 0, 'done' if proc.returncode == 0 else 'failed', answer, error, returncode=proc.returncode)
+        answer, stderr_text = (bytes(out).decode('utf-8', 'replace') for out in outputs)
+        if stdout_truncated[0] and proc.returncode == 0:
+            return _result(False, 'failed', answer='', error='output_truncated', returncode=proc.returncode, stderr=stderr_text)
+        if proc.returncode == 0:
+            return _result(True, 'done', answer, '', returncode=proc.returncode, stderr=stderr_text)
+        return _result(False, 'failed', answer, stderr_text, returncode=proc.returncode, stderr=stderr_text)
     except subprocess.TimeoutExpired:
         if proc is not None:
             kill_process_group(proc.pid, grace_s=0.1, expected_ticks=ticks, force_group=True)
