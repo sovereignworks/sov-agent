@@ -509,7 +509,9 @@ def _execute_vendor_lane_with_effort(effort: str | None, lane, prompt: str, *, t
     if ok and structured_error:
         ok, state, answer, error = False, "failed", "", structured_error
         failure = classify_failure(1, error, raw_output)
-    if not ok or state != "done":
+    if ok and state == "done":
+        error = ""
+    else:
         timed = state == "in_doubt" or bool(result.get("timed_out"))
         real_rc = _result_returncode(result)
         failure_rc = real_rc if real_rc is not None else (None if timed else 1)

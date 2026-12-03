@@ -153,6 +153,12 @@ def create_server(store: RouterStore, tokens: dict[str, str], host: str = '127.0
                 return 200, run_doctor(store, aliases=aliases)
             if method == 'POST' and path == '/v1/calls':
                 return _submit(store, caller, _body(self, max_body_bytes))
+            if method == 'GET' and path.startswith('/v1/calls/') and path.endswith('/attestation'):
+                cid = path[len('/v1/calls/'):-len('/attestation')]
+                if not cid or '/' in cid:
+                    raise _HTTPError(404, 'not_found')
+                att = store.get_run_attestation(cid)
+                return (200, att) if att is not None else (404, {'ok': False, 'error': 'not_found'})
             if path.startswith('/v1/calls/') and method in ('GET', 'DELETE'):
                 cid = path[len('/v1/calls/'):]
                 operation = store.get_run if method == 'GET' else store.cancel_run
