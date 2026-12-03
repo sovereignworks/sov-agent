@@ -4,10 +4,12 @@ import json
 import signal
 import sys
 import threading
+from dataclasses import fields
 from pathlib import Path
 
 from .db_backend import migrate_pg
 from .doctor import run_doctor
+from .preflight import PreflightError, run_preflight, validate_preflight_config
 from .router import LaneSpec, RouterStore
 from .secrets_loader import load_secret_file
 
@@ -24,9 +26,19 @@ def _load_config(path):
         return [], {}, {}
     data = json.loads(Path(path).read_text(encoding='utf-8'))
     if not isinstance(data, dict):
-        raise ValueError('invalid config')
-    lanes = [LaneSpec(**item) if isinstance(item, dict) else item
-             for item in data.get('lanes', [])]
+        raise PreflightError('preflight_failed: invalid config')
+    raw_lanes = data.get('lanes', [])
+    if not isinstance(raw_lanes, list):
+        raise PreflightError('preflight_failed: invalid lanes config')
+    validate_preflight_config(raw_lanes, data)
+    known_fields = {field.name for field in fields(LaneSpec) if field.init}
+    lanes = [
+        LaneSpec(**{key: value for key, value in item.items()
+                    if key in known_fields})
+        if isinstance(item, dict) else item
+        for item in raw_lanes
+        if not (isinstance(item, dict) and item.get('enabled') is False)
+    ]
     return lanes, dict(data.get('aliases', {})), data
 
 
@@ -51,8 +63,8 @@ def _tokens(raw):
     return tokens
 
 
-def _store(db, config=None):
-    lanes, aliases, data = _load_config(config)
+def _store(db, config=None, *, loaded=None):
+    lanes, aliases, data = _load_config(config) if loaded is None else loaded
     kwargs = {}
     if isinstance(data.get('aliases'), dict):
         kwargs['aliases'] = aliases
@@ -83,7 +95,13 @@ def _serve(args, tokens):
     interval = args.reap_interval_s
     if not 0 < interval < float('inf'):
         raise ValueError('invalid reap interval')
-    store = _store(args.db, args.config)
+    loaded = _load_config(args.config)
+    _, _, data = loaded
+    raw_lanes = data.get('lanes', [])
+    run_preflight(raw_lanes, data, tokens=tokens,
+                  tokens_file=args.tokens_file, dsn_file=args.dsn_file,
+                  db=getattr(args, '_explicit_db', args.db))
+    store = _store(args.db, loaded=loaded)
     server = None
     stop = threading.Event()
     thread = None
@@ -91,15 +109,18 @@ def _serve(args, tokens):
     try:
         server = create_server(store, tokens, host=args.host, port=args.port,
                                allow_non_loopback=args.allow_non_loopback)
+
         def reaper():
             while not stop.wait(interval):
                 try:
                     store.reap_stale_runs()
                 except Exception:
                     pass
+
         def shutdown(signum, frame):
             stop.set()
             threading.Thread(target=server.shutdown, daemon=True).start()
+
         thread = threading.Thread(target=reaper, daemon=True)
         thread.start()
         for sig in (signal.SIGTERM, signal.SIGINT):
@@ -144,6 +165,8 @@ def _execute(args, tokens):
             return 0
         finally:
             store.close()
+    except PreflightError:
+        raise
     except PermissionError:
         raise PermissionError('command failed') from None
     except OSError:
@@ -183,6 +206,8 @@ def main(argv=None) -> int:
             args.dsn = load_secret_file('SOV_AGENT_DSN',
                                         file_path=args.dsn_file, required=True)
         else:
+            # Preserve whether --db was supplied before resolving a DSN.
+            args._explicit_db = args.db
             if args.command == 'serve':
                 if args.tokens_env is not None:
                     raise ValueError('tokens_env_forbidden: pass --tokens-file, '
@@ -192,7 +217,7 @@ def main(argv=None) -> int:
                 tokens = _tokens(raw)
             args.db = _database(args)
         return _execute(args, tokens)
-    except (ValueError, PermissionError, OSError) as exc:
+    except (PreflightError, ValueError, PermissionError, OSError) as exc:
         print(f'{type(exc).__name__}: {exc}', file=sys.stderr)
         return 2
 
