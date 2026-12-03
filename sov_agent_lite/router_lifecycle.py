@@ -201,7 +201,17 @@ class RouterLifecycleMixin:
         return reaped + released
     def capacity_snapshot(self) -> dict:
         with self._transaction() as cur:
-            counts = {lane.key: {'workers': lane.workers, 'running': 0, 'held': False} for lane in self.lanes}
+            counts = {
+                lane.key: {
+                    'workers': lane.workers,
+                    'running': 0,
+                    'held': False,
+                    'family': lane.family,
+                    'review_tier': lane.review_tier,
+                    'capabilities': list(lane.capabilities),
+                }
+                for lane in self.lanes
+            }
             for row in self.backend.fetchall(cur, 'SELECT lane_key, state, count(*) AS total FROM runs GROUP BY lane_key, state'):
                 if row['lane_key'] in counts:
                     counts[row['lane_key']][row['state']] = row['total']

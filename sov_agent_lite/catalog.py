@@ -1,8 +1,5 @@
 """Fail-closed, data-driven provider catalog.
 
-Findings: the workspace contained only .git; router.py and the cited spec
-were unavailable, so LaneSpec integration could not be verified. rg was
-unavailable; Python was used for discovery. No files were written.
 Default house endpoints require an explicit hostname allowlist. The disabled
 OpenRouter declaration intentionally fails parsing until explicitly enabled,
 budgeted, and authorized, or removed from the supplied catalog.
@@ -13,6 +10,7 @@ from __future__ import annotations
 import inspect
 import ipaddress
 import json
+import re
 import tomllib
 from collections.abc import Mapping
 from copy import deepcopy
@@ -20,6 +18,16 @@ from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
+
+VALID_REVIEW_TIERS = frozenset({"smoke_only", "standard", "top"})
+TOP_TIER_REVIEW_CAPABILITY = "top_tier_review"
+SMOKE_CAPABILITY = "smoke"
+_SMOKE_ONLY_MODEL_RE = re.compile(r"(?<![a-z])(?:haiku|mini|nano|flash|lite|small)(?![a-z])|(?<![0-9])(?:[1-9]|1[0-9]|20)b(?![a-z0-9])")
+
+
+def is_smoke_only_model(model: str | None) -> bool:
+    return isinstance(model, str) and _SMOKE_ONLY_MODEL_RE.search(model.casefold()) is not None
+
 
 ADAPTER_KINDS = frozenset({"cli", "openai-http", "ollama-http", "stub"})
 SECRET_KEYS = frozenset({"api_key", "token", "secret", "password"})
@@ -139,6 +147,26 @@ class CatalogLane:
     api_key_cred_name: str | None = None
     hold: str | None = None
     metadata: dict | None = None
+    review_tier: str | None = None
+    capabilities: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        if self.review_tier is None:
+            object.__setattr__(self, "review_tier", "smoke_only" if is_smoke_only_model(self.model) else "standard")
+        if not isinstance(self.review_tier, str) or self.review_tier not in VALID_REVIEW_TIERS:
+            raise ValueError("invalid_review_tier")
+        capabilities = _strings(self.capabilities, "capabilities")
+        if self.review_tier == "top" and (
+            not isinstance(self.model, str) or not self.model.strip()
+        ):
+            raise ValueError("top_tier_requires_explicit_model")
+        if is_smoke_only_model(self.model) and self.review_tier != "smoke_only":
+            raise ValueError("smoke_only_model_requires_smoke_only_tier")
+        if TOP_TIER_REVIEW_CAPABILITY in capabilities and self.review_tier != "top":
+            raise ValueError("top_tier_review_capability_requires_top_tier")
+        if self.review_tier == "smoke_only" and "review" in self.allowed_roles:
+            raise ValueError("smoke_only_lane_cannot_have_review_role")
+        object.__setattr__(self, "capabilities", capabilities)
 
     def to_lane_spec(self):
         from sov_agent_lite.router import LaneSpec
@@ -217,8 +245,27 @@ def parse_catalog(
             raise ValueError("cli_requires_command")
         executable = lane["command"][0].replace("\\", "/").rsplit("/", 1)[-1] if lane["command"] else ""
         is_claude = "claude" in {name.casefold(), service.casefold(), executable.casefold()}
+        review_tier = lane.get("review_tier", None)
+        if review_tier is not None and (
+            not isinstance(review_tier, str) or review_tier not in VALID_REVIEW_TIERS
+        ):
+            raise ValueError("invalid_review_tier")
+        lane["review_tier"] = review_tier
+        if review_tier is None:
+            review_tier = "smoke_only" if is_smoke_only_model(lane.get("model")) else "standard"
+        if review_tier == "top" and (
+            not isinstance(lane.get("model"), str) or not lane["model"].strip()
+        ):
+            raise ValueError("top_tier_requires_explicit_model")
+        lane["capabilities"] = _strings(lane.get("capabilities", ()), "capabilities")
         roles = ("review", "council") if is_claude else ("author", "review", "council")
-        lane["allowed_roles"] = _strings(lane.get("allowed_roles", roles), "allowed_roles")
+        default_roles = roles
+        if review_tier == "smoke_only":
+            default_roles = tuple(role for role in roles if role != "review")
+            roles = default_roles + ("smoke",)
+        lane["allowed_roles"] = _strings(lane.get("allowed_roles", default_roles), "allowed_roles")
+        if review_tier == "smoke_only" and "review" in lane["allowed_roles"]:
+            raise ValueError("smoke_only_lane_cannot_have_review_role")
         if not lane["allowed_roles"] or set(lane["allowed_roles"]) - set(roles):
             raise ValueError("forbidden_lane_role")
         endpoint = lane.get("endpoint_url")
@@ -273,6 +320,13 @@ def load_catalog(
 
 
 def default_gen5_catalog_data() -> dict:
+    top_models = {
+        "claude": "claude-opus-4-5",
+        "codex": "gpt-6.2-sol",
+        "agy": "gemini-4-neon-high",
+        "grok-build": "grok-4.7",
+        "muse": "muse-wonder-1.0",
+    }
     lanes = []
     for name in CLI_NAMES:
         lane = {
@@ -280,10 +334,21 @@ def default_gen5_catalog_data() -> dict:
             "command": [name], "enabled": name != "cursor-agent",
             "allowed_roles": ["review", "council"] if name == "claude" else ["author", "review", "council"],
         }
+        if name in top_models:
+            lane.update(
+                model=top_models[name], review_tier="top",
+                capabilities=(TOP_TIER_REVIEW_CAPABILITY,),
+            )
         if name == "cursor-agent":
             lane["hold"] = "upstream_hold_pending_clearance"
             lane["metadata"] = {"hold_source": "Mark 2026-12-01; Helm 04:09Z"}
         lanes.append(lane)
+    lanes.append({
+        "name": "claude-smoke", "service": "claude", "adapter_kind": "cli",
+        "command": ["claude"], "model": "claude-haiku-4-5",
+        "review_tier": "smoke_only", "capabilities": (SMOKE_CAPABILITY,),
+        "allowed_roles": ("smoke",), "enabled": True,
+    })
     for name, kind in (("erebor-ai", "openai-http"), ("aule-llama-swap", "openai-http")):
         lanes.append({
             "name": name, "service": name, "adapter_kind": kind,
@@ -298,3 +363,8 @@ def default_gen5_catalog_data() -> dict:
         "cost_mode": "metered", "budget_cap_micros": 0,
     })
     return {"lanes": lanes, "aliases": {}, "budget_cap_micros": 0, "caller_policies": {}}
+
+
+def default_catalog() -> dict:
+    """Return default declarations requiring validation through parse_catalog."""
+    return default_gen5_catalog_data()
