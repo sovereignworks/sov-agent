@@ -4,6 +4,7 @@ import http.client
 import math
 import os
 import re
+import shlex
 import shutil
 import stat
 from urllib.parse import urlsplit
@@ -134,7 +135,10 @@ def check_bwrap(lanes, *, which=shutil.which):
         and os.environ["SOV_AGENT_SANDBOX"].strip().lower() not in ("", "bwrap")
     ):
         raise PreflightError("preflight_failed: bwrap sandbox cannot be disabled")
-    if any(_kind(lane) == "cli" for lane in lanes) and not _executable("bwrap", which):
+    if any(
+        _kind(lane) == "cli" and str(_get(lane, "client", "")).lower() in VENDOR_SPECS
+        for lane in lanes
+    ) and not _executable("bwrap", which):
         raise PreflightError("preflight_failed: missing bwrap")
 
 
@@ -146,10 +150,20 @@ def check_lane_binaries(lanes, *, which=shutil.which):
             continue
         client = str(_get(lane, "client", "")).lower()
         spec = VENDOR_SPECS.get(client)
-        binary = _get(lane, "binary") or (spec["binary"] if spec else None)
-        if not binary:
-            errors.append(f"preflight_failed: unknown lane client: {_name(client)}")
-        elif not _executable(binary, which):
+        binary = _get(lane, "binary")
+        if isinstance(binary, str):
+            try:
+                tokens = shlex.split(binary)
+                exe = tokens[0] if tokens else None
+            except ValueError:
+                exe = None
+        else:
+            binary = binary or (spec["binary"] if spec else None)
+            if not binary:
+                errors.append(f"preflight_failed: unknown lane client: {_name(client)}")
+                continue
+            exe = binary
+        if not _executable(exe, which):
             errors.append(f"preflight_failed: missing lane binary: {_name(binary)}")
     if errors:
         raise PreflightError("; ".join(errors))
