@@ -1,11 +1,14 @@
 """Bubblewrap and throwaway HOME setup for provider CLIs."""
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 import tempfile
 from pathlib import Path
 
+
+logger = logging.getLogger(__name__)
 
 # Bind login paths directly; never copy credentials into the throwaway home.
 # Preserve writable session/OAuth storage, including supported alternate paths.
@@ -68,14 +71,19 @@ def _sandbox_argv(argv, client, resources, run_cwd, prompt_file):
         if not executable.startswith(("/usr/", "/bin/")):
             binary_dir = os.path.dirname(executable)
             wrapped.extend(["--ro-bind", binary_dir, binary_dir])
+    resolved_home = real_host_home.resolve()
     for rel, rw in VENDOR_LOGIN_DIRS.get(client, ()):
         host_path = real_host_home / rel
-        if host_path.exists():
-            if host_path.is_symlink():
-                host_path = host_path.resolve()
-                if not host_path.exists():
-                    continue
-            target = throwaway_home / rel
-            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            wrapped.extend(["--bind" if rw else "--ro-bind", str(host_path), str(target)])
+        if not host_path.is_symlink() and not host_path.exists():
+            continue
+        resolved = host_path.resolve()
+        if not resolved.exists():
+            logger.warning("sandbox_login_bind_skipped: reason=%s rel=%s", "dangling_symlink", rel)
+            continue
+        if not resolved.is_relative_to(resolved_home):
+            logger.warning("sandbox_login_bind_skipped: reason=%s rel=%s", "symlink_escapes_home", rel)
+            continue
+        target = throwaway_home / rel
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        wrapped.extend(["--bind" if rw else "--ro-bind", str(resolved), str(target)])
     return (wrapped + ["--"] + argv), extra_env

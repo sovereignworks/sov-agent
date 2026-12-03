@@ -1,0 +1,3 @@
+# Helm B10 / RM 2026-12-03T01:03Z ruling (82e76c1e): resolved login-dir symlinks must stay inside HOME.
+# #28 test_sandbox_argv_binds_resolved_symlink_target previously placed real_opencode_state outside home; moved inside home.
+tests/test_live_bug_a1_a2_failure_and_family_attack.py::TestA1Sandbox.test_sandbox_argv_binds_resolved_symlink_target

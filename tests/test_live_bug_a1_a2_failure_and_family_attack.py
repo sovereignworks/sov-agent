@@ -141,7 +141,7 @@ class TestA1Sandbox(unittest.TestCase):
             share = home / ".local" / "share" / "opencode"
             share.mkdir(parents=True)
             (home / ".config" / "opencode").mkdir(parents=True)
-            real_state = base / "real_opencode_state"
+            real_state = home / "real_opencode_state"
             real_state.mkdir()
             state_link = home / ".local" / "state" / "opencode"
             state_link.parent.mkdir(parents=True, exist_ok=True)
