@@ -41,9 +41,12 @@ def _body(handler, limit):
 
 
 def _submit(store, caller, data):
-    allowed = {'prompt', 'select', 'input_tiers', 'exclude_family', 'idempotency_key', 'wait_s', 'timeout_s', 'deadline_s', 'resume_session_id', 'effort'}
+    allowed = {'prompt', 'select', 'input_tiers', 'exclude_family', 'idempotency_key', 'wait_s', 'timeout_s', 'deadline_s', 'resume_session_id', 'effort', 'writable_workspace'}
     if set(data) - allowed or not isinstance(data.get('prompt'), str):
         raise ValueError('invalid request')
+    writable_workspace = data.get('writable_workspace', False)
+    if type(writable_workspace) is not bool:
+        raise ValueError('invalid writable_workspace')
     tiers = data.get('input_tiers', ['local_only'])
     if not isinstance(tiers, (list, tuple)) or any(not isinstance(t, str) or t not in PRIVACY_ORDER for t in tiers):
         raise ValueError('invalid tiers')
@@ -78,9 +81,10 @@ def _submit(store, caller, data):
             raise PermissionError('privacy restriction')
     body = dict(data)
     resume = body.pop('resume_session_id', None)
+    body.pop('writable_workspace', None)
     if 'deadline_s' in body:
         body['timeout_s'] = body.pop('deadline_s')
-    return store.submit_call(caller, resume_session_id=resume, **body)
+    return store.submit_call(caller, resume_session_id=resume, writable_workspace=writable_workspace, **body)
 
 
 def create_server(store: RouterStore, tokens: dict[str, str], host: str = '127.0.0.1', port: int = 0, *, allow_non_loopback: bool = False, max_body_bytes: int = 2 * 1024 * 1024) -> ThreadingHTTPServer:
