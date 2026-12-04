@@ -3,7 +3,9 @@ import inspect
 import time
 
 from .adapters import kill_process_group, pid_matches
-from .privacy import redact_text
+import json
+
+from .privacy import detect_suspected_secrets, redact_log_text, redact_text
 from .probes import reconcile_lane_health
 from .quota import QuotaWindow
 from .vendor_adapters import SESSION_ID_RE
@@ -48,8 +50,10 @@ class RouterLifecycleMixin:
             if state not in ('done', 'failed', 'in_doubt', 'cancelled'):
                 state = 'in_doubt'
             raw_answer = str(result.get('answer', ''))
-            redacted_answer = redact_text(raw_answer)
-            error = redact_text(str(result.get('error', '')))
+            suspected = detect_suspected_secrets(raw_answer) if state == 'done' else []
+            suspected_json = json.dumps(suspected, separators=(',', ':'))
+            redacted_answer = redact_log_text(raw_answer)
+            error = redact_log_text(str(result.get('error', '')))
             failure = result.get('failure') if isinstance(result, dict) else None
             if not isinstance(failure, dict) and isinstance(result, dict) and result.get('returncode') is not None:
                 failure = _classify_returncode(result.get('returncode'), redacted_answer, error)
@@ -81,6 +85,13 @@ class RouterLifecycleMixin:
                     actual = cost if state == 'done' else 0
                     now = time.time()
                     self.backend.execute(cur, "UPDATE runs SET state=?, answer=?, error=?, session_id=?, failure_kind=?, cost_actual_micros=?, updated_at=?, finished_at=? WHERE id=? AND attempt_id=? AND state='running'", (state, stored_answer, error, session_value, failure_kind, actual, now, now, call_id, attempt))
+                    if suspected:
+                        self.backend.execute(
+                            cur,
+                            'INSERT INTO run_suspected_secrets (run_id, findings_json) VALUES (?, ?) '
+                            'ON CONFLICT(run_id) DO UPDATE SET findings_json=excluded.findings_json',
+                            (call_id, suspected_json),
+                        )
                     if state != 'in_doubt':
                         self.backend.execute(cur, f"UPDATE budget SET reserved_micros={self._greatest('0', 'reserved_micros-?')}, spent_micros=spent_micros+? WHERE id=1", (cost, actual))
                     if isinstance(session_value, str) and SESSION_ID_RE.fullmatch(session_value):
@@ -89,7 +100,7 @@ class RouterLifecycleMixin:
                         self.backend.execute(cur, 'INSERT INTO sessions (session_id, caller, lane_key, privacy_tier, created_at, last_used_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET lane_key=excluded.lane_key, privacy_tier=excluded.privacy_tier, last_used_at=excluded.last_used_at WHERE sessions.caller=excluded.caller', (session_value, row['caller'], lane_key_value, tier_value or 'standard', now_ts, now_ts))
                     if failure_kind in ('auth_expired', 'rate_limited', 'quota_exhausted', 'rate_limit') and isinstance(hold_ttl_s, (int, float)) and not isinstance(hold_ttl_s, bool) and hold_ttl_s > 0 and lane is not None:
                         now_ts = time.time()
-                        self.backend.execute(cur, f"INSERT INTO lane_holds (lane_key, reason, held_until, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(lane_key) DO UPDATE SET reason=excluded.reason, held_until={self._greatest('lane_holds.held_until', 'excluded.held_until')}", (lane.key, redact_text(failure_kind), now_ts + float(hold_ttl_s), now_ts))
+                        self.backend.execute(cur, f"INSERT INTO lane_holds (lane_key, reason, held_until, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(lane_key) DO UPDATE SET reason=excluded.reason, held_until={self._greatest('lane_holds.held_until', 'excluded.held_until')}", (lane.key, redact_log_text(failure_kind), now_ts + float(hold_ttl_s), now_ts))
                     if failure_kind in ('rate_limit', 'rate_limited') and lane is not None:
                         ttl = float(hold_ttl_s) if isinstance(hold_ttl_s, (int, float)) and not isinstance(hold_ttl_s, bool) and hold_ttl_s > 0 else 300.0
                         now_ts = time.time()
@@ -199,7 +210,7 @@ class RouterLifecycleMixin:
     def set_hold(self, lane_key, reason, ttl_s):
         now = time.time()
         with self._transaction() as cur:
-            self.backend.execute(cur, f"INSERT INTO lane_holds (lane_key, reason, held_until, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(lane_key) DO UPDATE SET reason=excluded.reason, held_until={self._greatest('lane_holds.held_until', 'excluded.held_until')}", (lane_key, redact_text(reason), now + ttl_s, now))
+            self.backend.execute(cur, f"INSERT INTO lane_holds (lane_key, reason, held_until, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(lane_key) DO UPDATE SET reason=excluded.reason, held_until={self._greatest('lane_holds.held_until', 'excluded.held_until')}", (lane_key, redact_log_text(reason), now + ttl_s, now))
     def clear_expired_holds(self, now=None):
         with self._transaction() as cur:
             return self.backend.execute(cur, 'DELETE FROM lane_holds WHERE held_until<=?', (time.time() if now is None else now,)).rowcount

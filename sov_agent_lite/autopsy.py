@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 
-from .privacy import redact_text
+from .privacy import redact_log_text
 
 _RULES = (
     ("auth_expired", "hold_auth", 1800, False, ("auth expired", "authentication expired", "not logged in", "invalid_api_key", "invalid api key", "re-authenticate", "reauthenticate", "unauthorized", "http 401", "http 403", "http/1.1 401", "http/2 401", "http/1.1 403", "http/2 403", "status 401", "status 403", "status_code=401", "status_code=403", "401 unauthorized", "403 forbidden")),
@@ -106,7 +106,7 @@ def classify_failure(returncode=None, stderr_text="", stdout_text="", timed_out=
     structured = _structured_error_text(out_text) if not err.strip() else ""
     scan_text = bounded_err if err.strip() else structured
     summary_src = bounded_err.strip() or structured.strip()
-    summary = redact_text(summary_src)[:500] if summary_src else ""
+    summary = redact_log_text(summary_src)[:500] if summary_src else ""
     if timed_out:
         return _verdict("timeout", "mark_in_doubt", 0, False, summary)
     if returncode == 0:

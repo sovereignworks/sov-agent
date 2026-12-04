@@ -10,7 +10,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from .privacy import redact_text
+from .privacy import redact_log_text
 from .router import LaneSpec, RouterStore
 from .vendor_adapters import VENDOR_SPECS, execute_vendor_lane, validate_session_id
 
@@ -75,8 +75,8 @@ def _run_lane(lane, timeout_s, workdir):
                     completed = row.get("state") == "done"
                     if not completed and not error:
                         error = "call did not finish successfully: " + str(row.get("state"))
-                    result[prefix + "_answer"] = redact_text(answer)
-                    result[prefix + "_error"] = redact_text(error)
+                    result[prefix + "_answer"] = redact_log_text(answer)
+                    result[prefix + "_error"] = redact_log_text(error)
                     if turn == 1:
                         result["turn1_ok"] = completed and "STORED" in answer.upper()
                         sid = row.get("session_id")
@@ -86,7 +86,7 @@ def _run_lane(lane, timeout_s, workdir):
                         result["turn2_recalled"] = codeword in answer
                         result["turn2_ok"] = completed and result["turn2_recalled"]
                 except Exception as exc:
-                    result[prefix + "_error"] = redact_text(str(exc))
+                    result[prefix + "_error"] = redact_log_text(str(exc))
                 finally:
                     result[prefix + "_ms"] = round((time.monotonic() - started) * 1000, 1)
         finally:

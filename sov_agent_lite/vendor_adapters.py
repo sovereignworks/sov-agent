@@ -13,7 +13,7 @@ from pathlib import Path
 
 from .adapters import run_local_http_adapter, run_subprocess_adapter
 from .autopsy import classify_failure
-from .privacy import is_verified_loopback_url, redact_text
+from .privacy import is_verified_loopback_url, redact_log_text, redact_text
 from .vendor_sandbox import VENDOR_LOGIN_DIRS, _sandbox_argv
 
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{7,127}$")
@@ -468,7 +468,7 @@ def _execute_vendor_lane_with_effort(effort: str | None, lane, prompt: str, *, t
         error = credential_failure if credential_failure is not None else (str(exc).strip() or type(exc).__name__)
         for secret_value in lane_env.values():
             error = error.replace(secret_value, '[redacted]')
-        return {"ok": False, "state": "failed", "answer": "", "error": redact_text(error), "session_id": None, "failure": classify_failure(1, error, "")}
+        return {"ok": False, "state": "failed", "answer": "", "error": redact_log_text(error), "session_id": None, "failure": classify_failure(1, error, "")}
     finally:
         resources.close()
     raw_output = str(result.get("answer", "") or "")
@@ -520,7 +520,7 @@ def _execute_vendor_lane_with_effort(effort: str | None, lane, prompt: str, *, t
         if not error.strip():
             error = (answer.strip() or structured_error or raw_output.strip())[:2000] or (failure or {}).get("kind") or f"cli_failed_rc_{failure_rc}"
         answer = ""
-    response = {"ok": ok, "state": state, "answer": answer if ok and state == "done" else redact_text(answer), "error": redact_text(error), "session_id": session_id, "failure": failure}
+    response = {"ok": ok, "state": state, "answer": answer if ok and state == "done" else redact_log_text(answer), "error": redact_log_text(error), "session_id": session_id, "failure": failure}
     if quota_windows:
         response["quota_windows"] = quota_windows
     return response

@@ -65,4 +65,7 @@ def load_secret_file(
             os.close(fd)
     if not value:
         raise ValueError(f"empty secret file for {env_name}")
+    from .privacy import register_process_secrets
+
+    register_process_secrets((value,))
     return value
