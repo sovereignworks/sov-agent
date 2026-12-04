@@ -1,0 +1,5 @@
+ALTER TABLE sov_agent.runs
+    ADD COLUMN IF NOT EXISTS target_repo TEXT,
+    ADD COLUMN IF NOT EXISTS target_branch TEXT,
+    ADD COLUMN IF NOT EXISTS story_id TEXT,
+    ADD COLUMN IF NOT EXISTS finished_at DOUBLE PRECISION;

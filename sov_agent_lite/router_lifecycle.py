@@ -67,7 +67,8 @@ class RouterLifecycleMixin:
                 if row['state'] == 'running':
                     cost = row['cost_reserved_micros']
                     actual = cost if state == 'done' else 0
-                    self.backend.execute(cur, "UPDATE runs SET state=?, answer=?, error=?, session_id=?, failure_kind=?, cost_actual_micros=?, updated_at=? WHERE id=? AND attempt_id=? AND state='running'", (state, answer, error, session_value, failure_kind, actual, time.time(), call_id, attempt))
+                    now = time.time()
+                    self.backend.execute(cur, "UPDATE runs SET state=?, answer=?, error=?, session_id=?, failure_kind=?, cost_actual_micros=?, updated_at=?, finished_at=? WHERE id=? AND attempt_id=? AND state='running'", (state, answer, error, session_value, failure_kind, actual, now, now, call_id, attempt))
                     if state != 'in_doubt':
                         self.backend.execute(cur, f"UPDATE budget SET reserved_micros={self._greatest('0', 'reserved_micros-?')}, spent_micros=spent_micros+? WHERE id=1", (cost, actual))
                     if isinstance(session_value, str) and SESSION_ID_RE.fullmatch(session_value):
@@ -149,7 +150,8 @@ class RouterLifecycleMixin:
         if pgid and pid_matches(pid, ticks):
             kill_process_group(pgid, expected_ticks=ticks)
         with self._transaction() as cur:
-            self.backend.execute(cur, "UPDATE runs SET state='in_doubt', error='cancelled', updated_at=? WHERE id=? AND attempt_id=? AND state='cancelling'", (time.time(), call_id, attempt))
+            now = time.time()
+            self.backend.execute(cur, "UPDATE runs SET state='in_doubt', error='cancelled', updated_at=?, finished_at=? WHERE id=? AND attempt_id=? AND state='cancelling'", (now, now, call_id, attempt))
         self._set_event(call_id)
         return self.get_run(call_id, caller=caller)
     def set_hold(self, lane_key, reason, ttl_s):
@@ -183,7 +185,7 @@ class RouterLifecycleMixin:
                 except Exception:
                     pass
             with self._transaction() as cur:
-                self.backend.execute(cur, "UPDATE runs SET state='in_doubt', error='lease_expired', updated_at=? WHERE id=? AND attempt_id=? AND state='cancelling'", (now, row['id'], row['attempt_id']))
+                self.backend.execute(cur, "UPDATE runs SET state='in_doubt', error='lease_expired', updated_at=?, finished_at=? WHERE id=? AND attempt_id=? AND state='cancelling'", (now, now, row['id'], row['attempt_id']))
             self._set_event(row['id'])
             reaped.append(row['id'])
         released = []
