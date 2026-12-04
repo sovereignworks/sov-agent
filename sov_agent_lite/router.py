@@ -333,7 +333,35 @@ class RouterStore(RouterLifecycleMixin):
                 continue
             return lane
         raise _NoCapacity('no_capacity_or_budget', busy=busy)
-    def submit_call(self, caller, prompt, *, select=None, input_tiers=('local_only',), exclude_family=None, idempotency_key=None, wait_s=0.0, timeout_s=60.0, deadline_s=None, resume_session_id: str | None = None, effort=None, writable_workspace: bool = False) -> tuple[int, dict]:
+    @staticmethod
+    def _validate_call_binding(target_repo, target_branch, story_id):
+        import re
+
+        if target_repo is not None and (
+            not isinstance(target_repo, str)
+            or not 1 <= len(target_repo) <= 128
+            or re.fullmatch(r'[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?', target_repo) is None
+            or any(segment in ('.', '..') for segment in target_repo.split('/'))
+        ):
+            raise ValueError('invalid_target_repo')
+        if target_branch is not None and (
+            not isinstance(target_branch, str)
+            or not 1 <= len(target_branch) <= 128
+            or re.fullmatch(r'[A-Za-z0-9._/-]+', target_branch) is None
+            or target_branch.startswith(('-', '/', '.'))
+            or target_branch.endswith(('/', '.', '.lock'))
+            or any(part in target_branch for part in ('..', '//', '/.', '.lock/'))
+        ):
+            raise ValueError('invalid_target_branch')
+        if story_id is not None and (
+            not isinstance(story_id, str)
+            or not 1 <= len(story_id) <= 64
+            or re.fullmatch(r'[A-Za-z0-9._-]+', story_id) is None
+        ):
+            raise ValueError('invalid_story_id')
+
+    def submit_call(self, caller, prompt, *, select=None, input_tiers=('local_only',), exclude_family=None, idempotency_key=None, wait_s=0.0, timeout_s=60.0, deadline_s=None, resume_session_id: str | None = None, effort=None, writable_workspace: bool = False, target_repo=None, target_branch=None, story_id=None) -> tuple[int, dict]:
+        self._validate_call_binding(target_repo, target_branch, story_id)
         if deadline_s is not None:
             timeout_s = deadline_s
         _validate_bounds(wait_s, timeout_s)
@@ -363,6 +391,13 @@ class RouterStore(RouterLifecycleMixin):
             request_fields.append({"effort": effort})
         if writable_workspace:
             request_fields.append({'writable_workspace': True})
+        binding = {
+            key: value for key, value in (
+                ('target_repo', target_repo), ('target_branch', target_branch), ('story_id', story_id),
+            ) if value is not None
+        }
+        if binding:
+            request_fields.append(binding)
         request = json.dumps(request_fields, sort_keys=True, separators=(',', ':'))
         digest = hashlib.sha256(request.encode()).hexdigest()
         fresh = False
@@ -397,7 +432,13 @@ class RouterStore(RouterLifecycleMixin):
                         call_id, attempt = uuid.uuid4().hex, uuid.uuid4().hex
                         cost = lane.cost_per_call_micros
                         self.backend.execute(cur, 'UPDATE budget SET reserved_micros=reserved_micros+? WHERE id=1', (cost,))
-                        self.backend.execute(cur, "INSERT INTO runs (id, caller, idempotency_key, request_hash, lane_key, family, review_tier, state, attempt_id, lease_until, cost_micros, cost_reserved_micros, cost_actual_micros, answer, error, privacy_tier, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, 0, '', '', ?, ?, ?)", (call_id, caller, idempotency_key, digest, lane.key, lane.family, lane.review_tier, attempt, lease_until, cost, cost, tier, now, now))
+                        self.backend.execute(
+                            cur,
+                            "INSERT INTO runs (id, caller, idempotency_key, request_hash, lane_key, family, review_tier, state, attempt_id, lease_until, cost_micros, cost_reserved_micros, cost_actual_micros, answer, error, privacy_tier, created_at, updated_at, target_repo, target_branch, story_id) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, 0, '', '', ?, ?, ?, ?, ?, ?)",
+                            (call_id, caller, idempotency_key, digest, lane.key, lane.family, lane.review_tier,
+                             attempt, lease_until, cost, cost, tier, now, now, target_repo, target_branch, story_id),
+                        )
                         self._events[call_id] = threading.Event()
                         self._prune_events()
                         fresh = True
@@ -524,7 +565,12 @@ class RouterStore(RouterLifecycleMixin):
         if not isinstance(call_id, str) or not call_id:
             return None
         with self._transaction() as cur:
-            row = self.backend.fetchone(cur, 'SELECT id, state, lane_key, family, review_tier, created_at FROM runs WHERE id=?', (call_id,))
+            row = self.backend.fetchone(
+                cur,
+                'SELECT id, caller, state, lane_key, family, review_tier, created_at, '
+                'finished_at, target_repo, target_branch, story_id FROM runs WHERE id=?',
+                (call_id,),
+            )
             if row is None:
                 return None
             lane = next((item for item in self.lanes if item.key == row['lane_key']), None)
@@ -534,7 +580,10 @@ class RouterStore(RouterLifecycleMixin):
                 family = lane.family
             if review_tier in (None, ''):
                 review_tier = lane.review_tier if lane is not None else None
-            return {'ok': True, 'id': row['id'], 'state': row['state'], 'lane_key': row['lane_key'], 'family': family, 'review_tier': review_tier, 'created_at': row['created_at']}
+            attestation = {'ok': True, 'id': row['id'], 'state': row['state'], 'lane_key': row['lane_key'], 'family': family, 'review_tier': review_tier, 'created_at': row['created_at']}
+            if row['target_repo'] is not None or row['target_branch'] is not None or row['story_id'] is not None:
+                attestation.update({'caller': row['caller'], 'finished_at': row['finished_at'], 'target_repo': row['target_repo'], 'target_branch': row['target_branch'], 'story_id': row['story_id']})
+            return attestation
     def get_run(self, call_id, *, caller) -> dict | None:
         with self._transaction() as cur:
             row = self.backend.fetchone(cur, 'SELECT * FROM runs WHERE id=? AND caller=?', (call_id, caller))

@@ -41,9 +41,16 @@ def _body(handler, limit):
 
 
 def _submit(store, caller, data):
-    allowed = {'prompt', 'select', 'input_tiers', 'exclude_family', 'idempotency_key', 'wait_s', 'timeout_s', 'deadline_s', 'resume_session_id', 'effort', 'writable_workspace'}
+    allowed = {'prompt', 'select', 'input_tiers', 'exclude_family', 'idempotency_key', 'wait_s', 'timeout_s', 'deadline_s', 'resume_session_id', 'effort', 'writable_workspace', 'target_repo', 'target_branch', 'story_id'}
     if set(data) - allowed or not isinstance(data.get('prompt'), str):
         raise ValueError('invalid request')
+    target_repo = data.get('target_repo')
+    target_branch = data.get('target_branch')
+    story_id = data.get('story_id')
+    try:
+        RouterStore._validate_call_binding(target_repo, target_branch, story_id)
+    except ValueError as exc:
+        raise _HTTPError(400, str(exc)) from None
     writable_workspace = data.get('writable_workspace', False)
     if type(writable_workspace) is not bool:
         raise ValueError('invalid writable_workspace')
@@ -82,9 +89,14 @@ def _submit(store, caller, data):
     body = dict(data)
     resume = body.pop('resume_session_id', None)
     body.pop('writable_workspace', None)
+    for key in ('target_repo', 'target_branch', 'story_id'):
+        body.pop(key, None)
     if 'deadline_s' in body:
         body['timeout_s'] = body.pop('deadline_s')
-    return store.submit_call(caller, resume_session_id=resume, writable_workspace=writable_workspace, **body)
+    return store.submit_call(
+        caller, resume_session_id=resume, writable_workspace=writable_workspace,
+        target_repo=target_repo, target_branch=target_branch, story_id=story_id, **body,
+    )
 
 
 def create_server(store: RouterStore, tokens: dict[str, str], host: str = '127.0.0.1', port: int = 0, *, allow_non_loopback: bool = False, max_body_bytes: int = 2 * 1024 * 1024) -> ThreadingHTTPServer:
