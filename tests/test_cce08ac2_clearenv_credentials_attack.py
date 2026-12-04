@@ -143,6 +143,19 @@ class TestClearenvCredentialsAttack(unittest.TestCase):
                         for key in expected:
                             self.assertEqual(pairs[key], subprocess_env.get(key))
 
+    def test_agy_lane_disables_auto_update_in_both_environments(self):
+        with patch.object(vendor_adapters_module, 'run_subprocess_adapter', return_value={
+            'ok': True, 'state': 'done', 'answer': '{"result":"ok"}', 'error': '',
+        }) as runner:
+            result = execute_vendor_lane(_make_lane(client='agy'), 'prompt', cwd=self.directory)
+
+        self.assertTrue(result['ok'], result['error'])
+        runner.assert_called_once()
+        argv = runner.call_args.args[0]
+        key = 'AGY_CLI_DISABLE_AUTO_UPDATE'
+        self.assertEqual(_setenv_pairs(argv).get(key), '1')
+        self.assertEqual(runner.call_args.kwargs['extra_env'].get(key), '1')
+
     def test_sandbox_without_lane_env_has_no_credential(self):
         self._guard()
         with contextlib.ExitStack() as resources:
