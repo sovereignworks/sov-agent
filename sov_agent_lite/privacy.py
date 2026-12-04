@@ -5,6 +5,10 @@ import socket
 from collections.abc import Sequence
 from urllib.parse import urlsplit
 
+import threading
+from collections.abc import Iterable
+
+
 PRIVACY_ORDER = {'external_ok': 0, 'external_redacted': 1, 'local_only': 2}
 _MASK = '[' + 'REDACTED' + ']'
 _ALLOWED_ENV = frozenset((
@@ -71,6 +75,77 @@ def redact_text(text: str) -> str:
 
 def contains_sensitive_data(text: str) -> bool:
     return redact_text(text) != text
+
+
+_SECRET_LOCK = threading.RLock()
+_PROCESS_SECRETS: set[str] = set()
+_MIN_SECRET_LEN = 8
+
+
+def register_process_secrets(values: Iterable[str]) -> None:
+    with _SECRET_LOCK:
+        for value in values:
+            if isinstance(value, str):
+                _PROCESS_SECRETS.update(
+                    candidate for candidate in (value, value.strip())
+                    if len(candidate) >= _MIN_SECRET_LEN
+                )
+
+
+def unregister_process_secrets(values: Iterable[str]) -> None:
+    with _SECRET_LOCK:
+        for value in values:
+            if isinstance(value, str):
+                _PROCESS_SECRETS.discard(value)
+                _PROCESS_SECRETS.discard(value.strip())
+
+
+def get_process_secrets() -> tuple[str, ...]:
+    with _SECRET_LOCK:
+        return tuple(sorted(_PROCESS_SECRETS, key=lambda value: (-len(value), value)))
+
+
+def redact_known_secrets(text: str, secrets: Iterable[str] | None = None) -> str:
+    if secrets is None:
+        ordered = get_process_secrets()
+    else:
+        candidates = set()
+        for value in secrets:
+            if isinstance(value, str) and value:
+                candidates.add(value)
+                stripped = value.strip()
+                if len(stripped) >= _MIN_SECRET_LEN:
+                    candidates.add(stripped)
+        ordered = sorted(candidates, key=lambda value: (-len(value), value))
+    for value in ordered:
+        text = text.replace(value, _MASK)
+    return text
+
+
+def redact_log_text(text: str, *, secrets: Iterable[str] | None = None) -> str:
+    return redact_text(redact_known_secrets(text, secrets=secrets))
+
+
+def detect_suspected_secrets(text: str, *, max_findings: int = 50) -> list[dict[str, object]]:
+    findings = {
+        (match.start(), kind)
+        for kind, pattern in (("pem", _PEM), ("token", _TOKENS), ("tailscale_host", _HOSTS))
+        for match in pattern.finditer(text)
+    }
+    findings.update(
+        (match.start(), "private_ipv4")
+        for match in _IPV4.finditer(text)
+        if _redact_ip(match) == _MASK
+    )
+    findings.update(
+        (match.start(), "private_ipv6")
+        for match in _IPV6.finditer(text)
+        if _redact_ipv6(match) != match.group()
+    )
+    return [
+        {"kind": kind, "offset": offset}
+        for offset, kind in sorted(findings)[:max(0, max_findings)]
+    ]
 
 
 def is_verified_loopback_url(url: str) -> bool:

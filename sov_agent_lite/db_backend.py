@@ -200,6 +200,7 @@ class SqliteBackend:
             "PRAGMA busy_timeout=5000",
             "PRAGMA synchronous=NORMAL",
             "CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, caller TEXT NOT NULL, idempotency_key TEXT, request_hash TEXT NOT NULL, lane_key TEXT NOT NULL, family TEXT, review_tier TEXT, state TEXT NOT NULL, attempt_id TEXT NOT NULL, lease_until REAL NOT NULL, child_pid INTEGER, child_pgid INTEGER, child_start_ticks TEXT, cost_micros INTEGER NOT NULL DEFAULT 0, cost_reserved_micros INTEGER NOT NULL DEFAULT 0, cost_actual_micros INTEGER NOT NULL DEFAULT 0, answer TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '', session_id TEXT, failure_kind TEXT, privacy_tier TEXT NOT NULL DEFAULT 'standard', created_at REAL NOT NULL, updated_at REAL NOT NULL, target_repo TEXT, target_branch TEXT, story_id TEXT, finished_at REAL, UNIQUE(caller, idempotency_key))",
+            "CREATE TABLE IF NOT EXISTS run_suspected_secrets (run_id TEXT PRIMARY KEY, findings_json TEXT NOT NULL DEFAULT '[]')",
             "CREATE INDEX IF NOT EXISTS idx_runs_lane_state ON runs (lane_key, state)",
             "CREATE TABLE IF NOT EXISTS sessions (session_id TEXT PRIMARY KEY, caller TEXT NOT NULL, lane_key TEXT NOT NULL, privacy_tier TEXT NOT NULL DEFAULT 'standard', created_at REAL NOT NULL, last_used_at REAL NOT NULL)",
             "CREATE TABLE IF NOT EXISTS lane_holds (lane_key TEXT PRIMARY KEY, reason TEXT, held_until REAL, created_at REAL)",

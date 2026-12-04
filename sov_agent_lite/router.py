@@ -583,6 +583,12 @@ class RouterStore(RouterLifecycleMixin):
             attestation = {'ok': True, 'id': row['id'], 'state': row['state'], 'lane_key': row['lane_key'], 'family': family, 'review_tier': review_tier, 'created_at': row['created_at']}
             if row['target_repo'] is not None or row['target_branch'] is not None or row['story_id'] is not None:
                 attestation.update({'caller': row['caller'], 'finished_at': row['finished_at'], 'target_repo': row['target_repo'], 'target_branch': row['target_branch'], 'story_id': row['story_id']})
+            findings = self.backend.fetchone(
+                cur, 'SELECT findings_json FROM run_suspected_secrets WHERE run_id=?', (call_id,)
+            )
+            suspected = _parse_suspected_secrets(findings['findings_json'] if findings is not None else None)
+            if suspected:
+                attestation.update({'suspected_secret': True, 'suspected_secrets': suspected})
             return attestation
     def get_run(self, call_id, *, caller) -> dict | None:
         with self._transaction() as cur:
@@ -590,6 +596,12 @@ class RouterStore(RouterLifecycleMixin):
             if row is None:
                 return None
             result = dict(row)
+            findings = self.backend.fetchone(
+                cur, 'SELECT findings_json FROM run_suspected_secrets WHERE run_id=?', (call_id,)
+            )
+            suspected = _parse_suspected_secrets(findings['findings_json'] if findings is not None else None)
+            result['suspected_secrets'] = suspected
+            result['suspected_secret'] = bool(suspected)
             lane = next((item for item in self.lanes if item.key == row['lane_key']), None)
             if result.get('family') in (None, '') and lane is not None:
                 result['family'] = lane.family
@@ -609,3 +621,22 @@ class RouterStore(RouterLifecycleMixin):
             self.backend.close()
         except Exception:
             pass
+
+
+
+def _parse_suspected_secrets(raw) -> list[dict[str, object]]:
+    import json
+
+    try:
+        findings = json.loads(raw)
+    except (TypeError, ValueError, RecursionError):
+        return []
+    if not isinstance(findings, list) or any(
+        not isinstance(item, dict)
+        or item.keys() != {'kind', 'offset'}
+        or not isinstance(item['kind'], str)
+        or type(item['offset']) is not int
+        for item in findings
+    ):
+        return []
+    return findings

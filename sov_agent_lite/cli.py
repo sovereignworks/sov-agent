@@ -96,10 +96,12 @@ def _database(args):
 
 
 def _serve(args, tokens):
+    from .privacy import register_process_secrets
     from .server import create_server
     interval = args.reap_interval_s
     if not 0 < interval < float('inf'):
         raise ValueError('invalid reap interval')
+    register_process_secrets(list(tokens.keys()) + ([args.db] if isinstance(args.db, str) and "://" in args.db else []))
     loaded = _load_config(args.config)
     _, _, data = loaded
     raw_lanes = data.get('lanes', [])
