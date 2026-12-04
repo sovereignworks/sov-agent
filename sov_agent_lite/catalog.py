@@ -151,6 +151,7 @@ class CatalogLane:
     capabilities: tuple[str, ...] = ()
     allowed_hosts: tuple[str, ...] = ()
     cost_per_call_micros: int = 0
+    explicit_only: bool = False
 
     def __post_init__(self):
         if self.review_tier is None:
@@ -197,6 +198,7 @@ class CatalogLane:
             review_tier=self.review_tier,
             capabilities=self.capabilities,
             allowed_roles=self.allowed_roles,
+            explicit_only=self.explicit_only,
         )
 
 
@@ -244,6 +246,7 @@ def parse_catalog(
             raise ValueError("stub_requires_explicit_opt_in")
         service = lane["service"] = _text(lane.get("service", name), "service")
         lane["enabled"] = _boolean(lane.get("enabled", True), "enabled")
+        lane["explicit_only"] = _boolean(lane.get("explicit_only", False), "explicit_only")
         lane["is_local"] = _boolean(lane.get("is_local", False), "is_local")
         lane["command"] = _strings(lane.get("command", ()), "command")
         if kind == "cli" and not lane["command"]:

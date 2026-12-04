@@ -79,6 +79,7 @@ class LaneSpec:
     capabilities: tuple[str, ...] = ()
     allowed_roles: tuple[str, ...] = ()
     credential_env: dict | tuple | list | None = None
+    explicit_only: bool = False
     def __post_init__(self):
         object.__setattr__(self, 'credential_env', _normalize_credential_env(self.credential_env))
         if self.review_tier is None:
@@ -305,6 +306,8 @@ class RouterStore(RouterLifecycleMixin):
                 continue
         busy = False
         for lane in self.lanes:
+            if lane.explicit_only and (select is None or 'model' not in select):
+                continue
             if allowed_lane_key is not None and lane.key != allowed_lane_key:
                 continue
             if allowed_clients is not None and lane.client not in allowed_clients:

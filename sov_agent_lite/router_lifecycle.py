@@ -262,7 +262,7 @@ class RouterLifecycleMixin:
                     'running': 0,
                     'held': False,
                     'family': lane.family,
-                    'review_tier': lane.review_tier,
+                    'review_tier': lane.review_tier, 'explicit_only': lane.explicit_only,
                     'capabilities': list(lane.capabilities),
                 }
                 for lane in self.lanes
