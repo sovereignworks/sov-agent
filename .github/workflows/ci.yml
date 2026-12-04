@@ -55,7 +55,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
-          python3 -m pip install --no-deps "git+https://github.com/sovereignworks/sov-qa.git@ce84cdf6ea75fdfa0a9c24ed91963c8d17aec831"
+          python3 -m pip install --no-deps "git+https://github.com/sovereignworks/sov-qa.git@3cd4162cf3f0a2beca2bd829fcda0aeb7520c310"
           git diff --name-only --diff-filter=ACMR -z "$BASE_SHA"...HEAD -- 'tests/*.py' > /tmp/changed_tests.nul
           mapfile -d '' -t CHANGED_TESTS < /tmp/changed_tests.nul
           git diff --name-only --diff-filter=ACMR "$BASE_SHA"...HEAD -- 'sov_agent_lite/*.py' 'scripts/*.py' > /tmp/changed_prod.txt
