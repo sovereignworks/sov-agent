@@ -520,7 +520,7 @@ def _execute_vendor_lane_with_effort(effort: str | None, lane, prompt: str, *, t
         if not error.strip():
             error = (answer.strip() or structured_error or raw_output.strip())[:2000] or (failure or {}).get("kind") or f"cli_failed_rc_{failure_rc}"
         answer = ""
-    response = {"ok": ok, "state": state, "answer": redact_text(answer), "error": redact_text(error), "session_id": session_id, "failure": failure}
+    response = {"ok": ok, "state": state, "answer": answer if ok and state == "done" else redact_text(answer), "error": redact_text(error), "session_id": session_id, "failure": failure}
     if quota_windows:
         response["quota_windows"] = quota_windows
     return response
