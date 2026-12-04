@@ -11,10 +11,6 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-try:
-    from tests.pg_worker_isolation import drop_worker_schema, ensure_worker_schema, worker_isolated_dsn
-except ModuleNotFoundError:
-    from pg_worker_isolation import drop_worker_schema, ensure_worker_schema, worker_isolated_dsn
 from sov_agent_lite.db_backend import migrate_pg
 from sov_agent_lite.doctor import run_doctor
 from sov_agent_lite.quota import QuotaWindow
@@ -108,24 +104,6 @@ def _http_resume_status(store, caller, session_id):
 
 @unittest.skipUnless(DSN, "SOV_AGENT_TEST_DSN not set")
 class TestPg17Runtime(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        global DSN
-        super().setUpClass()
-        cls._orig_dsn = DSN
-        isolated, cls._worker_schema = worker_isolated_dsn(DSN)
-        ensure_worker_schema(DSN, cls._worker_schema)
-        DSN = isolated
-
-    @classmethod
-    def tearDownClass(cls):
-        global DSN
-        DSN = cls._orig_dsn
-        try:
-            drop_worker_schema(cls._orig_dsn, cls._worker_schema)
-        finally:
-            super().tearDownClass()
-
     def test_pg17_migrations_idempotent_and_tamper_guard(self):
         first = migrate_pg(DSN)
         second = migrate_pg(DSN)
