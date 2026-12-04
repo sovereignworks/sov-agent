@@ -4,6 +4,7 @@ import time
 
 from .adapters import kill_process_group, pid_matches
 from .privacy import redact_text
+from .probes import reconcile_lane_health
 from .quota import QuotaWindow
 from .vendor_adapters import SESSION_ID_RE
 
@@ -154,6 +155,36 @@ class RouterLifecycleMixin:
             self.backend.execute(cur, "UPDATE runs SET state='in_doubt', error='cancelled', updated_at=?, finished_at=? WHERE id=? AND attempt_id=? AND state='cancelling'", (now, now, call_id, attempt))
         self._set_event(call_id)
         return self.get_run(call_id, caller=caller)
+
+    def run_probes(self, *, lane_keys=None, timeout_s=15.0) -> dict[str, dict]:
+        if (
+            isinstance(timeout_s, bool)
+            or not isinstance(timeout_s, (int, float))
+            or not 0 < timeout_s < float('inf')
+        ):
+            raise ValueError('invalid_probe_timeout')
+        if lane_keys is not None and (
+            not isinstance(lane_keys, (list, tuple))
+            or any(not isinstance(key, str) or not key.strip() for key in lane_keys)
+        ):
+            raise ValueError('invalid_probe_lane_keys')
+
+        lanes = {lane.key: lane for lane in self.lanes}
+        selected = lanes if lane_keys is None else dict.fromkeys(lane_keys)
+        if any(key not in lanes for key in selected):
+            raise ValueError('unknown_probe_lane')
+
+        # Reconciliation supplies its default timeout to this adapter.
+        def _probe_exec(lane, prompt, _default_timeout_s):
+            if self.legacy:
+                return self.executor(lane, prompt)
+            return self.executor(lane, prompt, timeout_s, lambda *_args: None)
+
+        return {
+            key: reconcile_lane_health(self, lanes[key], _probe_exec)
+            for key in selected
+        }
+
     def set_hold(self, lane_key, reason, ttl_s):
         now = time.time()
         with self._transaction() as cur:

@@ -18,13 +18,17 @@ class _HTTPError(Exception):
         self.status, self.error = status, error
 
 
-def _body(handler, limit):
+def _body(handler, limit, *, allow_empty=False):
     lengths = handler.headers.get_all('Content-Length', [])
+    if allow_empty and not lengths:
+        return {}
     if len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdigit():
         raise _HTTPError(400, 'invalid_content_length')
     length = int(lengths[0])
     if length > limit:
         raise _HTTPError(413, 'body_too_large')
+    if allow_empty and length == 0:
+        return {}
     raw = handler.rfile.read(length)
     if len(raw) != length:
         raise _HTTPError(400, 'incomplete_body')
@@ -163,6 +167,41 @@ def create_server(store: RouterStore, tokens: dict[str, str], host: str = '127.0
             if method == 'GET' and path == '/v1/doctor':
                 aliases = parse_qs(parsed.query).get('alias', [])
                 return 200, run_doctor(store, aliases=aliases)
+            if method == 'POST' and path == '/v1/probes/run':
+                policy = getattr(store, 'caller_policies', {}).get(caller, {})
+                if not isinstance(policy, Mapping):
+                    raise PermissionError('probes_operator_only')
+                roles = policy.get('roles')
+                if not (
+                    policy.get('role') == 'operator'
+                    or (isinstance(roles, (list, tuple, set, frozenset)) and 'operator' in roles)
+                    or policy.get('allow_probes') is True
+                ):
+                    raise PermissionError('probes_operator_only')
+                data = _body(self, max_body_bytes, allow_empty=True)
+                if data.keys() - {'lane_keys', 'timeout_s'}:
+                    raise _HTTPError(400, 'invalid_probe_request')
+                if 'lane_keys' in data:
+                    lane_keys = data['lane_keys']
+                    if not isinstance(lane_keys, (list, tuple)) or any(
+                        not isinstance(key, str) or not key.strip() for key in lane_keys
+                    ):
+                        raise _HTTPError(400, 'invalid_probe_lane_keys')
+                if 'timeout_s' in data:
+                    timeout_s = data['timeout_s']
+                    if (
+                        isinstance(timeout_s, bool)
+                        or not isinstance(timeout_s, (int, float))
+                        or not 0 < timeout_s < float('inf')
+                    ):
+                        raise _HTTPError(400, 'invalid_probe_timeout')
+                try:
+                    return 200, store.run_probes(**data)
+                except ValueError as exc:
+                    error = str(exc)
+                    if error in {'invalid_probe_lane_keys', 'invalid_probe_timeout', 'unknown_probe_lane'}:
+                        raise _HTTPError(400, error) from None
+                    raise
             if method == 'POST' and path == '/v1/calls':
                 return _submit(store, caller, _body(self, max_body_bytes))
             if method == 'GET' and path.startswith('/v1/calls/') and path.endswith('/attestation'):
