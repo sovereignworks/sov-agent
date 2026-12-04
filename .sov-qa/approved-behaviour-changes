@@ -5,5 +5,5 @@ tests/test_live_smoke_script_attack.py::LiveSmokeScriptAttackTests.test_passing_
 tests/test_live_smoke_script_attack.py::LiveSmokeScriptAttackTests.test_metered_lane_skipped_by_default
 tests/test_live_smoke_script_attack.py::LiveSmokeScriptAttackTests.test_require_family_fails_when_family_missing
 tests/test_live_smoke_script_attack.py::LiveSmokeScriptAttackTests.test_require_family_passes_against_real_server
-# The CI contract pins the sov-qa gate sha; it moves deliberately with each gate bump (Helm, sov-qa 3cd4162c).
+# The CI contract pins the sov-qa gate sha; it moves deliberately with each gate bump (Helm 12-04).
 tests/test_ci_evidence_workflow_contract.py::TestCiEvidenceWorkflowContract.test_pins_merged_sov_qa_sha
