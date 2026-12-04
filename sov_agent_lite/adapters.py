@@ -100,7 +100,7 @@ def _cleanup_call_cgroup(group):
 
 
 def _result(ok, state, answer='', error='', returncode=None, stderr=None):
-    result = {'ok': ok, 'state': state, 'answer': redact_text(str(answer)), 'error': redact_text(str(error)), 'returncode': returncode}
+    result = {'ok': ok, 'state': state, 'answer': str(answer) if ok and state == 'done' else redact_text(str(answer)), 'error': redact_text(str(error)), 'returncode': returncode}
     if stderr is not None:
         result['stderr'] = redact_text(str(stderr))
     return result

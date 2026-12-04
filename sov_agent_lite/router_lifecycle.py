@@ -47,10 +47,12 @@ class RouterLifecycleMixin:
             state = result.get('state', 'done' if result.get('ok') else 'failed')
             if state not in ('done', 'failed', 'in_doubt', 'cancelled'):
                 state = 'in_doubt'
-            answer, error = (redact_text(str(result.get(key, ''))) for key in ('answer', 'error'))
+            raw_answer = str(result.get('answer', ''))
+            redacted_answer = redact_text(raw_answer)
+            error = redact_text(str(result.get('error', '')))
             failure = result.get('failure') if isinstance(result, dict) else None
             if not isinstance(failure, dict) and isinstance(result, dict) and result.get('returncode') is not None:
-                failure = _classify_returncode(result.get('returncode'), answer, error)
+                failure = _classify_returncode(result.get('returncode'), redacted_answer, error)
             failure_kind = failure.get('kind') if isinstance(failure, dict) else None
             if failure_kind is None and isinstance(result, dict):
                 failure_kind = result.get('failure_kind')
@@ -65,11 +67,20 @@ class RouterLifecycleMixin:
                     return
                 lane_key_value = row['lane_key']
                 lane = next((item for item in self.lanes if item.key == lane_key_value), None)
+                try:
+                    privacy_tier = row['privacy_tier']
+                except (KeyError, IndexError):
+                    privacy_tier = None
+                stored_answer = (
+                    raw_answer
+                    if state == 'done' and privacy_tier == 'external_ok' and lane is not None and not lane.is_local
+                    else redacted_answer
+                )
                 if row['state'] == 'running':
                     cost = row['cost_reserved_micros']
                     actual = cost if state == 'done' else 0
                     now = time.time()
-                    self.backend.execute(cur, "UPDATE runs SET state=?, answer=?, error=?, session_id=?, failure_kind=?, cost_actual_micros=?, updated_at=?, finished_at=? WHERE id=? AND attempt_id=? AND state='running'", (state, answer, error, session_value, failure_kind, actual, now, now, call_id, attempt))
+                    self.backend.execute(cur, "UPDATE runs SET state=?, answer=?, error=?, session_id=?, failure_kind=?, cost_actual_micros=?, updated_at=?, finished_at=? WHERE id=? AND attempt_id=? AND state='running'", (state, stored_answer, error, session_value, failure_kind, actual, now, now, call_id, attempt))
                     if state != 'in_doubt':
                         self.backend.execute(cur, f"UPDATE budget SET reserved_micros={self._greatest('0', 'reserved_micros-?')}, spent_micros=spent_micros+? WHERE id=1", (cost, actual))
                     if isinstance(session_value, str) and SESSION_ID_RE.fullmatch(session_value):
