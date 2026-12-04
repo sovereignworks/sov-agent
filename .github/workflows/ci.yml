@@ -30,18 +30,18 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install dependencies
-        run: python3 -m pip install --upgrade "psycopg[binary]>=3.2"
+        run: python3 -m pip install --upgrade "psycopg[binary]==3.2.6" "pytest==8.3.5" "pytest-xdist==3.6.1" "pytest-randomly==3.16.0" "pytest-timeout==2.3.1"
       - name: Run unit + real PG 17 tests (-W error)
         env:
           SOV_AGENT_TEST_DSN: postgresql://postgres:testpass@127.0.0.1:5432/sov_agent_test
-        run: python3 -W error -m unittest discover -s tests -v
+        run: python3 -W error -m pytest -W error -n auto -p randomly --timeout=60 --durations=20 -v
       - name: Run sov-qa test gate + red-then-green on PR changes
         if: github.event_name == 'pull_request'
         env:
           SOV_AGENT_TEST_DSN: postgresql://postgres:testpass@127.0.0.1:5432/sov_agent_test
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          python3 -m pip install --no-deps "git+https://github.com/sovereignworks/sov-qa.git@2556c491"
+          python3 -m pip install --no-deps "git+https://github.com/sovereignworks/sov-qa.git@af0601c88c2d898e3599c6758db9dfd234e39b3a"
           CHANGED_TESTS=$(git diff --name-only "$BASE_SHA"...HEAD -- 'tests/*.py')
           CHANGED_PROD=$(git diff --name-only "$BASE_SHA"...HEAD -- 'sov_agent_lite/*.py' 'scripts/*.py')
           if [ -n "$CHANGED_PROD" ] && [ -z "$CHANGED_TESTS" ]; then
