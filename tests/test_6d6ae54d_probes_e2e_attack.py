@@ -146,12 +146,15 @@ class ProbesE2EAttackTest(unittest.TestCase):
                 status, body = _request(port, 'POST', '/v1/probes/run', 'ops-token', {"unknown": 1})
                 self.assertEqual(status, 400)
                 self.assertIs(json.loads(body).get('ok'), False)
+                self.assertEqual(json.loads(body).get('error'), 'invalid_probe_request')
                 status, body = _request(port, 'POST', '/v1/probes/run', 'ops-token', {"timeout_s": -1})
                 self.assertEqual(status, 400)
                 self.assertIs(json.loads(body).get('ok'), False)
+                self.assertEqual(json.loads(body).get('error'), 'invalid_probe_timeout')
                 status, body = _request(port, 'POST', '/v1/probes/run', 'ops-token', {"lane_keys": ["no/such/lane"]})
                 self.assertEqual(status, 400)
                 self.assertIs(json.loads(body).get('ok'), False)
+                self.assertEqual(json.loads(body).get('error'), 'unknown_probe_lane')
                 status, cap = _request(port, 'GET', '/v1/capacity', 'ops-token')
                 self.assertEqual(status, 200)
                 self.assertFalse(_held(cap, 'fail/s/m'))
@@ -387,10 +390,18 @@ class ProbesE2EAttackTest(unittest.TestCase):
                 _thread.start()
                 try:
                     _port = int(server.server_address[1])
-                    for _payload in ({'lane_keys': 'bad'}, {'lane_keys': ['']}, {'timeout_s': 0}, {'timeout_s': True}):
+                    for _payload, expected_error in (
+                        ({'lane_keys': 'bad'}, 'invalid_probe_lane_keys'),
+                        ({'lane_keys': ['']}, 'invalid_probe_lane_keys'),
+                        ({'timeout_s': 0}, 'invalid_probe_timeout'),
+                        ({'timeout_s': True}, 'invalid_probe_timeout'),
+                    ):
                         probe_calls.clear()
                         status, _body = _request(_port, 'POST', '/v1/probes/run', 'ops-token', _payload)
                         self.assertEqual(status, 400)
+                        parsed = json.loads(_body)
+                        self.assertIs(parsed.get('ok'), False)
+                        self.assertEqual(parsed.get('error'), expected_error)
                         self.assertEqual(len(probe_calls), 0)
                 finally:
                     server.shutdown()

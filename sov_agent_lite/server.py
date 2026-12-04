@@ -168,13 +168,13 @@ def create_server(store: RouterStore, tokens: dict[str, str], host: str = '127.0
                     raise PermissionError('probes_operator_only')
                 data = _body(self, max_body_bytes, allow_empty=True)
                 if data.keys() - {'lane_keys', 'timeout_s'}:
-                    raise ValueError('invalid_probe_request')
+                    raise _HTTPError(400, 'invalid_probe_request')
                 if 'lane_keys' in data:
                     lane_keys = data['lane_keys']
                     if not isinstance(lane_keys, (list, tuple)) or any(
                         not isinstance(key, str) or not key.strip() for key in lane_keys
                     ):
-                        raise ValueError('invalid_probe_lane_keys')
+                        raise _HTTPError(400, 'invalid_probe_lane_keys')
                 if 'timeout_s' in data:
                     timeout_s = data['timeout_s']
                     if (
@@ -182,8 +182,14 @@ def create_server(store: RouterStore, tokens: dict[str, str], host: str = '127.0
                         or not isinstance(timeout_s, (int, float))
                         or not 0 < timeout_s < float('inf')
                     ):
-                        raise ValueError('invalid_probe_timeout')
-                return 200, store.run_probes(**data)
+                        raise _HTTPError(400, 'invalid_probe_timeout')
+                try:
+                    return 200, store.run_probes(**data)
+                except ValueError as exc:
+                    error = str(exc)
+                    if error in {'invalid_probe_lane_keys', 'invalid_probe_timeout', 'unknown_probe_lane'}:
+                        raise _HTTPError(400, error) from None
+                    raise
             if method == 'POST' and path == '/v1/calls':
                 return _submit(store, caller, _body(self, max_body_bytes))
             if method == 'GET' and path.startswith('/v1/calls/') and path.endswith('/attestation'):
