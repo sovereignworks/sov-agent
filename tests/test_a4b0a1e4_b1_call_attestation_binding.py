@@ -12,6 +12,7 @@ import unittest
 import uuid
 from contextlib import closing
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 from sov_agent_lite.db_backend import SqliteBackend
 from sov_agent_lite.privacy import effective_privacy_tier
@@ -45,8 +46,6 @@ class TestCallAttestationBinding(unittest.TestCase):
         )
         self.store = RouterStore(database, [self.lane], executor=self._execute, max_workers=1)
         self.addCleanup(self.store.backend.close)
-        if self.store.backend.is_pg:
-            self.addCleanup(self._delete_pg_runs)
         self.addCleanup(self.store.close)
         self.addCleanup(self.release.set)
         self.server = create_server(self.store, {self.token: self.caller})
@@ -55,9 +54,6 @@ class TestCallAttestationBinding(unittest.TestCase):
         thread.start()
         self.addCleanup(thread.join)
         self.addCleanup(self.server.shutdown)
-
-    def _delete_pg_runs(self):
-        self.store.backend.execute('DELETE FROM runs WHERE caller=?', (self.caller,))
 
     def _execute(self, lane, prompt, *args, **kwargs):
         self.entered.set()
@@ -256,7 +252,25 @@ class TestCallAttestationBinding(unittest.TestCase):
         dsn = os.environ.get('SOV_AGENT_TEST_DSN')
         if not dsn:
             return
-        self._start(dsn)
+        import psycopg
+        from psycopg import sql
+
+        db_name = f'sov_agent_b1_{uuid.uuid4().hex[:12]}'
+        dsn_parts = urlsplit(dsn)
+        isolated_dsn = urlunsplit(dsn_parts._replace(path=f'/{db_name}'))
+        db_identifier = sql.Identifier(db_name)
+
+        def drop_database():
+            with psycopg.connect(dsn, autocommit=True) as connection:
+                connection.execute(
+                    sql.SQL('DROP DATABASE IF EXISTS {} WITH (FORCE)').format(db_identifier)
+                )
+
+        with psycopg.connect(dsn, autocommit=True) as connection:
+            connection.execute(sql.SQL('CREATE DATABASE {}').format(db_identifier))
+            self.addCleanup(drop_database)
+
+        self._start(isolated_dsn)
         self.assertTrue(self.store.backend.is_pg)
         version = int(self.store.backend.execute('SHOW server_version_num').fetchone()[0])
         self.assertEqual(version // 10000, 17)
