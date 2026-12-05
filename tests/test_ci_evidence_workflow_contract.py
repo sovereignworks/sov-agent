@@ -11,7 +11,7 @@ from pathlib import Path
 
 
 WORKFLOW = Path(".github/workflows/ci.yml")
-PIN = "3cd4162cf3f0a2beca2bd829fcda0aeb7520c310"
+PIN = "ec5cd1c18f3615a2adc1b285030396582403a990"
 SEP = "-" * 70 + "\n"
 DECOY = "Ran 999 tests\nskipped=99\n"
 
