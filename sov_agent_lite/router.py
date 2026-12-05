@@ -306,7 +306,7 @@ class RouterStore(RouterLifecycleMixin):
                 continue
         busy = False
         for lane in self.lanes:
-            if lane.explicit_only and (select is None or 'model' not in select):
+            if lane.explicit_only and (not select or not lane.model.strip() or select.get('model') != lane.model):
                 continue
             if allowed_lane_key is not None and lane.key != allowed_lane_key:
                 continue

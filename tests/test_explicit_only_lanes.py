@@ -2,6 +2,7 @@ import http.client
 import json
 import threading
 import unittest
+import uuid
 from unittest.mock import patch
 
 from sov_agent_lite.router import LaneSpec, RouterStore, _NoCapacity
@@ -13,11 +14,12 @@ class ExplicitOnlyLaneTests(unittest.TestCase):
         shared = {"client": "claude", "service": "claude", "family": "claude",
                   "review_tier": "standard", "capabilities": ("work",)}
         self.regular = LaneSpec(model="regular-model", **shared)
-        self.reserved = LaneSpec(model="claude-sonnet-5-5", **shared)
-        # Set the flag without the new constructor argument so the base router
-        # reaches the routing assertion.
-        object.__setattr__(self.reserved, "explicit_only", True)
-        self.store = RouterStore(":memory:", [self.regular, self.reserved])
+        self.reserved = LaneSpec(model="claude-sonnet-5-5", explicit_only=True, **shared)
+        self.store = RouterStore(
+            ":memory:", [self.regular, self.reserved],
+            aliases={"reserved": {"model": self.reserved.model},
+                     "family-only": {"family": "claude"}},
+        )
         self.addCleanup(self.store.close)
 
     def submit(self, selector):
@@ -33,7 +35,8 @@ class ExplicitOnlyLaneTests(unittest.TestCase):
             selectors = (None, {}, {"capability": "work"},
                          {"review_tier": "standard"}, {"family": "claude"},
                          {"client": "claude"}, {"service": "claude"},
-                         {"is_local": False})
+                         {"is_local": False}, {"alias": "family-only"},
+                         {"model": self.regular.model}, {"model": ""})
             for selector in selectors:
                 with self.subTest(selector=selector):
                     with self.assertRaises(_NoCapacity) as raised:
@@ -45,8 +48,14 @@ class ExplicitOnlyLaneTests(unittest.TestCase):
             status, run = self.submit({"model": self.reserved.model})
         self.assertEqual((202, self.reserved.key), (status, run["lane_key"]))
 
+    def test_alias_with_exact_model_selects_reserved_lane(self):
+        with patch.object(self.store.pool, "submit"):
+            status, run = self.submit({"alias": "reserved"})
+        self.assertEqual((202, self.reserved.key), (status, run["lane_key"]))
+
     def test_capacity_reports_explicit_only_for_each_lane(self):
-        server = create_server(self.store, {"test-token": "tester"},
+        token = uuid.uuid4().hex
+        server = create_server(self.store, {token: "tester"},
                                host="127.0.0.1", port=0)
         with server:
             thread = threading.Thread(target=server.serve_forever)
@@ -55,7 +64,7 @@ class ExplicitOnlyLaneTests(unittest.TestCase):
                 connection = http.client.HTTPConnection(*server.server_address, timeout=5)
                 try:
                     connection.request("GET", "/v1/capacity", headers={
-                        "Authorization": "[REDACTED]",
+                        "Authorization": "Bearer " + token,
                     })
                     response = connection.getresponse()
                     self.assertEqual(200, response.status)
