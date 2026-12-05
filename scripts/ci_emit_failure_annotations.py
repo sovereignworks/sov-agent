@@ -1,9 +1,11 @@
 """Report failed CI tests as GitHub Actions error annotations."""
 
 import argparse
+import inspect
 import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote, urlsplit
@@ -43,6 +45,7 @@ _FAILURE_HEADER = re.compile(
 _SEPARATOR = re.compile(r"^(?:={70}|-{70})\r?$", re.MULTILINE)
 _FRAME = re.compile(r'File "([^"\r\n]+)", line ([0-9]+)')
 _JSON_OBJECT_START = re.compile(r"\{")
+_TEST_GATE_FINDING = re.compile(r"^([^:\r\n]+):([0-9]+):\s*([A-Za-z0-9_.-]+):\s*(.+)$")
 _GATE_FIELDS = (
     "stage", "reason", "passed_on_base", "errored_on_base",
     "changed_behaviour_tests",
@@ -109,7 +112,7 @@ def _environment_secrets():
             and parsed is not None
             and parsed.scheme in ("http", "https")
             and parsed.netloc
-            and "@" not in parsed.netloc
+            and "@" not in value
             and not has_secret_query
             and not has_kv_match
         ):
@@ -207,6 +210,140 @@ def _last_json_object(raw_text):
     return last_object
 
 
+def _blocking_test_gate_findings(result):
+    if isinstance(result, dict) and result.get("ok") is False:
+        findings = result.get("findings")
+        if isinstance(findings, list):
+            return findings
+    return None
+
+
+def _text_test_gate_findings(raw_text):
+    for text_line in raw_text.splitlines():
+        text_line = text_line.strip()
+        if text_line == "OK" or text_line.startswith(
+            ("baseline_summary:", "baseline (non-blocking):")
+        ):
+            continue
+        match = _TEST_GATE_FINDING.fullmatch(text_line)
+        if match:
+            file, line, rule, message = match.groups()
+            yield {"file": file, "line": line, "rule": rule, "message": message}
+
+
+def _test_gate_annotations(
+    findings, *, repo_root, max_annotations, max_message_chars
+):
+    scrub = _scrubber()
+    annotations = []
+    for finding in findings:
+        if not isinstance(finding, dict):
+            continue
+
+        rel_file = str(finding.get("file") or "")
+        if rel_file and repo_root is not None:
+            try:
+                root = Path(repo_root).resolve()
+                rel_file = (root / rel_file).resolve().relative_to(root).as_posix()
+            except (OSError, RuntimeError, ValueError):
+                pass
+
+        raw_line = finding.get("line")
+        line = None
+        if type(raw_line) in (int, str):
+            try:
+                number = int(raw_line)
+                if number > 0:
+                    line = number
+            except ValueError:
+                pass
+
+        rule = finding.get("rule") or "unknown"
+        message = finding.get("message") or ""
+        location = f"{rel_file}:{line}" if line is not None else rel_file
+        title = scrub(f"test_gate: {rule}")
+        header = scrub(f"FAIL: test_gate ({location} {rule})")
+        detail = _traceback_tail(
+            scrub(f"{location}: {rule}: {message}"), max_message_chars
+        )
+        annotations.append(
+            {
+                "title": title,
+                "message": f"\n{header}\n{detail}",
+                "file": scrub(rel_file) if rel_file else None,
+                "line": line,
+            }
+        )
+        if len(annotations) >= max_annotations:
+            break
+
+    return annotations
+
+
+def parse_test_gate_failures(
+    raw_text, *, repo_root=None, max_annotations=10, max_message_chars=600
+):
+    """Return annotations for blocking findings in a test gate log."""
+    if max_annotations <= 0 or not raw_text:
+        return []
+
+    findings = _blocking_test_gate_findings(_last_json_object(raw_text))
+    if findings is None:
+        findings = _text_test_gate_findings(raw_text)
+    return _test_gate_annotations(
+        findings,
+        repo_root=repo_root,
+        max_annotations=max_annotations,
+        max_message_chars=max_message_chars,
+    )
+
+
+def collect_live_test_gate_failures(
+    repo_root, base_sha, *, max_annotations=10, max_message_chars=600
+):
+    """Scan changed test files when the CI logs yield no annotations."""
+    if not base_sha or max_annotations <= 0:
+        return []
+
+    try:
+        from sov_qa import test_gate as sov_qa_test_gate
+
+        repo_root = Path(repo_root).resolve()
+        changed = subprocess.run(
+            [
+                "git", "-C", str(repo_root), "diff", "--name-only",
+                "--diff-filter=ACMR", "-z", f"{base_sha}...HEAD", "--", "tests/*.py",
+            ],
+            check=True,
+            capture_output=True,
+        )
+        scan_tests = sov_qa_test_gate.scan_tests
+        scan_options = {}
+        if "base_ref" in inspect.signature(scan_tests).parameters:
+            scan_options = {"base_ref": base_sha, "repo": repo_root}
+
+        def findings():
+            for rel_path in os.fsdecode(changed.stdout).split("\0"):
+                if not rel_path:
+                    continue
+                full_path = repo_root / rel_path
+                if not full_path.is_file():
+                    continue
+                result = scan_tests(full_path, **scan_options)
+                blocking = _blocking_test_gate_findings(result)
+                if blocking:
+                    yield from blocking
+
+        return _test_gate_annotations(
+            findings(),
+            repo_root=repo_root,
+            max_annotations=max_annotations,
+            max_message_chars=max_message_chars,
+        )
+    except (ImportError, OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return []
+
+
 def parse_red_green_failure(raw_text, *, max_message_chars=600):
     """Return an annotation for a failing red-green gate, if present."""
     data = _last_json_object(raw_text)
@@ -272,10 +409,37 @@ def _read_log(path):
         return ""
 
 
+def _resolve_base_sha(cli_base_sha):
+    base_sha = (cli_base_sha or "").strip()
+    if base_sha:
+        return base_sha
+
+    base_sha = (os.environ.get("BASE_SHA") or "").strip()
+    if base_sha:
+        return base_sha
+
+    event_path = (os.environ.get("GITHUB_EVENT_PATH") or "").strip()
+    if event_path:
+        try:
+            data = json.loads(Path(event_path).read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            return ""
+
+        pull_request = data.get("pull_request") if isinstance(data, dict) else None
+        base = pull_request.get("base") if isinstance(pull_request, dict) else None
+        sha = base.get("sha") if isinstance(base, dict) else None
+        if isinstance(sha, str):
+            return sha.strip()
+
+    return ""
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--unittest-log", type=Path)
+    parser.add_argument("--test-gate-log", type=Path, default=None)
     parser.add_argument("--red-green-json", type=Path)
+    parser.add_argument("--base-sha", default=None)
     parser.add_argument("--repo-root", type=Path, default=REPO_ROOT)
     parser.add_argument("--max-annotations", type=int, default=10)
     parser.add_argument("--max-message-chars", type=int, default=600)
@@ -288,12 +452,18 @@ def main(argv=None) -> int:
         return 0
 
     try:
+        annotation_options = {
+            "repo_root": args.repo_root,
+            "max_annotations": args.max_annotations,
+            "max_message_chars": args.max_message_chars,
+        }
         annotations = parse_unittest_failures(
-            _read_log(args.unittest_log),
-            repo_root=args.repo_root,
-            max_annotations=args.max_annotations,
-            max_message_chars=args.max_message_chars,
+            _read_log(args.unittest_log), **annotation_options
         )
+        if not annotations:
+            annotations = parse_test_gate_failures(
+                _read_log(args.test_gate_log), **annotation_options
+            )
         if not annotations:
             fallback = parse_red_green_failure(
                 _read_log(args.red_green_json),
@@ -301,6 +471,15 @@ def main(argv=None) -> int:
             )
             if fallback is not None:
                 annotations.append(fallback)
+
+        base_sha = _resolve_base_sha(args.base_sha)
+        if not annotations and base_sha:
+            annotations = collect_live_test_gate_failures(
+                args.repo_root,
+                base_sha,
+                max_annotations=args.max_annotations,
+                max_message_chars=args.max_message_chars,
+            )
 
         for annotation in annotations:
             print(format_error_annotation(**annotation), flush=True)
