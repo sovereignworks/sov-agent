@@ -75,3 +75,6 @@ jobs:
           else
             python3 -W error -m sov_qa.ci_evidence --head-sha "${{ github.event.pull_request.head.sha }}" --tested-main-sha "$BASE_SHA" --integration-result-ref "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}" --full-suite-ran "$FULL_RAN" --full-suite-ok true --full-suite-skipped "$FULL_SKIPPED" --append-summary "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Emit failure annotations
+        if: failure()
+        run: python3 scripts/ci_emit_failure_annotations.py --unittest-log /tmp/unittest_full.log --red-green-json /tmp/red_green.json
