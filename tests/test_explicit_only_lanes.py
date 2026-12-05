@@ -81,5 +81,6 @@ class ExplicitOnlyLaneTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 thread.join()
-        self.assertCountEqual([True, False], [lane.get("explicit_only") for lane in lanes])
-        self.assertTrue(all(type(lane["explicit_only"]) is bool for lane in lanes))
+        self.assertCountEqual([self.regular.key, self.reserved.key], lanes.keys())
+        self.assertIs(lanes[self.regular.key]["explicit_only"], False)
+        self.assertIs(lanes[self.reserved.key]["explicit_only"], True)
