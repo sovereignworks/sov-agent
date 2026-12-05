@@ -9,6 +9,7 @@ import unittest
 import urllib.error
 import urllib.request
 import uuid
+from dataclasses import replace
 from pathlib import Path
 
 from sov_agent_lite.db_backend import migrate_pg
@@ -126,7 +127,7 @@ class TestPg17Runtime(unittest.TestCase):
         session_id = str(uuid.uuid4())
         lane_service = _uniq("lane")
         quota_service = _uniq("quota")
-        lane = _lane(lane_service, workers=2, cost=100)
+        lane = replace(_lane(lane_service, workers=2, cost=100), explicit_only=True)
         select = _select(lane)
         def executor(lane_, prompt, timeout_s, on_spawn, on_cancel_hook=None, resume_session_id=None):
             return {"ok": True, "answer": "ok", "session_id": session_id}
@@ -148,8 +149,11 @@ class TestPg17Runtime(unittest.TestCase):
             brow = store2.db.execute("SELECT backoff_until FROM service_backoffs WHERE service=?", (quota_service,)).fetchone()
             self.assertGreater(float(_val(brow, "backoff_until", 0)), time.time())
             self.assertFalse(store2.quota_tracker.score_lane(quota_service)["allow_dispatch"])
-            _, resumed = store2.submit_call("caller-a", "again", select=select, input_tiers=("external_ok",), wait_s=10, timeout_s=30, resume_session_id=session_id)
-            self.assertEqual("done", resumed["state"])
+            with self.assertRaises(LookupError) as raised:
+                store2.submit_call("caller-a", "again", select={"service": lane.service}, input_tiers=("external_ok",), resume_session_id=session_id)
+            self.assertEqual("no_capacity_or_budget", str(raised.exception))
+            status, resumed = store2.submit_call("caller-a", "again", select=select, input_tiers=("external_ok",), wait_s=10, timeout_s=30, resume_session_id=session_id)
+            self.assertEqual((200, "done", lane.key), (status, resumed["state"], resumed["lane_key"]))
             with self.assertRaises(PermissionError):
                 store2.submit_call("caller-b", "again", select=select, input_tiers=("external_ok",), wait_s=0, timeout_s=30, resume_session_id=session_id)
             self.assertEqual(403, _http_resume_status(store2, "caller-b", session_id))

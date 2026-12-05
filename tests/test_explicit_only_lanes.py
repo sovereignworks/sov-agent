@@ -43,6 +43,13 @@ class ExplicitOnlyLaneTests(unittest.TestCase):
                         self.submit(selector)
                     self.assertEqual("no_capacity_or_budget", str(raised.exception))
 
+    def test_explicit_only_requires_boolean(self):
+        for value in (None, 0, 1, "false", "true"):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError) as raised:
+                    LaneSpec("claude", "claude", self.reserved.model, "claude", explicit_only=value)
+                self.assertEqual("invalid_explicit_only", str(raised.exception))
+
     def test_exact_model_selects_reserved_lane(self):
         with patch.object(self.store.pool, "submit"):
             status, run = self.submit({"model": self.reserved.model})

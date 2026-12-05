@@ -81,6 +81,8 @@ class LaneSpec:
     credential_env: dict | tuple | list | None = None
     explicit_only: bool = False
     def __post_init__(self):
+        if type(self.explicit_only) is not bool:
+            raise ValueError('invalid_explicit_only')
         object.__setattr__(self, 'credential_env', _normalize_credential_env(self.credential_env))
         if self.review_tier is None:
             object.__setattr__(self, "review_tier", "smoke_only" if is_smoke_only_model(self.model) else "standard")
