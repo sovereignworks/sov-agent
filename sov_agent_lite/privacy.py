@@ -61,6 +61,9 @@ def _redact_ipv6(match):
         address = ipaddress.IPv6Address(candidate)
     except ValueError:
         return value
+    # Check these first because Python's ipaddress.IPv6Address.is_private is True for loopback and unspecified addresses.
+    if address.is_loopback or address.is_unspecified:
+        return value
     if address.is_private or address.is_link_local:
         return _MASK + suffix
     return value
