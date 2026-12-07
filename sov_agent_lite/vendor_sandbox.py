@@ -47,6 +47,8 @@ def _coerce_env(source):
 
 
 def _sandbox_argv(argv, client, resources, run_cwd, prompt_file, *, writable_cwd: bool = False, lane_env=None, extra_env=None, credential_env=None):
+    if writable_cwd and client == "claude":
+        raise PermissionError("claude_writable_workspace_forbidden")
     if "SOV_AGENT_SANDBOX" in os.environ:
         val = os.environ["SOV_AGENT_SANDBOX"]
         if val.strip().lower() not in ("", "bwrap"):
@@ -81,6 +83,7 @@ def _sandbox_argv(argv, client, resources, run_cwd, prompt_file, *, writable_cwd
     base_env = {key: os.environ[key] for key in ALLOWED_BASE_ENV_VARS if key in os.environ}
     base_env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
     base_env["NO_PROXY"] = "127.0.0.1,localhost,::1"
+    base_env["PYTHONDONTWRITEBYTECODE"] = "1"
     subprocess_env = {}
     subprocess_env.update(base_env)
     subprocess_env.update(_coerce_env(credential_env))

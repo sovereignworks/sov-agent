@@ -1,0 +1,214 @@
+"""Code-grounded multi-family Council CLI backed by sov-agent read-only workspaces."""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+DEFAULT_FAMILIES = ("openai", "anthropic", "xai", "google", "meta")
+
+
+def _http_json(method: str, url: str, token: str, payload: dict | None = None, timeout_s: float = 30.0) -> tuple[int, dict]:
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method=method,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return resp.status, (json.loads(raw) if raw.strip() else {})
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            body = json.loads(raw) if raw.strip() else {}
+        except ValueError:
+            body = {"error": raw[:300]}
+        return exc.code, body
+
+
+def run_council_seat(
+    *,
+    base_url: str,
+    token: str,
+    family: str,
+    prompt: str,
+    workspace_repos: list[str],
+    review_tier: str = "top",
+    timeout_s: float = 300.0,
+    poll_interval_s: float = 2.0,
+) -> dict:
+    t0 = time.monotonic()
+    payload = {
+        "prompt": prompt,
+        "select": {"family": family, "review_tier": review_tier},
+        "input_tiers": ["external_ok"],
+        "writable_workspace": False,
+        "workspace_repos": workspace_repos,
+        "wait_s": 0,
+        "deadline_s": float(timeout_s),
+    }
+    status, created = _http_json("POST", base_url.rstrip("/") + "/v1/calls", token, payload, timeout_s=30.0)
+    if status not in (200, 201, 202) or not isinstance(created, dict) or not created.get("id"):
+        return {
+            "family": family,
+            "ok": False,
+            "state": "submit_failed",
+            "http_status": status,
+            "call_id": None,
+            "lane_key": None,
+            "error": str(created.get("error") or f"http_{status}"),
+            "answer": "",
+            "elapsed_s": round(time.monotonic() - t0, 1),
+        }
+    call_id = str(created["id"])
+    deadline = time.monotonic() + float(timeout_s) + 15.0
+    row = created
+    while row.get("state") in ("running", "cancelling"):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return {
+                "family": family,
+                "ok": False,
+                "state": "poll_timeout",
+                "call_id": call_id,
+                "lane_key": row.get("lane_key"),
+                "error": "poll_timeout",
+                "answer": "",
+                "elapsed_s": round(time.monotonic() - t0, 1),
+            }
+        time.sleep(min(poll_interval_s, remaining))
+        st, polled = _http_json(
+            "GET",
+            base_url.rstrip("/") + "/v1/calls/" + urllib.parse.quote(call_id, safe=""),
+            token,
+            timeout_s=min(30.0, remaining),
+        )
+        if st == 200 and isinstance(polled, dict):
+            row = polled
+    return {
+        "family": family,
+        "ok": row.get("state") == "done",
+        "state": str(row.get("state") or "unknown"),
+        "call_id": call_id,
+        "lane_key": row.get("lane_key"),
+        "error": str(row.get("error") or ""),
+        "answer": str(row.get("answer") or ""),
+        "elapsed_s": round(time.monotonic() - t0, 1),
+    }
+
+
+def run_code_council(
+    *,
+    base_url: str,
+    token: str,
+    prompt: str,
+    workspace_repos: list[str],
+    families: tuple[str, ...] = DEFAULT_FAMILIES,
+    review_tier: str = "top",
+    timeout_s: float = 300.0,
+) -> list[dict]:
+    results = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(families))) as pool:
+        futs = {
+            pool.submit(
+                run_council_seat,
+                base_url=base_url,
+                token=token,
+                family=fam,
+                prompt=prompt,
+                workspace_repos=workspace_repos,
+                review_tier=review_tier,
+                timeout_s=timeout_s,
+            ): fam
+            for fam in families
+        }
+        for fut in concurrent.futures.as_completed(futs):
+            results.append(fut.result())
+    order = {fam: idx for idx, fam in enumerate(families)}
+    results.sort(key=lambda item: order.get(item["family"], 999))
+    return results
+
+
+def format_markdown(results: list[dict], *, workspace_repos: list[str], title: str = "Code-Grounded Multi-Family Council") -> str:
+    lines = [
+        f"# {title}",
+        "",
+        f"**Mounted read-only repos (real file + test access inside bwrap):** `{', '.join(workspace_repos)}`",
+        "",
+        "| Family | Lane / Model | State | Time | Broker Call ID |",
+        "|---|---|---|---|---|",
+    ]
+    for r in results:
+        lines.append(
+            f"| {r['family']} | `{r.get('lane_key') or '-'}` | `{r['state']}` | {r['elapsed_s']}s | `{r.get('call_id') or '-'}` |"
+        )
+    lines.append("")
+    for r in results:
+        lines.append(f"---")
+        lines.append(f"## Seat: `{r['family']}` (`{r.get('lane_key') or r['state']}`, call `{r.get('call_id') or '-'}`)")
+        lines.append("")
+        if r["ok"]:
+            lines.append(r["answer"].strip())
+        else:
+            lines.append(f"**Seat failed (`{r['state']}`):** `{r.get('error', '')}`")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="sov-agent-council")
+    parser.add_argument("--url", default="http://127.0.0.1:18790")
+    parser.add_argument("--token-file", required=True)
+    parser.add_argument("--repos", required=True, help="Comma-separated repo names mounted read-only")
+    parser.add_argument("--families", default=",".join(DEFAULT_FAMILIES))
+    parser.add_argument("--review-tier", default="top")
+    parser.add_argument("--timeout-s", type=float, default=300.0)
+    parser.add_argument("--prompt-file", required=True)
+    parser.add_argument("--title", default="Code-Grounded Multi-Family Council")
+    parser.add_argument("--out", help="Write Markdown report to path")
+    parser.add_argument("--json-out", help="Write raw JSON results to path")
+    args = parser.parse_args(argv)
+
+    token = Path(args.token_file).read_text(encoding="utf-8").strip()
+    if ":" in token and not token.startswith("Bearer "):
+        token = token.split(":", 1)[0].strip()
+    prompt = Path(args.prompt_file).read_text(encoding="utf-8")
+    repos = [r.strip() for r in args.repos.split(",") if r.strip()]
+    families = tuple(f.strip() for f in args.families.split(",") if f.strip())
+
+    results = run_code_council(
+        base_url=args.url,
+        token=token,
+        prompt=prompt,
+        workspace_repos=repos,
+        families=families,
+        review_tier=args.review_tier,
+        timeout_s=args.timeout_s,
+    )
+    md = format_markdown(results, workspace_repos=repos, title=args.title)
+    if args.out:
+        Path(args.out).write_text(md, encoding="utf-8")
+    if args.json_out:
+        Path(args.json_out).write_text(json.dumps(results, indent=2), encoding="utf-8")
+    print(json.dumps({
+        "ok": any(r["ok"] for r in results),
+        "seats": [{k: r[k] for k in ("family", "lane_key", "state", "elapsed_s", "call_id", "error")} for r in results],
+    }, indent=2))
+    return 0 if any(r["ok"] for r in results) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

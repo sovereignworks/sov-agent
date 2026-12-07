@@ -45,7 +45,7 @@ def _body(handler, limit, *, allow_empty=False):
 
 
 def _submit(store, caller, data):
-    allowed = {'prompt', 'select', 'input_tiers', 'exclude_family', 'idempotency_key', 'wait_s', 'timeout_s', 'deadline_s', 'resume_session_id', 'effort', 'writable_workspace', 'target_repo', 'target_branch', 'story_id'}
+    allowed = {'prompt', 'select', 'input_tiers', 'exclude_family', 'idempotency_key', 'wait_s', 'timeout_s', 'deadline_s', 'resume_session_id', 'effort', 'writable_workspace', 'target_repo', 'target_branch', 'story_id', 'workspace_repo', 'workspace_ref', 'workspace_repos', 'workspace_patch'}
     if set(data) - allowed or not isinstance(data.get('prompt'), str):
         raise ValueError('invalid request')
     target_repo = data.get('target_repo')
@@ -93,13 +93,15 @@ def _submit(store, caller, data):
     body = dict(data)
     resume = body.pop('resume_session_id', None)
     body.pop('writable_workspace', None)
+    ws_kwargs = {k: body.pop(k) for k in ('workspace_repo', 'workspace_ref', 'workspace_repos', 'workspace_patch') if k in body}
     for key in ('target_repo', 'target_branch', 'story_id'):
         body.pop(key, None)
     if 'deadline_s' in body:
         body['timeout_s'] = body.pop('deadline_s')
     return store.submit_call(
         caller, resume_session_id=resume, writable_workspace=writable_workspace,
-        target_repo=target_repo, target_branch=target_branch, story_id=story_id, **body,
+        target_repo=target_repo, target_branch=target_branch, story_id=story_id,
+        **ws_kwargs, **body,
     )
 
 

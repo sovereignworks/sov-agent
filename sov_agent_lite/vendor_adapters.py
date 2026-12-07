@@ -40,7 +40,7 @@ def validate_session_id(session_id: str) -> str:
     return session_id
 
 
-def build_vendor_argv(client: str, model: str, *, binary: str = "", resume_session_id: str | None = None, effort: str = "medium", prompt: str | None = None, prompt_file: str | None = None, workspace: str | None = None, timeout_s: float | None = None) -> list[str]:
+def build_vendor_argv(client: str, model: str, *, binary: str = "", resume_session_id: str | None = None, effort: str = "medium", prompt: str | None = None, prompt_file: str | None = None, workspace: str | None = None, timeout_s: float | None = None, workspace_mode: str = "none") -> list[str]:
     name = str(client or "").strip().lower()
     spec = VENDOR_SPECS.get(name)
     if spec is None:
@@ -53,35 +53,62 @@ def build_vendor_argv(client: str, model: str, *, binary: str = "", resume_sessi
         return []
     bin_name = binary or spec["binary"]
     model_args = ["--model", model] if model else []
+    if workspace_mode not in ("none", "read_only", "writable"):
+        raise ValueError("invalid_workspace_mode")
+    if workspace_mode == "writable" and name == "claude":
+        raise PermissionError("claude_authoring_forbidden")
     if name == "codex":
         effort_args = []
         if effort and effort != "medium":
             if effort not in ("low", "medium", "high", "xhigh"):
                 raise ValueError("invalid_effort")
             effort_args = ["-c", f"model_reasoning_effort={effort}"]
+        ws_args = ["-C", os.fspath(workspace)] if workspace and workspace_mode != "none" else []
+        sandbox_args = (
+            ["--dangerously-bypass-approvals-and-sandbox"]
+            if workspace_mode == "writable"
+            else ["--sandbox", "read-only"]
+        )
         if resume_session_id:
-            argv = [bin_name, "exec", "resume", "--json", "--skip-git-repo-check", "--sandbox", "read-only"] + effort_args + model_args + [resume_session_id, "-"]
+            argv = [bin_name, "exec", "resume", "--json", "--skip-git-repo-check"] + ws_args + sandbox_args + effort_args + model_args + [resume_session_id, "-"]
         else:
-            argv = [bin_name, "exec", "--json", "--color", "never", "--skip-git-repo-check", "--sandbox", "read-only"] + effort_args + model_args + ["-"]
+            argv = [bin_name, "exec", "--json", "--color", "never", "--skip-git-repo-check"] + ws_args + sandbox_args + effort_args + model_args + ["-"]
     elif name == "agy":
         workspace_value = os.fspath(workspace) if workspace else "."
-        argv = [bin_name, "--add-dir", workspace_value, "--mode", "plan", "--disable-slash-commands", "--input-format", "stream-json", "--output-format", "stream-json"] + model_args
+        if workspace_mode == "writable":
+            argv = [bin_name, "--add-dir", workspace_value, "--mode", "auto", "--dangerously-skip-permissions", "--disable-slash-commands", "--input-format", "stream-json", "--output-format", "stream-json"] + model_args
+        else:
+            argv = [bin_name, "--add-dir", workspace_value, "--mode", "plan", "--disable-slash-commands", "--input-format", "stream-json", "--output-format", "stream-json"] + model_args
         if timeout_s:
             argv.extend(["--print-timeout", f"{max(15, int(timeout_s) - 5)}s"])
         if resume_session_id:
             argv.extend(["--conversation", resume_session_id])
-        argv.extend(["--settings", '{"permissions":{"allow":[],"deny":["write_file(*)","command(*)"]}}'])
+        if workspace_mode == "none":
+            argv.extend(["--settings", '{"permissions":{"allow":[],"deny":["write_file(*)","command(*)"]}}'])
+        elif workspace_mode == "read_only":
+            argv.extend(["--settings", '{"permissions":{"allow":["read_file(*)","list_dir(*)","grep_search(*)","find_by_name(*)","command(*)"],"deny":["write_file(*)","edit_file(*)"]}}'])
     elif name == "muse":
         argv = [bin_name, "exec", "--json"] + model_args
         if prompt_file:
             argv.extend(["--prompt-file", os.fspath(prompt_file)])
         if workspace:
             argv.extend(["--workspace", os.fspath(workspace)])
-        argv.extend(["--approval-mode", "never", "--approval-judge", "off", "--user-input-auto-resolve", "--no-foreign-personal-context", "--disable-write", "--disable-shell"])
+        if workspace_mode == "writable":
+            argv.extend(["--approval-mode", "never", "--approval-judge", "off", "--user-input-auto-resolve", "--no-foreign-personal-context", "--disable-sandbox"])
+        elif workspace_mode == "read_only":
+            argv.extend(["--approval-mode", "never", "--approval-judge", "off", "--user-input-auto-resolve", "--no-foreign-personal-context", "--disable-write", "--disable-sandbox"])
+        else:
+            argv.extend(["--approval-mode", "never", "--approval-judge", "off", "--user-input-auto-resolve", "--no-foreign-personal-context", "--disable-write", "--disable-shell"])
         if resume_session_id:
             argv.extend(["--session-id", resume_session_id])
     elif name in ("grok", "grok-build"):
         argv = [bin_name, "--output-format", "streaming-json"] + model_args
+        if workspace and workspace_mode != "none":
+            argv.extend(["--cwd", os.fspath(workspace)])
+        if workspace_mode == "writable":
+            argv.extend(["--permission-mode", "bypassPermissions", "--always-approve"])
+        elif workspace_mode == "read_only":
+            argv.extend(["--permission-mode", "bypassPermissions", "--always-approve", "--disallowed-tools", "Edit,Write,NotebookEdit"])
         if prompt_file:
             argv.extend(["--prompt-file", os.fspath(prompt_file)])
         if resume_session_id:
@@ -91,7 +118,14 @@ def build_vendor_argv(client: str, model: str, *, binary: str = "", resume_sessi
         if resume_session_id:
             argv.extend(["--session", resume_session_id])
     else:
-        argv = [bin_name, "-p", "--output-format", "json", "--permission-mode", "plan"] + model_args
+        if workspace_mode == "read_only":
+            argv = [bin_name, "-p", "--output-format", "json"]
+            if workspace:
+                argv.extend(["--add-dir", os.fspath(workspace)])
+            argv.extend(["--permission-mode", "dontAsk", "--allowedTools", "Read,Glob,Grep,Bash"])
+            argv.extend(model_args)
+        else:
+            argv = [bin_name, "-p", "--output-format", "json", "--permission-mode", "plan"] + model_args
         if resume_session_id:
             argv.extend(["--resume", resume_session_id])
     if any(arg.split("=", 1)[0] in ("--continue", "--last") for arg in argv):
@@ -394,11 +428,11 @@ def _result_returncode(result):
     return None
 
 
-def execute_vendor_lane(*args, effort: str | None = None, writable_workspace: bool = False, **kwargs):
-    return _execute_vendor_lane_with_effort(effort, *args, writable_workspace=writable_workspace, **kwargs)
+def execute_vendor_lane(*args, effort: str | None = None, writable_workspace: bool = False, workspace_mode: str | None = None, **kwargs):
+    return _execute_vendor_lane_with_effort(effort, *args, writable_workspace=writable_workspace, workspace_mode=workspace_mode, **kwargs)
 
 
-def _execute_vendor_lane_with_effort(effort: str | None, lane, prompt: str, *, timeout_s: float = 60.0, resume_session_id: str | None = None, on_spawn=None, on_cancel_hook=None, cwd=None, writable_workspace: bool = False) -> dict:
+def _execute_vendor_lane_with_effort(effort: str | None, lane, prompt: str, *, timeout_s: float = 60.0, resume_session_id: str | None = None, on_spawn=None, on_cancel_hook=None, cwd=None, writable_workspace: bool = False, workspace_mode: str | None = None) -> dict:
     client = str(_lane_value(lane, "client", "vendor", "kind", default="") or "").strip().lower()
     model = str(_lane_value(lane, "model", default="") or "")
     binary = str(_lane_value(lane, "binary", "binary_path", default="") or "")
@@ -448,10 +482,16 @@ def _execute_vendor_lane_with_effort(effort: str | None, lane, prompt: str, *, t
                 finally:
                     if fd is not None:
                         os.close(fd)
-            argv = build_vendor_argv(client, model, binary=binary, resume_session_id=resume_session_id, prompt=prompt, prompt_file=prompt_file, workspace=run_cwd, timeout_s=timeout_s, effort=effort or "medium")
+            effective_mode = workspace_mode if workspace_mode is not None else ("writable" if writable_workspace else "none")
+            if effective_mode == "none":
+                argv = build_vendor_argv(client, model, binary=binary, resume_session_id=resume_session_id, prompt=prompt, prompt_file=prompt_file, workspace=run_cwd, timeout_s=timeout_s, effort=effort or "medium")
+            else:
+                argv = build_vendor_argv(client, model, binary=binary, resume_session_id=resume_session_id, prompt=prompt, prompt_file=prompt_file, workspace=run_cwd, timeout_s=timeout_s, effort=effort or "medium", workspace_mode=effective_mode)
             guard_env = {}
-            if not writable_workspace and client in ("grok", "grok-build"):
+            if effective_mode == "none" and not writable_workspace and client in ("grok", "grok-build"):
                 guard_env["GROK_SANDBOX"] = "read-only"
+                guard_env["GIT_TERMINAL_PROMPT"] = "0"
+            elif not writable_workspace and client in ("grok", "grok-build"):
                 guard_env["GIT_TERMINAL_PROMPT"] = "0"
             elif not writable_workspace and client == "opencode":
                 guard_env["OPENCODE_DISABLE_WRITE"] = "1"
