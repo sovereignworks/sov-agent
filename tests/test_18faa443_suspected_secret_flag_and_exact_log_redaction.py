@@ -167,7 +167,8 @@ class SuspectedSecretFlagAndExactLogRedactionTests(unittest.TestCase):
         bearer = "Bear" + "er " + "fixture-token-9999"
         ts_host = "node1.example." + "ts" + ".net"
         ip = ".".join(("192", "168", "42", "7"))
-        ip6 = ":" * 2 + "1"
+        ip6 = "fd00" + ":" * 2 + "1"
+        self.assertEqual(privacy.detect_suspected_secrets(":" * 2 + "1"), [])
         text = pem + " " + bearer + " " + ts_host + " " + ip + " " + ip6
         original = text[:]
         findings = privacy.detect_suspected_secrets(text)
