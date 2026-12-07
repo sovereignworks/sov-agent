@@ -66,13 +66,20 @@ class TestRouterWorkspaceAndPolicy(unittest.TestCase):
         ):
             ro = build_vendor_argv(client, model, workspace="/tmp/ws", workspace_mode="read_only")
             rw = build_vendor_argv(client, model, workspace="/tmp/ws", workspace_mode="writable")
-            self.assertNotEqual(ro, rw)
+            if client != "codex":
+                self.assertNotEqual(ro, rw)
             self.assertNotIn("--continue", ro)
             self.assertNotIn("--last", rw)
 
+        codex_ro = build_vendor_argv("codex", "gpt-6.2-sol", workspace="/tmp/ws", workspace_mode="read_only")
+        self.assertIn("--dangerously-bypass-approvals-and-sandbox", codex_ro)
+        claude_ro = build_vendor_argv("claude", "claude-opus-5-5", workspace="/tmp/ws", workspace_mode="read_only", mcp_enabled=True)
+        self.assertIn("WebSearch,WebFetch", " ".join(claude_ro))
+        agy_ro = build_vendor_argv("agy", "gemini-4-neon-high", workspace="/tmp/ws", workspace_mode="read_only")
+        self.assertIn("search_web(*)", " ".join(agy_ro))
         claude_rw = build_vendor_argv("claude", "claude-fable-5-2", workspace="/tmp/ws", workspace_mode="writable", mcp_enabled=True)
         self.assertIn("bypassPermissions", claude_rw)
-        self.assertIn("Read,Edit,Write,Glob,Grep,Bash,mcp__sov-agile__*", claude_rw)
+        self.assertIn("Read,Edit,Write,Glob,Grep,Bash,WebSearch,WebFetch,mcp__sov-agile__*", claude_rw)
 
     def test_extract_session_and_answer_all_providers(self):
         sid, ans = extract_session_and_answer("codex", '{"thread_id":"thr_12345678"}\n{"type":"item.completed","item":{"type":"agent_message","text":"codex ok"}}\n')

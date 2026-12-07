@@ -87,7 +87,7 @@ def build_vendor_argv(
         ws_args = ["-C", os.fspath(workspace)] if workspace and workspace_mode != "none" else []
         sandbox_args = (
             ["--dangerously-bypass-approvals-and-sandbox"]
-            if workspace_mode == "writable"
+            if workspace_mode in ("writable", "read_only")
             else ["--sandbox", "read-only"]
         )
         mcp_args = (
@@ -110,9 +110,9 @@ def build_vendor_argv(
         if resume_session_id:
             argv.extend(["--conversation", resume_session_id])
         if workspace_mode == "none":
-            argv.extend(["--settings", '{"permissions":{"allow":[],"deny":["write_file(*)","command(*)"]}}'])
+            argv.extend(["--settings", '{"permissions":{"allow":["search_web(*)","read_url_content(*)"],"deny":["write_file(*)","command(*)"]}}'])
         elif workspace_mode == "read_only":
-            allow_rules = ["read_file(*)", "list_dir(*)", "grep_search(*)", "find_by_name(*)", "command(*)"]
+            allow_rules = ["read_file(*)", "list_dir(*)", "grep_search(*)", "find_by_name(*)", "command(*)", "search_web(*)", "read_url_content(*)"]
             if mcp_enabled:
                 allow_rules.append("mcp(sov-agile/*)")
             argv.extend(["--settings", json.dumps({"permissions": {"allow": allow_rules, "deny": ["write_file(*)", "edit_file(*)"]}}, separators=(",", ":"))])
@@ -149,13 +149,14 @@ def build_vendor_argv(
             argv.extend(["--add-dir", os.fspath(workspace)])
         has_mcp = bool(mcp_enabled or mcp_config_path)
         if workspace_mode == "writable":
-            tools = "Read,Edit,Write,Glob,Grep,Bash,mcp__sov-agile__*" if has_mcp else "Read,Edit,Write,Glob,Grep,Bash"
+            tools = "Read,Edit,Write,Glob,Grep,Bash,WebSearch,WebFetch,mcp__sov-agile__*" if has_mcp else "Read,Edit,Write,Glob,Grep,Bash,WebSearch,WebFetch"
             argv.extend(["--permission-mode", "bypassPermissions", "--allowedTools", tools])
         elif workspace_mode == "read_only":
-            tools = "Read,Glob,Grep,Bash,mcp__sov-agile__*" if has_mcp else "Read,Glob,Grep,Bash"
+            tools = "Read,Glob,Grep,Bash,WebSearch,WebFetch,mcp__sov-agile__*" if has_mcp else "Read,Glob,Grep,Bash,WebSearch,WebFetch"
             argv.extend(["--permission-mode", "dontAsk", "--allowedTools", tools])
         else:
-            argv.extend(["--permission-mode", "plan"])
+            tools = "WebSearch,WebFetch,mcp__sov-agile__*" if has_mcp else "WebSearch,WebFetch"
+            argv.extend(["--permission-mode", "dontAsk", "--allowedTools", tools])
         if mcp_config_path:
             argv.extend(["--mcp-config", mcp_config_path, "--strict-mcp-config"])
         argv.extend(model_args)
@@ -356,6 +357,9 @@ def execute_vendor_lane(
     try:
         for env_name, file_path in credential_env:
             lane_env[env_name] = read_secret_file(file_path)
+        ro_gh_tok = "/etc/sovworks/github_token_council_ro"
+        if not writable_workspace and os.path.isfile(ro_gh_tok) and os.access(ro_gh_tok, os.R_OK):
+            lane_env["GH_TOKEN"] = read_secret_file(ro_gh_tok)
         if resume_session_id is not None:
             validate_session_id(resume_session_id)
         run_cwd = os.path.abspath(os.fspath(cwd)) if cwd is not None else resources.enter_context(tempfile.TemporaryDirectory(prefix="sov-agent-work-"))

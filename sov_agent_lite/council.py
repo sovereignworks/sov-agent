@@ -50,15 +50,16 @@ def run_council_seat(
     poll_interval_s: float = 2.0,
 ) -> dict:
     t0 = time.monotonic()
-    payload = {
+    payload: dict = {
         "prompt": prompt,
         "select": {"family": family, "review_tier": review_tier},
         "input_tiers": ["external_ok"],
         "writable_workspace": False,
-        "workspace_repos": workspace_repos,
         "wait_s": 0,
         "deadline_s": float(timeout_s),
     }
+    if workspace_repos:
+        payload["workspace_repos"] = workspace_repos
     status, created = _http_json("POST", base_url.rstrip("/") + "/v1/calls", token, payload, timeout_s=30.0)
     if status not in (200, 201, 202) or not isinstance(created, dict) or not created.get("id"):
         return {
@@ -191,7 +192,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="sov-agent-council")
     parser.add_argument("--url", default="http://127.0.0.1:18790")
     parser.add_argument("--token-file", required=True)
-    parser.add_argument("--repos", required=True, help="Comma-separated repo names (or repo@ref) mounted read-only")
+    parser.add_argument("--repos", default="", help="Optional comma-separated repo names (or repo@ref) mounted read-only")
     parser.add_argument("--families", default=",".join(DEFAULT_FAMILIES))
     parser.add_argument("--review-tier", default="top")
     parser.add_argument("--timeout-s", type=float, default=300.0)
