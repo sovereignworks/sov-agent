@@ -123,6 +123,18 @@ class TestPhase1HardeningAndMcp(unittest.TestCase):
                 settings = json.loads(argv[argv.index("--settings") + 1])
                 self.assertIn("mcp(sov-agile/*)", settings["permissions"]["allow"])
 
+            with contextlib.ExitStack() as stack:
+                prep = prepare_cli_mcp("grok", mcp_cfg, stack)
+                self.assertEqual(prep["home_ro_binds"][0][1], ".grok/config.toml")
+                self.assertEqual(stat.S_IMODE(os.stat(prep["mcp_config_path"]).st_mode), 0o600)
+
+            with contextlib.ExitStack() as stack:
+                prep = prepare_cli_mcp("muse", mcp_cfg, stack)
+                self.assertEqual(prep["home_ro_binds"][0][1], ".config/muse/settings.json")
+                raw = Path(prep["mcp_config_path"]).read_text(encoding="utf-8")
+                self.assertNotIn(secret, raw)
+                self.assertIn("${SOV_AGILE_MCP_TOKEN}", raw)
+
     def test_real_bwrap_isolates_author_vendor_dir_hides_etc_sovworks_and_delivers_mcp(self):
         with tempfile.TemporaryDirectory(prefix="sov-bwrap-iso-") as td:
             base = Path(td)

@@ -87,18 +87,22 @@ def resolve_call_agile_mcp(
     return {"url": agile_mcp["url"], "token_file": token_file, "role": role}
 
 
-def _write_private_json(directory: str, filename: str, payload: dict) -> str:
+def _write_private_text(directory: str, filename: str, text: str) -> str:
     path = os.path.join(directory, filename)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             fd = None
-            json.dump(payload, stream, ensure_ascii=False)
+            stream.write(text)
     finally:
         if fd is not None:
             os.close(fd)
     return path
+
+
+def _write_private_json(directory: str, filename: str, payload: dict) -> str:
+    return _write_private_text(directory, filename, json.dumps(payload, ensure_ascii=False))
 
 
 def prepare_cli_mcp(
@@ -174,6 +178,47 @@ def prepare_cli_mcp(
             "extra_env": extra_env,
             "extra_ro_binds": (),
             "home_ro_binds": ((path, ".gemini/config/mcp_config.json"),),
+        }
+    if client in ("grok", "grok-build"):
+        folder = resources.enter_context(tempfile.TemporaryDirectory(prefix="sov-mcp-"))
+        os.chmod(folder, 0o700)
+        toml_body = (
+            "[mcp_servers.sov_agile]\n"
+            f"url = {json.dumps(url)}\n"
+            "enabled = true\n\n"
+            "[mcp_servers.sov_agile.headers]\n"
+            f"Authorization = {json.dumps(f'Bearer {token}')}\n"
+        )
+        path = _write_private_text(folder, "config.toml", toml_body)
+        return {
+            "mcp_enabled": True,
+            "mcp_url": url,
+            "mcp_config_path": path,
+            "extra_env": extra_env,
+            "extra_ro_binds": (),
+            "home_ro_binds": ((path, ".grok/config.toml"),),
+        }
+    if client == "muse":
+        folder = resources.enter_context(tempfile.TemporaryDirectory(prefix="sov-mcp-"))
+        os.chmod(folder, 0o700)
+        cfg = {
+            "schema_version": 1,
+            "mcpServers": {
+                "sov_agile": {
+                    "type": "streamable-http",
+                    "url": url,
+                    "headers": {"Authorization": "Bearer ${SOV_AGILE_MCP_TOKEN}"},
+                }
+            },
+        }
+        path = _write_private_json(folder, "settings.json", cfg)
+        return {
+            "mcp_enabled": True,
+            "mcp_url": url,
+            "mcp_config_path": path,
+            "extra_env": extra_env,
+            "extra_ro_binds": (),
+            "home_ro_binds": ((path, ".config/muse/settings.json"),),
         }
     return {
         "mcp_enabled": True,
