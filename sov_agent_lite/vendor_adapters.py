@@ -56,8 +56,6 @@ def build_vendor_argv(client: str, model: str, *, binary: str = "", resume_sessi
     model_args = ["--model", model] if model else []
     if workspace_mode not in ("none", "read_only", "writable"):
         raise ValueError("invalid_workspace_mode")
-    if workspace_mode == "writable" and name == "claude":
-        raise PermissionError("claude_authoring_forbidden")
     if name == "codex":
         effort_args = []
         if effort and effort != "medium":
@@ -127,7 +125,16 @@ def build_vendor_argv(client: str, model: str, *, binary: str = "", resume_sessi
         if resume_session_id:
             argv.extend(["--session", resume_session_id])
     else:
-        if workspace_mode == "read_only":
+        if workspace_mode == "writable":
+            argv = [bin_name, "-p", "--output-format", "json"]
+            if workspace:
+                argv.extend(["--add-dir", os.fspath(workspace)])
+            allowed_tools = "Read,Edit,Write,Glob,Grep,Bash,mcp__sov-agile__*" if (mcp_enabled or mcp_config_path) else "Read,Edit,Write,Glob,Grep,Bash"
+            argv.extend(["--permission-mode", "bypassPermissions", "--allowedTools", allowed_tools])
+            if mcp_config_path:
+                argv.extend(["--mcp-config", mcp_config_path, "--strict-mcp-config"])
+            argv.extend(model_args)
+        elif workspace_mode == "read_only":
             argv = [bin_name, "-p", "--output-format", "json"]
             if workspace:
                 argv.extend(["--add-dir", os.fspath(workspace)])

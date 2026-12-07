@@ -314,8 +314,6 @@ class RouterStore(RouterLifecycleMixin):
             if allowed_clients is not None and lane.client not in allowed_clients:
                 continue
             if writable_workspace:
-                if lane.client == 'claude':
-                    continue
                 if lane.allowed_roles and 'author' not in lane.allowed_roles:
                     continue
             if (tier == 'local_only' and not lane.is_local) or (

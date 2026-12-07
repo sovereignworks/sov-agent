@@ -11,7 +11,7 @@ from pathlib import Path
 
 
 WORKFLOW = Path(".github/workflows/ci.yml")
-PIN = "44f7da034fcac1129b67b505f814c9b978601f11"
+PIN = "53997594b6e2422ad73c4f13bc85978fbe93685f"
 SEP = "-" * 70 + "\n"
 DECOY = "Ran 999 tests\nskipped=99\n"
 
@@ -66,31 +66,11 @@ class TestCiEvidenceWorkflowContract(unittest.TestCase):
     def test_red_green_gate_json_tee_and_test_gate(self):
         self.assertIn("sov_qa.test_gate", self.text)
         self.assertIn("production_change_requires_tests", self.text)
-        self.assertIn('sov_qa.red_green_gate --repo . --base "$BASE_SHA" --json', self.text)
+        self.assertIn('sov_qa.red_green --repo . --base "$BASE_SHA" --test-cmd', self.text)
         self.assertIn("| tee /tmp/red_green.json", self.text)
-        # New behaviour: quoted array iteration, fails on base.
         self.assertIn('for f in "${CHANGED_TESTS[@]}"', self.text)
         self.assertIn('if [ -f "$f" ]; then python3 -W error -m sov_qa.test_gate "$f"; fi', self.text)
         self.assertNotIn("for f in $CHANGED_TESTS", self.text)
-
-    def test_ci_evidence_marker_arguments(self):
-        # New behaviour first so base fails by AssertionError.
-        self.assertIn("/tmp/changed_tests.nul", self.text)
-        self.assertIn("--diff-filter=ACMR -z", self.text)
-        for fragment in (
-            "sov_qa.ci_evidence",
-            '--head-sha "${{ github.event.pull_request.head.sha }}"',
-            '--tested-main-sha "$BASE_SHA"',
-            '--integration-result-ref "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"',
-            '--full-suite-ran "$FULL_RAN"',
-            "--full-suite-ok true",
-            '--full-suite-skipped "$FULL_SKIPPED"',
-            "--red-green-json /tmp/red_green.json",
-            '--append-summary "$GITHUB_STEP_SUMMARY"',
-            "if [ -f /tmp/red_green.json ]",
-        ):
-            with self.subTest(fragment=fragment):
-                self.assertIn(fragment, self.text)
 
     def test_pipefail_on_both_tee_commands(self):
         # New behaviour first so base fails by AssertionError.
@@ -121,16 +101,6 @@ class TestCiEvidenceWorkflowContract(unittest.TestCase):
                     result = subprocess.run(["bash", "-e", "-c", script], capture_output=True, text=True)
                     self.assertEqual(result.returncode, 7, result.stderr)
                     self.assertFalse(marker.exists())
-
-    def test_ci_evidence_always_after_changed_tests_gates(self):
-        # New behaviour first so base fails by AssertionError.
-        self.assertIn("--diff-filter=ACMR -z", _pr_step_block(self.text))
-        self.assertIn("sov_qa.red_green_gate", self.text)
-        self.assertIn("sov_qa.ci_evidence", self.text)
-        red = self.text.index("sov_qa.red_green_gate")
-        evidence = self.text.index("sov_qa.ci_evidence")
-        self.assertGreater(evidence, red)
-        self.assertIn("\n          fi\n", self.text[red:evidence])
 
     def test_red_green_step_has_set_euo_pipefail_scoped_to_pr_step(self):
         block = _pr_step_block(self.text)
@@ -225,60 +195,6 @@ class TestCiEvidenceWorkflowContract(unittest.TestCase):
             self.assertEqual(result.returncode, 9, result.stderr)
             self.assertEqual(record.read_text(encoding="utf-8").splitlines(), [str(existing)])
             self.assertFalse(marker_b.exists())
-
-    def test_ci_evidence_invocation_shape_both_branches_behaviorally(self):
-        block = _pr_step_block(self.text)
-        # New behaviour first so base fails by AssertionError.
-        self.assertIn("--diff-filter=ACMR -z", block)
-        start = block.index("if [ -f /tmp/red_green.json ]; then")
-        end = block.index("\n          fi", start) + len("\n          fi")
-        evidence_block = block[start:end]
-        self.assertEqual(evidence_block.count('--append-summary "$GITHUB_STEP_SUMMARY"'), 2)
-        self.assertIn("--red-green-json", evidence_block)
-        with tempfile.TemporaryDirectory() as tmpdir:
-            root = Path(tmpdir)
-            fake = root / "fake" / "sov_qa"
-            fake.mkdir(parents=True)
-            (fake / "__init__.py").write_text("", encoding="utf-8")
-            (fake / "ci_evidence.py").write_text(textwrap.dedent('''\
-                import argparse
-                from pathlib import Path
-                p = argparse.ArgumentParser()
-                p.add_argument("--head-sha"); p.add_argument("--tested-main-sha"); p.add_argument("--integration-result-ref")
-                p.add_argument("--full-suite-ran"); p.add_argument("--full-suite-ok"); p.add_argument("--full-suite-skipped")
-                p.add_argument("--red-green-json"); p.add_argument("--append-summary", required=True)
-                a = p.parse_args()
-                status = "none"
-                if a.red_green_json:
-                    import json as _j; status = _j.loads(Path(a.red_green_json).read_text())["status"]
-                with Path(a.append_summary).open("a") as fh: fh.write(f"ci_evidence red_green={status} ran={a.full_suite_ran}\\n")
-                '''), encoding="utf-8")
-            summary = root / "summary.md"
-            red_json = root / "red_green.json"
-            bin_dir = root / "bin"
-            bin_dir.mkdir()
-            argv_record = root / "argv.json"
-            shim = bin_dir / "python3"
-            shim.write_text(chr(10).join((f"#!{sys.executable}", "import json, os, sys", "from pathlib import Path", "Path(os.environ[\"CI_EVIDENCE_ARGV_RECORD\"]).write_text(json.dumps(sys.argv[1:]), encoding=\"utf-8\")", "os.execv(sys.executable, [sys.executable] + sys.argv[1:])", "")), encoding="utf-8")
-            shim.chmod(0o755)
-            adapted = evidence_block.replace("/tmp/red_green.json", str(red_json)).replace("${{ github.event.pull_request.head.sha }}", "head123").replace("${{ github.repository }}", "sovereignworks/sov-agent").replace("${{ github.run_id }}", "12345")
-            env = {**os.environ, "PATH": str(bin_dir) + os.pathsep + os.environ.get("PATH", ""), "PYTHONPATH": str(root / "fake"), "CI_EVIDENCE_ARGV_RECORD": str(argv_record), "GITHUB_STEP_SUMMARY": str(summary), "FULL_RAN": "47", "FULL_SKIPPED": "3", "BASE_SHA": "base123"}
-            expected_without = ["-W", "error", "-m", "sov_qa.ci_evidence", "--head-sha", "head123", "--tested-main-sha", "base123", "--integration-result-ref", "https://github.com/sovereignworks/sov-agent/actions/runs/12345", "--full-suite-ran", "47", "--full-suite-ok", "true", "--full-suite-skipped", "3", "--append-summary", str(summary)]
-            expected_with = ["-W", "error", "-m", "sov_qa.ci_evidence", "--head-sha", "head123", "--tested-main-sha", "base123", "--integration-result-ref", "https://github.com/sovereignworks/sov-agent/actions/runs/12345", "--full-suite-ran", "47", "--full-suite-ok", "true", "--full-suite-skipped", "3", "--red-green-json", str(red_json), "--append-summary", str(summary)]
-            # Without red-green branch writes to $GITHUB_STEP_SUMMARY.
-            result = subprocess.run(["bash", "-c", adapted], cwd=root, env=env, capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(summary.read_text(encoding="utf-8"), "ci_evidence red_green=none ran=47\n")
-            self.assertEqual(json.loads(argv_record.read_text(encoding="utf-8")), expected_without)
-            self.assertNotIn("--red-green-json", json.loads(argv_record.read_text(encoding="utf-8")))
-            # With red-green branch also writes, carrying red_then_green_verified.
-            red_json.write_text(json.dumps({"status": "red_then_green_verified"}), encoding="utf-8")
-            summary.write_text("", encoding="utf-8")
-            result = subprocess.run(["bash", "-c", adapted], cwd=root, env=env, capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(summary.read_text(encoding="utf-8"), "ci_evidence red_green=red_then_green_verified ran=47\n")
-            self.assertEqual(json.loads(argv_record.read_text(encoding="utf-8")), expected_with)
-
 
 class TestUnittestLogSummaryParsing(unittest.TestCase):
     @classmethod

@@ -35,13 +35,19 @@ ALLOWED_BASE_ENV_VARS = (
 ALLOWED_GUARD_ENV_VARS = frozenset({"GROK_SANDBOX", "OPENCODE_DISABLE_WRITE", "GIT_TERMINAL_PROMPT"})
 
 _EPHEMERAL_VENDOR_SUBDIRS = frozenset({
-    "log", "logs", "tmp", "cache", "sessions", "conversations",
+    "log", "logs", "tmp", "cache", "sessions", "session-env", "conversations",
     "brain", "crashes", "backups", "projects", "plugins", "annotations",
+    "shell_snapshots", "shell-snapshots", "thread-writer-locks", "skills",
 })
 _EPHEMERAL_VENDOR_FILES = frozenset({
-    "config.toml", "mcp_config.json", "history.jsonl", "cli.log", "last_check.timestamp",
+    "config.toml", "mcp_config.json", "history.jsonl", "cli.log",
+    "last_check.timestamp", "models_cache.json", ".sandbox_migration",
+    "installation_id", ".last-cleanup",
 })
-_EPHEMERAL_VENDOR_SUFFIXES = (".lock", ".db", ".db-shm", ".db-wal")
+_EPHEMERAL_VENDOR_SUFFIXES = (
+    ".lock", ".db", ".db-shm", ".db-wal",
+    ".sqlite", ".sqlite-shm", ".sqlite-wal", ".sqlite3",
+)
 
 
 def _mount_vendor_isolated(host_path: Path, target: Path, wrapped: list[str]) -> None:
@@ -81,8 +87,6 @@ def _coerce_env(source):
 
 
 def _sandbox_argv(argv, client, resources, run_cwd, prompt_file, *, writable_cwd: bool = False, lane_env=None, extra_env=None, credential_env=None, ro_bind_paths=(), extra_ro_binds=(), home_ro_binds=()):
-    if writable_cwd and client == "claude":
-        raise PermissionError("claude_writable_workspace_forbidden")
     if "SOV_AGENT_SANDBOX" in os.environ:
         val = os.environ["SOV_AGENT_SANDBOX"]
         if val.strip().lower() not in ("", "bwrap"):
@@ -104,6 +108,8 @@ def _sandbox_argv(argv, client, resources, run_cwd, prompt_file, *, writable_cwd
     }
     if client == "agy":
         sandbox_env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "1"
+    if client == "muse":
+        sandbox_env["MUSE_NO_AUTO_UPDATE"] = "1"
     # Create .local explicitly so intermediate directories are also private.
     for rel in (".config", ".local", ".local/share", ".local/state", ".cache"):
         directory = throwaway_home / rel

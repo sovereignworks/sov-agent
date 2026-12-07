@@ -123,6 +123,18 @@ class TestPhase1HardeningAndMcp(unittest.TestCase):
                 settings = json.loads(argv[argv.index("--settings") + 1])
                 self.assertIn("mcp(sov-agile/*)", settings["permissions"]["allow"])
 
+            with contextlib.ExitStack() as stack:
+                prep = prepare_cli_mcp("grok", mcp_cfg, stack)
+                self.assertEqual(prep["home_ro_binds"][0][1], ".grok/config.toml")
+                self.assertEqual(stat.S_IMODE(os.stat(prep["mcp_config_path"]).st_mode), 0o600)
+
+            with contextlib.ExitStack() as stack:
+                prep = prepare_cli_mcp("muse", mcp_cfg, stack)
+                self.assertEqual(prep["home_ro_binds"][0][1], ".config/muse/settings.json")
+                raw = Path(prep["mcp_config_path"]).read_text(encoding="utf-8")
+                self.assertNotIn(secret, raw)
+                self.assertIn("${SOV_AGILE_MCP_TOKEN}", raw)
+
     def test_real_bwrap_isolates_author_vendor_dir_hides_etc_sovworks_and_delivers_mcp(self):
         with tempfile.TemporaryDirectory(prefix="sov-bwrap-iso-") as td:
             base = Path(td)
@@ -130,6 +142,8 @@ class TestPhase1HardeningAndMcp(unittest.TestCase):
             (fake_home / ".codex").mkdir(parents=True)
             (fake_home / ".codex" / "auth.json").write_text('{"token":"ok"}', encoding="utf-8")
             (fake_home / ".codex" / "config.toml").write_text("# host config\n", encoding="utf-8")
+            (fake_home / ".codex" / "state_5.sqlite").write_bytes(b"sqlite")
+            (fake_home / ".codex" / "models_cache.json").write_text("{}", encoding="utf-8")
             ro_tool = base / "toolchain"
             ro_tool.mkdir()
             (ro_tool / "marker.txt").write_text("toolchain-ready", encoding="utf-8")
@@ -174,7 +188,7 @@ class TestPhase1HardeningAndMcp(unittest.TestCase):
                 "except OSError:\n"
                 "    res['auth_ro'] = True\n"
                 "open(os.path.join(home, '.codex', 'evil.toml'), 'w').write('poison')\n"
-                "res['host_cfg_hidden'] = not os.path.exists(os.path.join(home, '.codex', 'config.toml'))\n"
+                "res['host_cfg_hidden'] = not os.path.exists(os.path.join(home, '.codex', 'config.toml')) and not os.path.exists(os.path.join(home, '.codex', 'state_5.sqlite'))\n"
                 "res['etc_sovworks_hidden'] = not os.path.exists('/etc/sovworks/agent_tokens')\n"
                 f"res['ro_tool_ok'] = open({str(ro_tool / 'marker.txt')!r}).read() == 'toolchain-ready'\n"
                 "try:\n"
