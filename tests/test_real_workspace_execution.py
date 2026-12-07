@@ -117,8 +117,8 @@ class RealWorkspaceExecutionTests(unittest.TestCase):
             ws_root = root / "workspaces"
             mirrors.mkdir()
             ws_root.mkdir()
-            _make_bare_mirror(mirrors, "app-one", {"mod.py": "VAL = 1\n"})
-            _make_bare_mirror(mirrors, "app-two", {"other.py": "OTHER = 2\n"})
+            _make_bare_mirror(mirrors, "app-one", {"mod.py": "VAL = 1\n", "info.txt": "VAL = 1\n"})
+            _make_bare_mirror(mirrors, "app-two", {"other.txt": "OTHER = 2\n"})
 
             seen = []
 
@@ -129,8 +129,8 @@ class RealWorkspaceExecutionTests(unittest.TestCase):
                     (ws / "mod.py").write_text("VAL = 42\n", encoding="utf-8")
                     (ws / "test_mod.py").write_text("assert True\n", encoding="utf-8")
                     return {"ok": True, "state": "done", "answer": "edited 2 files"}
-                val1 = (ws / "app-one" / "mod.py").read_text(encoding="utf-8").strip()  # test_gate: allow-source-read
-                val2 = (ws / "app-two" / "other.py").read_text(encoding="utf-8").strip()  # test_gate: allow-source-read
+                val1 = (ws / "app-one" / "info.txt").read_text(encoding="utf-8").strip()
+                val2 = (ws / "app-two" / "other.txt").read_text(encoding="utf-8").strip()
                 return {"ok": True, "state": "done", "answer": f"{val1} | {val2}"}
 
             lanes = [

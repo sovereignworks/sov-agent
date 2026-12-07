@@ -168,11 +168,31 @@ def format_markdown(results: list[dict], *, workspace_repos: list[str], title: s
     return "\n".join(lines)
 
 
+def _parse_repo_entries(raw_repos: str) -> list:
+    entries = []
+    for token in raw_repos.split(","):
+        item = token.strip()
+        if not item:
+            continue
+        if "@" in item:
+            repo, ref = item.split("@", 1)
+            entries.append({"repo": repo.strip(), "ref": ref.strip()})
+        else:
+            entries.append(item)
+    return entries
+
+
+def _repo_label(entry) -> str:
+    if isinstance(entry, dict):
+        return f"{entry['repo']}@{entry['ref']}" if entry.get("ref") else str(entry["repo"])
+    return str(entry)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="sov-agent-council")
     parser.add_argument("--url", default="http://127.0.0.1:18790")
     parser.add_argument("--token-file", required=True)
-    parser.add_argument("--repos", required=True, help="Comma-separated repo names mounted read-only")
+    parser.add_argument("--repos", required=True, help="Comma-separated repo names (or repo@ref) mounted read-only")
     parser.add_argument("--families", default=",".join(DEFAULT_FAMILIES))
     parser.add_argument("--review-tier", default="top")
     parser.add_argument("--timeout-s", type=float, default=300.0)
@@ -186,7 +206,7 @@ def main(argv: list[str] | None = None) -> int:
     if ":" in token and not token.startswith("Bearer "):
         token = token.split(":", 1)[0].strip()
     prompt = Path(args.prompt_file).read_text(encoding="utf-8")
-    repos = [r.strip() for r in args.repos.split(",") if r.strip()]
+    repos = _parse_repo_entries(args.repos)
     families = tuple(f.strip() for f in args.families.split(",") if f.strip())
 
     results = run_code_council(
@@ -198,7 +218,7 @@ def main(argv: list[str] | None = None) -> int:
         review_tier=args.review_tier,
         timeout_s=args.timeout_s,
     )
-    md = format_markdown(results, workspace_repos=repos, title=args.title)
+    md = format_markdown(results, workspace_repos=[_repo_label(r) for r in repos], title=args.title)
     if args.out:
         Path(args.out).write_text(md, encoding="utf-8")
     if args.json_out:
