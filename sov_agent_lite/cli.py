@@ -39,7 +39,7 @@ def _load_config(path):
         if isinstance(item, dict):
             spec_kwargs = {key: value for key, value in item.items() if key in known_fields}
             if spec_kwargs.get('client') == 'claude' and not spec_kwargs.get('allowed_roles'):
-                spec_kwargs['allowed_roles'] = ('review', 'council')
+                spec_kwargs['allowed_roles'] = ('smoke',) if spec_kwargs.get('review_tier') == 'smoke_only' else ('review', 'council')
             elif isinstance(spec_kwargs.get('allowed_roles'), list):
                 spec_kwargs['allowed_roles'] = tuple(spec_kwargs['allowed_roles'])
             lanes.append(LaneSpec(**spec_kwargs))
