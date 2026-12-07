@@ -36,7 +36,7 @@ def _make_bare_mirror(mirror_root: Path, name: str, files: dict[str, str]) -> Pa
 
 
 class RealWorkspaceExecutionTests(unittest.TestCase):
-    def test_build_vendor_argv_modes_and_claude_author_block(self):
+    def test_build_vendor_argv_modes_and_policy_controlled_authoring(self):
         codex_ro = build_vendor_argv("codex", "gpt-6.2-sol", workspace="/tmp/ws", workspace_mode="read_only")
         self.assertIn("-C", codex_ro)
         self.assertIn("read-only", codex_ro)
@@ -70,13 +70,16 @@ class RealWorkspaceExecutionTests(unittest.TestCase):
         self.assertIn("--add-dir", claude_ro)
         self.assertIn("dontAsk", claude_ro)
         self.assertIn("Read,Glob,Grep,Bash", claude_ro)
-        with self.assertRaises(PermissionError):
-            build_vendor_argv("claude", "claude-opus", workspace="/tmp/ws", workspace_mode="writable")
+        claude_rw = build_vendor_argv("claude", "claude-fable-5-2", workspace="/tmp/ws", workspace_mode="writable")
+        self.assertIn("--add-dir", claude_rw)
+        self.assertIn("bypassPermissions", claude_rw)
+        self.assertIn("Read,Edit,Write,Glob,Grep,Bash", claude_rw)
 
-    def test_sandbox_blocks_claude_writable(self):
+    def test_sandbox_supports_claude_writable_isolated(self):
         with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
-            with self.assertRaises(PermissionError):
-                _sandbox_argv(["claude"], "claude", stack, td, None, writable_cwd=True)
+            wrapped, _ = _sandbox_argv(["claude"], "claude", stack, td, None, writable_cwd=True)
+            self.assertIn("--bind", wrapped)
+            self.assertIn(td, wrapped)
 
     def test_normalize_workspace_spec_validation(self):
         with self.assertRaises(PermissionError):
@@ -136,6 +139,7 @@ class RealWorkspaceExecutionTests(unittest.TestCase):
             lanes = [
                 LaneSpec("claude", "anthropic", "claude-opus-5-5", "anthropic", review_tier="top", allowed_roles=("review", "council")),
                 LaneSpec("codex", "openai", "gpt-6.2-sol", "openai", review_tier="top"),
+                LaneSpec("claude", "anthropic", "claude-fable-5-2", "anthropic", review_tier="top", allowed_roles=("author", "review", "council")),
             ]
             store = RouterStore(
                 str(root / "db.sqlite"),
@@ -169,6 +173,25 @@ class RealWorkspaceExecutionTests(unittest.TestCase):
                 self.assertEqual(author_run["changed_files"], ["mod.py", "test_mod.py"])
                 self.assertIn("+VAL = 42", author_run["workspace_patch"])
 
+                req_fable = Request(
+                    base + "/v1/calls",
+                    data=json.dumps({
+                        "prompt": "author with fable",
+                        "select": {"model": "claude-fable-5-2"},
+                        "input_tiers": ["external_ok"],
+                        "writable_workspace": True,
+                        "workspace_repo": "app-one",
+                        "wait_s": 5.0,
+                    }).encode(),
+                    headers={"Authorization": "Bearer tok-author", "Content-Type": "application/json"},
+                )
+                with urlopen(req_fable, timeout=10) as resp:
+                    fable_run = json.loads(resp.read().decode())
+                self.assertEqual(fable_run["state"], "done")
+                self.assertEqual(fable_run["family"], "anthropic")
+                self.assertEqual(fable_run["lane_key"], "claude/anthropic/claude-fable-5-2")
+                self.assertEqual(fable_run["changed_files"], ["mod.py", "test_mod.py"])
+
                 req2 = Request(
                     base + "/v1/calls",
                     data=json.dumps({
@@ -185,7 +208,8 @@ class RealWorkspaceExecutionTests(unittest.TestCase):
                 self.assertEqual(council_run["state"], "done")
                 self.assertEqual(council_run["answer"], "VAL = 1 | OTHER = 2")
                 self.assertEqual(seen[0][:3], ("codex", True, "writable"))
-                self.assertEqual(seen[1][:3], ("claude", False, "read_only"))
+                self.assertEqual(seen[1][:3], ("claude", True, "writable"))
+                self.assertEqual(seen[2][:3], ("claude", False, "read_only"))
             finally:
                 srv.shutdown()
                 srv.server_close()
