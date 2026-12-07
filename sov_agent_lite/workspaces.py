@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 import re
@@ -22,7 +23,7 @@ _FORBIDDEN_REPOS = frozenset({"gateway-checks"})
 
 def _positive_finite(value: object) -> float:
     if isinstance(value, bool) or not isinstance(value, Real):
-        raise ValueError("deadline_out_of_bounds")
+        raise ValueError("deadline_out_of_bounds")  # noqa: TRY004
     try:
         result = float(value)
     except (OverflowError, TypeError, ValueError):
@@ -161,6 +162,7 @@ def _run_git(args: list[str], *, cwd: Path | None = None, env: dict[str, str], i
         input=input_text,
         text=True,
         capture_output=True,
+        check=False,
         timeout=timeout_s,
     )
     if proc.returncode != 0:
@@ -277,11 +279,17 @@ def capture_workspace_changes(
                 raise PermissionError(f"workspace_symlink_forbidden:{rel}")
             changed.append(rel)
         if not changed:
-            return {"base_sha": base_sha, "changed_files": [], "patch": ""}
+            return {"base_sha": base_sha, "changed_files": [], "patch": "", "patch_sha256": hashlib.sha256(b"").hexdigest()}
         patch = _run_git(["diff", "--no-ext-diff", base_sha, "--", *changed], cwd=root, env=env)
-        if len(patch.encode("utf-8")) > max_patch_bytes:
+        patch_bytes = patch.encode("utf-8")
+        if len(patch_bytes) > max_patch_bytes:
             raise ValueError("workspace_patch_too_large")
-        return {"base_sha": base_sha, "changed_files": changed, "patch": patch}
+        return {
+            "base_sha": base_sha,
+            "changed_files": changed,
+            "patch": patch,
+            "patch_sha256": hashlib.sha256(patch_bytes).hexdigest(),
+        }
 
 
 class AuthorWorkspace:
