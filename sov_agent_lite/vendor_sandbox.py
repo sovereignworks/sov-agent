@@ -37,11 +37,16 @@ ALLOWED_GUARD_ENV_VARS = frozenset({"GROK_SANDBOX", "OPENCODE_DISABLE_WRITE", "G
 _EPHEMERAL_VENDOR_SUBDIRS = frozenset({
     "log", "logs", "tmp", "cache", "sessions", "conversations",
     "brain", "crashes", "backups", "projects", "plugins", "annotations",
+    "shell_snapshots", "thread-writer-locks", "skills",
 })
 _EPHEMERAL_VENDOR_FILES = frozenset({
-    "config.toml", "mcp_config.json", "history.jsonl", "cli.log", "last_check.timestamp",
+    "config.toml", "mcp_config.json", "history.jsonl", "cli.log",
+    "last_check.timestamp", "models_cache.json", ".sandbox_migration",
 })
-_EPHEMERAL_VENDOR_SUFFIXES = (".lock", ".db", ".db-shm", ".db-wal")
+_EPHEMERAL_VENDOR_SUFFIXES = (
+    ".lock", ".db", ".db-shm", ".db-wal",
+    ".sqlite", ".sqlite-shm", ".sqlite-wal", ".sqlite3",
+)
 
 
 def _mount_vendor_isolated(host_path: Path, target: Path, wrapped: list[str]) -> None:
