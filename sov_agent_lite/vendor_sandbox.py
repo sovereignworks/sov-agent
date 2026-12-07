@@ -110,6 +110,8 @@ def _sandbox_argv(argv, client, resources, run_cwd, prompt_file, *, writable_cwd
     }
     if client == "agy":
         sandbox_env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "1"
+    if client == "muse":
+        sandbox_env["MUSE_NO_AUTO_UPDATE"] = "1"
     # Create .local explicitly so intermediate directories are also private.
     for rel in (".config", ".local", ".local/share", ".local/state", ".cache"):
         directory = throwaway_home / rel
