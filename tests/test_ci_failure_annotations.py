@@ -377,7 +377,7 @@ class TestCiFailureAnnotations(unittest.TestCase):
                         heredoc_delim = hd.group(2)
             if "python3 -W error -m unittest discover -s tests -v 2>&1 | tee /tmp/unittest_full.log" in block_run_lines:
                 unittest_step, unittest_run_lines = block, list(block_run_lines)
-            if 'python3 -W error -m sov_qa.red_green_gate --repo . --base "$BASE_SHA" --json --test-cmd python3 -W error -m unittest discover -s tests -v | tee /tmp/red_green.json' in block_run_lines:
+            if 'python3 -W error -m sov_qa.red_green --repo . --base "$BASE_SHA" --test-cmd python3 -W error -m unittest "${CHANGED_TESTS[@]}" | tee /tmp/red_green.json' in block_run_lines:
                 red_green_step, red_green_run_lines = block, list(block_run_lines)
 
         self.assertIn(
@@ -385,7 +385,7 @@ class TestCiFailureAnnotations(unittest.TestCase):
             active_run_lines,
         )
         self.assertIn(
-            'python3 -W error -m sov_qa.red_green_gate --repo . --base "$BASE_SHA" --json --test-cmd python3 -W error -m unittest discover -s tests -v | tee /tmp/red_green.json',
+            'python3 -W error -m sov_qa.red_green --repo . --base "$BASE_SHA" --test-cmd python3 -W error -m unittest "${CHANGED_TESTS[@]}" | tee /tmp/red_green.json',
             active_run_lines,
         )
         self.assertIsNotNone(unittest_step)
@@ -407,7 +407,7 @@ class TestCiFailureAnnotations(unittest.TestCase):
             ],
         )
         unittest_cmd = "python3 -W error -m unittest discover -s tests -v 2>&1 | tee /tmp/unittest_full.log"
-        red_green_cmd = 'python3 -W error -m sov_qa.red_green_gate --repo . --base "$BASE_SHA" --json --test-cmd python3 -W error -m unittest discover -s tests -v | tee /tmp/red_green.json'
+        red_green_cmd = 'python3 -W error -m sov_qa.red_green --repo . --base "$BASE_SHA" --test-cmd python3 -W error -m unittest "${CHANGED_TESTS[@]}" | tee /tmp/red_green.json'
         for run_lines, cmd in (
             (unittest_run_lines, unittest_cmd),
             (red_green_run_lines, red_green_cmd),
