@@ -6,7 +6,6 @@ import shutil
 import tempfile
 from pathlib import Path
 
-
 # Bind login paths directly; never copy credentials into the throwaway home.
 # Preserve writable session/OAuth storage, including supported alternate paths.
 VENDOR_LOGIN_DIRS = {
@@ -35,6 +34,41 @@ ALLOWED_BASE_ENV_VARS = (
 
 ALLOWED_GUARD_ENV_VARS = frozenset({"GROK_SANDBOX", "OPENCODE_DISABLE_WRITE", "GIT_TERMINAL_PROMPT"})
 
+_EPHEMERAL_VENDOR_SUBDIRS = frozenset({
+    "log", "logs", "tmp", "cache", "sessions", "conversations",
+    "brain", "crashes", "backups", "projects", "plugins", "annotations",
+})
+_EPHEMERAL_VENDOR_FILES = frozenset({
+    "config.toml", "mcp_config.json", "history.jsonl", "cli.log", "last_check.timestamp",
+})
+_EPHEMERAL_VENDOR_SUFFIXES = (".lock", ".db", ".db-shm", ".db-wal")
+
+
+def _mount_vendor_isolated(host_path: Path, target: Path, wrapped: list[str]) -> None:
+    """Mount host vendor auth files read-only inside a fresh ephemeral dir for writable author calls."""
+    if host_path.is_file():
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        wrapped.extend(["--ro-bind", str(host_path), str(target)])
+        return
+    if not host_path.is_dir():
+        return
+    target.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for dirpath, dirnames, filenames in os.walk(host_path, followlinks=False):
+        cur = Path(dirpath)
+        dirnames[:] = [
+            d for d in sorted(dirnames)
+            if d not in _EPHEMERAL_VENDOR_SUBDIRS and not (cur / d).is_symlink()
+        ]
+        for filename in sorted(filenames):
+            if filename in _EPHEMERAL_VENDOR_FILES or filename.endswith(_EPHEMERAL_VENDOR_SUFFIXES):
+                continue
+            src = cur / filename
+            if src.is_symlink() or not src.is_file():
+                continue
+            dst = target / src.relative_to(host_path)
+            dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            wrapped.extend(["--ro-bind", str(src), str(dst)])
+
 
 def _coerce_env(source):
     if not source:
@@ -46,7 +80,9 @@ def _coerce_env(source):
     return coerced
 
 
-def _sandbox_argv(argv, client, resources, run_cwd, prompt_file, *, writable_cwd: bool = False, lane_env=None, extra_env=None, credential_env=None):
+def _sandbox_argv(argv, client, resources, run_cwd, prompt_file, *, writable_cwd: bool = False, lane_env=None, extra_env=None, credential_env=None, ro_bind_paths=(), extra_ro_binds=(), home_ro_binds=()):
+    if writable_cwd and client == "claude":
+        raise PermissionError("claude_writable_workspace_forbidden")
     if "SOV_AGENT_SANDBOX" in os.environ:
         val = os.environ["SOV_AGENT_SANDBOX"]
         if val.strip().lower() not in ("", "bwrap"):
@@ -75,12 +111,17 @@ def _sandbox_argv(argv, client, resources, run_cwd, prompt_file, *, writable_cwd
         os.chmod(directory, 0o700)
     # Isolate IPC and host identity; retain networking for vendor HTTPS APIs.
     wrapped = [bwrap_bin, "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--die-with-parent", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--ro-bind", "/usr", "/usr"]
-    for path in ("/bin", "/lib", "/lib64", "/etc", "/opt"):
+    for path in ("/bin", "/lib", "/lib64", "/etc", "/opt", "/run/systemd/resolve"):
         wrapped.extend(["--ro-bind-try", path, path])
+    if os.path.isdir("/etc/sovworks"):
+        wrapped.extend(["--tmpfs", "/etc/sovworks"])
+    for ro_path in ro_bind_paths or ():
+        wrapped.extend(["--ro-bind-try", str(ro_path), str(ro_path)])
     wrapped.extend(["--bind", home, home])
     base_env = {key: os.environ[key] for key in ALLOWED_BASE_ENV_VARS if key in os.environ}
     base_env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
     base_env["NO_PROXY"] = "127.0.0.1,localhost,::1"
+    base_env["PYTHONDONTWRITEBYTECODE"] = "1"
     subprocess_env = {}
     subprocess_env.update(base_env)
     subprocess_env.update(_coerce_env(credential_env))
@@ -110,6 +151,15 @@ def _sandbox_argv(argv, client, resources, run_cwd, prompt_file, *, writable_cwd
                 raise PermissionError("symlinked_vendor_login_dir_forbidden: vendor_login_symlink_escapes_home")
         if host_path.exists():
             target = throwaway_home / rel
-            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            wrapped.extend(["--bind" if rw else "--ro-bind", str(host_path), str(target)])
+            if writable_cwd:
+                _mount_vendor_isolated(host_path, target, wrapped)
+            else:
+                target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                wrapped.extend(["--bind" if rw else "--ro-bind", str(host_path), str(target)])
+    for src, dst in extra_ro_binds or ():
+        wrapped.extend(["--ro-bind", str(src), str(dst)])
+    for src, rel_dst in home_ro_binds or ():
+        dst = throwaway_home / rel_dst
+        dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        wrapped.extend(["--ro-bind", str(src), str(dst)])
     return (wrapped + ["--"] + argv), subprocess_env

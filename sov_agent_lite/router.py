@@ -16,11 +16,12 @@ from .adapters import kill_process_group, pid_matches, run_local_http_adapter, r
 from .catalog import VALID_REVIEW_TIERS, TOP_TIER_REVIEW_CAPABILITY, is_smoke_only_model
 from .db_backend import open_backend
 from .http_adapters import run_ollama_http_adapter, run_openai_http_adapter
+from .mcp_inject import normalize_agile_mcp_config, normalize_ro_bind_paths, resolve_call_agile_mcp
 from .privacy import PRIVACY_ORDER, contains_sensitive_data, effective_privacy_tier, is_verified_loopback_url, redact_text
 from .quota import QuotaTracker, QuotaWindow
 from .router_lifecycle import RouterLifecycleMixin, _classify_returncode
 from .vendor_adapters import SESSION_ID_RE, VENDOR_SPECS, execute_vendor_lane, validate_session_id
-from .workspaces import create_author_workspace, resolve_deadline_s
+from .workspaces import capture_workspace_changes, create_author_workspace, normalize_workspace_spec, populate_workspace, resolve_deadline_s
 
 
 def _normalize_credential_env(value):
@@ -120,7 +121,7 @@ class LaneSpec:
     def key(self):
         return '/'.join((self.client, self.service, self.model))
 
-def _default_executor(lane, prompt, timeout_s, on_spawn, on_cancel_hook=None, resume_session_id=None, workspace_dir=None, effort=None, writable_workspace=False):
+def _default_executor(lane, prompt, timeout_s, on_spawn, on_cancel_hook=None, resume_session_id=None, workspace_dir=None, effort=None, writable_workspace=False, workspace_mode=None, agile_mcp=None, ro_bind_paths=()):
     cwd = str(workspace_dir) if workspace_dir is not None else None
     if lane.adapter_kind == 'openai-http':
         return run_openai_http_adapter(lane.endpoint_url, lane.model, prompt, timeout_s=timeout_s, allowed_hosts=lane.allowed_hosts, on_cancel_hook=on_cancel_hook)
@@ -132,7 +133,7 @@ def _default_executor(lane, prompt, timeout_s, on_spawn, on_cancel_hook=None, re
     if "--continue" in tokens:
         raise ValueError("blind_continue_forbidden")
     if lane.client in VENDOR_SPECS:
-        return execute_vendor_lane(lane, prompt, timeout_s=timeout_s, resume_session_id=resume_session_id, on_spawn=on_spawn, on_cancel_hook=on_cancel_hook, cwd=cwd, **({'effort': effort} if effort is not None else {}), **({'writable_workspace': True} if writable_workspace else {}))
+        return execute_vendor_lane(lane, prompt, timeout_s=timeout_s, resume_session_id=resume_session_id, on_spawn=on_spawn, on_cancel_hook=on_cancel_hook, cwd=cwd, **({'effort': effort} if effort is not None else {}), **({'writable_workspace': True} if writable_workspace else {}), **({'workspace_mode': workspace_mode} if workspace_mode is not None else {}), **({'agile_mcp': agile_mcp} if agile_mcp is not None else {}), **({'ro_bind_paths': ro_bind_paths} if ro_bind_paths else {}))
     return run_subprocess_adapter(tokens, prompt, timeout_s=timeout_s, on_spawn=on_spawn, cwd=cwd)
 
 def _validate_bounds(wait_s, deadline_s):
@@ -147,7 +148,7 @@ class _NoCapacity(LookupError, RuntimeError):
         self.busy = busy
 
 class RouterStore(RouterLifecycleMixin):
-    def __init__(self, db_path, lanes, *, aliases=None, budget_cap_micros=0, executor=None, max_workers=4, lease_s=120.0, privacy_floor='external_ok', auto_migrate=True, caller_policies=None, in_doubt_release_s: float = 3600.0, preflight_holds: dict[str, str] | None = None, workspace_root: str | Path | None = None):
+    def __init__(self, db_path, lanes, *, aliases=None, budget_cap_micros=0, executor=None, max_workers=4, lease_s=120.0, privacy_floor='external_ok', auto_migrate=True, caller_policies=None, in_doubt_release_s: float = 3600.0, preflight_holds: dict[str, str] | None = None, workspace_root: str | Path | None = None, mirror_root: str | Path | None = None, agile_mcp: dict | None = None, ro_binds: tuple[str, ...] | list[str] | None = None):
         if privacy_floor not in PRIVACY_ORDER or lease_s <= 0:
             raise ValueError('invalid privacy floor or lease')
         if type(budget_cap_micros) is not int or budget_cap_micros < 0:
@@ -156,6 +157,9 @@ class RouterStore(RouterLifecycleMixin):
             raise ValueError('invalid in_doubt_release_s')
         self.in_doubt_release_s = float(in_doubt_release_s)
         self.workspace_root = Path(workspace_root) if workspace_root is not None else None
+        self.mirror_root = Path(mirror_root) if mirror_root is not None else None
+        self.agile_mcp = normalize_agile_mcp_config(agile_mcp)
+        self.ro_bind_paths = normalize_ro_bind_paths(ro_binds)
         self.lanes = list(lanes)
         self._preflight_holds = {str(k): str(v) for k, v in (preflight_holds or {}).items()}
         if len({lane.key for lane in self.lanes}) != len(self.lanes):
@@ -278,7 +282,7 @@ class RouterStore(RouterLifecycleMixin):
             if key == 'capability' and (not value or value != value.strip()):
                 raise ValueError('invalid selector')
         return result
-    def _choose(self, cur, select, tier, exclude_family, now, allowed_lane_key=None, caller=None):
+    def _choose(self, cur, select, tier, exclude_family, now, allowed_lane_key=None, caller=None, writable_workspace=False):
         select = self._normalize_select(select)
         if exclude_family is not None and not isinstance(exclude_family, str):
             raise ValueError('invalid selector')
@@ -309,6 +313,11 @@ class RouterStore(RouterLifecycleMixin):
                 continue
             if allowed_clients is not None and lane.client not in allowed_clients:
                 continue
+            if writable_workspace:
+                if lane.client == 'claude':
+                    continue
+                if lane.allowed_roles and 'author' not in lane.allowed_roles:
+                    continue
             if (tier == 'local_only' and not lane.is_local) or (
                 exclude_family is not None and lane.family.casefold() == exclude_family.casefold()
             ):
@@ -360,7 +369,7 @@ class RouterStore(RouterLifecycleMixin):
         ):
             raise ValueError('invalid_story_id')
 
-    def submit_call(self, caller, prompt, *, select=None, input_tiers=('local_only',), exclude_family=None, idempotency_key=None, wait_s=0.0, timeout_s=60.0, deadline_s=None, resume_session_id: str | None = None, effort=None, writable_workspace: bool = False, target_repo=None, target_branch=None, story_id=None) -> tuple[int, dict]:
+    def submit_call(self, caller, prompt, *, select=None, input_tiers=('local_only',), exclude_family=None, idempotency_key=None, wait_s=0.0, timeout_s=60.0, deadline_s=None, resume_session_id: str | None = None, effort=None, writable_workspace: bool = False, target_repo=None, target_branch=None, story_id=None, workspace_repo=None, workspace_ref=None, workspace_repos=None, workspace_patch=None) -> tuple[int, dict]:
         self._validate_call_binding(target_repo, target_branch, story_id)
         if deadline_s is not None:
             timeout_s = deadline_s
@@ -368,8 +377,17 @@ class RouterStore(RouterLifecycleMixin):
         if type(writable_workspace) is not bool:
             raise ValueError('invalid writable_workspace')
         policy = self.caller_policies.get(caller)
+        workspace_spec = normalize_workspace_spec(
+            workspace_repo=workspace_repo,
+            workspace_ref=workspace_ref,
+            workspace_repos=workspace_repos,
+            workspace_patch=workspace_patch,
+            writable_workspace=writable_workspace,
+        )
         if writable_workspace and not (isinstance(policy, dict) and policy.get('allow_writable_workspace') is True and self.workspace_root is not None):
             raise PermissionError('writable_workspace_forbidden')
+        if workspace_spec is not None and (self.workspace_root is None or self.mirror_root is None):
+            raise PermissionError('workspace_not_configured')
         policy = dict(policy) if isinstance(policy, dict) else None
         if self.caller_policies or self.workspace_root is not None:
             timeout_s = resolve_deadline_s(timeout_s, caller_policy=policy)
@@ -391,6 +409,8 @@ class RouterStore(RouterLifecycleMixin):
             request_fields.append({"effort": effort})
         if writable_workspace:
             request_fields.append({'writable_workspace': True})
+        if workspace_spec is not None:
+            request_fields.append({'workspace_spec': workspace_spec})
         binding = {
             key: value for key, value in (
                 ('target_repo', target_repo), ('target_branch', target_branch), ('story_id', story_id),
@@ -426,7 +446,7 @@ class RouterStore(RouterLifecycleMixin):
                             if session_row is None or session_row['caller'] != caller:
                                 raise PermissionError("session_not_owned")
                             allowed_lane_key = session_row['lane_key']
-                        lane = self._choose(cur, select, tier, exclude_family, now, allowed_lane_key=allowed_lane_key, caller=caller)
+                        lane = self._choose(cur, select, tier, exclude_family, now, allowed_lane_key=allowed_lane_key, caller=caller, writable_workspace=writable_workspace)
                         if not lane.is_local and contains_sensitive_data(prompt):
                             raise PermissionError('sensitive_prompt_external_forbidden')
                         call_id, attempt = uuid.uuid4().hex, uuid.uuid4().hex
@@ -450,14 +470,14 @@ class RouterStore(RouterLifecycleMixin):
                 time.sleep(0.1)
         if fresh:
             try:
-                self.pool.submit(self._execute, call_id, attempt, lane, prompt, timeout_s, resume_session_id, policy, writable_workspace, effort=effort)
+                self.pool.submit(self._execute, call_id, attempt, lane, prompt, timeout_s, resume_session_id, policy, writable_workspace, effort=effort, workspace_spec=workspace_spec)
             except Exception as exc:
                 self._finish(call_id, attempt, {'state': 'failed', 'error': str(exc)})
         if wait_s > 0 and event is not None:
             event.wait(wait_s)
         row = self.get_run(call_id, caller=caller)
         return (202 if row['state'] == 'running' else 200), row
-    def _execute(self, call_id, attempt, lane, prompt, timeout_s, resume_session_id=None, policy=None, writable_workspace=False, effort=None):
+    def _execute(self, call_id, attempt, lane, prompt, timeout_s, resume_session_id=None, policy=None, writable_workspace=False, effort=None, workspace_spec=None):
         def on_spawn(pid, pgid, ticks):
             with self._transaction() as cur:
                 changed = self.backend.execute(cur, "UPDATE runs SET child_pid=?, child_pgid=?, child_start_ticks=? WHERE id=? AND attempt_id=? AND state='running'", (pid, pgid, ticks, call_id, attempt)).rowcount
@@ -475,7 +495,7 @@ class RouterStore(RouterLifecycleMixin):
                     return
             hook()
             raise RuntimeError('attempt_no_longer_running')
-        def invoke(workspace_dir=None):
+        def invoke(workspace_dir=None, workspace_mode=None):
             kwargs = {}
             try:
                 parameters = inspect.signature(self.executor).parameters
@@ -506,8 +526,34 @@ class RouterStore(RouterLifecycleMixin):
                     parameter.kind == inspect.Parameter.VAR_KEYWORD
                     for parameter in parameters.values()
                 )
-                if accepts_writable:
-                    kwargs['writable_workspace'] = writable_workspace
+                if not accepts_writable:
+                    raise RuntimeError('executor_lacks_writable_workspace')
+                kwargs['writable_workspace'] = writable_workspace
+            if workspace_mode is not None:
+                mode_param = parameters.get('workspace_mode')
+                accepts_mode = (
+                    mode_param is not None
+                    and mode_param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+                ) or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values())
+                if accepts_mode:
+                    kwargs['workspace_mode'] = workspace_mode
+            call_mcp = resolve_call_agile_mcp(self.agile_mcp, policy=policy, writable_workspace=writable_workspace, workspace_spec=workspace_spec)
+            if call_mcp is not None:
+                mcp_param = parameters.get('agile_mcp')
+                accepts_mcp = (
+                    mcp_param is not None
+                    and mcp_param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+                ) or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values())
+                if accepts_mcp:
+                    kwargs['agile_mcp'] = call_mcp
+            if self.ro_bind_paths:
+                ro_param = parameters.get('ro_bind_paths')
+                accepts_ro = (
+                    ro_param is not None
+                    and ro_param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+                ) or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values())
+                if accepts_ro:
+                    kwargs['ro_bind_paths'] = self.ro_bind_paths
             if workspace_dir is not None and self._accepts_workspace_dir:
                 kwargs['workspace_dir'] = workspace_dir
             if self.legacy:
@@ -541,11 +587,26 @@ class RouterStore(RouterLifecycleMixin):
             heartbeat.start()
             if self.workspace_root is not None:
                 with create_author_workspace(self.workspace_root, call_id, caller_policy=policy, writable=writable_workspace) as ws_path:
-                    result = invoke(ws_path)
+                    ws_meta = None
+                    ws_mode = None
+                    if workspace_spec is not None:
+                        ws_meta = populate_workspace(ws_path, workspace_spec, mirror_root=self.mirror_root, writable=writable_workspace)
+                        ws_mode = 'writable' if writable_workspace else 'read_only'
+                    elif writable_workspace:
+                        ws_mode = 'writable'
+                    result = invoke(ws_path, workspace_mode=ws_mode)
+                    if not isinstance(result, dict):
+                        result = {'ok': True, 'answer': str(result)}
+                    if writable_workspace and ws_meta and ws_meta.get('base_sha') and result.get('state', 'done' if result.get('ok') else 'failed') == 'done':
+                        captured = capture_workspace_changes(ws_path, base_sha=ws_meta['base_sha'])
+                        result = dict(result)
+                        result['workspace_base_sha'] = captured['base_sha']
+                        result['changed_files'] = captured['changed_files']
+                        result['workspace_patch'] = captured['patch']
             else:
                 result = invoke()
-            if not isinstance(result, dict):
-                result = {'ok': True, 'answer': str(result)}
+                if not isinstance(result, dict):
+                    result = {'ok': True, 'answer': str(result)}
         except Exception as exc:
             result = {'state': 'in_doubt', 'error': str(exc)}
         finally:
@@ -602,6 +663,17 @@ class RouterStore(RouterLifecycleMixin):
             suspected = _parse_suspected_secrets(findings['findings_json'] if findings is not None else None)
             result['suspected_secrets'] = suspected
             result['suspected_secret'] = bool(suspected)
+            ws_art = self.backend.fetchone(
+                cur, 'SELECT base_sha, changed_files_json, patch FROM run_workspace_artifacts WHERE run_id=?', (call_id,)
+            )
+            if ws_art is not None:
+                try:
+                    changed_files = json.loads(ws_art['changed_files_json'] or '[]')
+                except (TypeError, ValueError):
+                    changed_files = []
+                result['workspace_base_sha'] = ws_art['base_sha']
+                result['changed_files'] = changed_files if isinstance(changed_files, list) else []
+                result['workspace_patch'] = ws_art['patch'] or '' 
             lane = next((item for item in self.lanes if item.key == row['lane_key']), None)
             if result.get('family') in (None, '') and lane is not None:
                 result['family'] = lane.family

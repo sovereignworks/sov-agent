@@ -32,13 +32,19 @@ def _load_config(path):
         raise PreflightError('preflight_failed: invalid lanes config')
     validate_preflight_config(raw_lanes, data)
     known_fields = {field.name for field in fields(LaneSpec) if field.init}
-    lanes = [
-        LaneSpec(**{key: value for key, value in item.items()
-                    if key in known_fields})
-        if isinstance(item, dict) else item
-        for item in raw_lanes
-        if not (isinstance(item, dict) and item.get('enabled') is False)
-    ]
+    lanes = []
+    for item in raw_lanes:
+        if isinstance(item, dict) and item.get('enabled') is False:
+            continue
+        if isinstance(item, dict):
+            spec_kwargs = {key: value for key, value in item.items() if key in known_fields}
+            if spec_kwargs.get('client') == 'claude' and not spec_kwargs.get('allowed_roles'):
+                spec_kwargs['allowed_roles'] = ('smoke',) if spec_kwargs.get('review_tier') == 'smoke_only' else ('review', 'council')
+            elif isinstance(spec_kwargs.get('allowed_roles'), list):
+                spec_kwargs['allowed_roles'] = tuple(spec_kwargs['allowed_roles'])
+            lanes.append(LaneSpec(**spec_kwargs))
+        else:
+            lanes.append(item)
     return lanes, dict(data.get('aliases', {})), data
 
 
@@ -63,7 +69,7 @@ def _tokens(raw):
     return tokens
 
 
-def _store(db, config=None, *, loaded=None, workspace_root=None):
+def _store(db, config=None, *, loaded=None, workspace_root=None, mirror_root=None):
     lanes, aliases, data = _load_config(config) if loaded is None else loaded
     kwargs = {}
     effective_root = workspace_root if workspace_root is not None else data.get('workspace_root')
@@ -71,6 +77,11 @@ def _store(db, config=None, *, loaded=None, workspace_root=None):
         if not isinstance(effective_root, str) or not effective_root.strip():
             raise ValueError('invalid workspace_root')
         kwargs['workspace_root'] = effective_root
+    effective_mirror = mirror_root if mirror_root is not None else data.get('mirror_root')
+    if effective_mirror is not None:
+        if not isinstance(effective_mirror, str) or not effective_mirror.strip():
+            raise ValueError('invalid mirror_root')
+        kwargs['mirror_root'] = effective_mirror
     if isinstance(data.get('aliases'), dict):
         kwargs['aliases'] = aliases
     if type(data.get('budget_cap_micros')) is int:
@@ -79,6 +90,12 @@ def _store(db, config=None, *, loaded=None, workspace_root=None):
         kwargs['privacy_floor'] = data['privacy_floor']
     if isinstance(data.get('caller_policies'), dict):
         kwargs['caller_policies'] = data['caller_policies']
+    if data.get('agile_mcp') is not None:
+        kwargs['agile_mcp'] = data['agile_mcp']
+    if data.get('ro_bind_paths') is not None:
+        kwargs['ro_binds'] = data['ro_bind_paths']
+    elif data.get('ro_binds') is not None:
+        kwargs['ro_binds'] = data['ro_binds']
     return RouterStore(db, lanes, **kwargs)
 
 
@@ -108,7 +125,7 @@ def _serve(args, tokens):
     preflight_result = run_preflight(raw_lanes, data, tokens=tokens,
                   tokens_file=args.tokens_file, dsn_file=args.dsn_file,
                   db=getattr(args, '_explicit_db', args.db))
-    store = _store(args.db, loaded=loaded, workspace_root=args.workspace_root)
+    store = _store(args.db, loaded=loaded, workspace_root=args.workspace_root, mirror_root=args.mirror_root)
     store.set_preflight_holds(preflight_result.get("held_lanes", {}))
     server = None
     stop = threading.Event()
@@ -161,7 +178,7 @@ def _execute(args, tokens):
             return 0
         if args.command == 'serve':
             return _serve(args, tokens)
-        store = _store(args.db, args.config, workspace_root=args.workspace_root)
+        store = _store(args.db, args.config, workspace_root=args.workspace_root, mirror_root=args.mirror_root)
         try:
             if args.command == 'doctor':
                 result = run_doctor(store, fix=args.fix)
@@ -195,6 +212,7 @@ def main(argv=None) -> int:
         p.add_argument('--dsn-file')
         p.add_argument('--config', required=command == 'serve')
         p.add_argument('--workspace-root')
+        p.add_argument('--mirror-root')
         if command == 'doctor':
             p.add_argument('--fix', action='store_true')
             p.add_argument('--json', action='store_true')

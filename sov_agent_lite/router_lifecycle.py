@@ -92,6 +92,16 @@ class RouterLifecycleMixin:
                             'ON CONFLICT(run_id) DO UPDATE SET findings_json=excluded.findings_json',
                             (call_id, suspected_json),
                         )
+                    if isinstance(result, dict) and ('workspace_patch' in result or 'changed_files' in result):
+                        ws_base = result.get('workspace_base_sha')
+                        ws_files = json.dumps(list(result.get('changed_files') or []), separators=(',', ':'))
+                        ws_patch = str(result.get('workspace_patch') or '')
+                        self.backend.execute(
+                            cur,
+                            'INSERT INTO run_workspace_artifacts (run_id, base_sha, changed_files_json, patch) VALUES (?, ?, ?, ?) '
+                            'ON CONFLICT(run_id) DO UPDATE SET base_sha=excluded.base_sha, changed_files_json=excluded.changed_files_json, patch=excluded.patch',
+                            (call_id, ws_base, ws_files, ws_patch),
+                        )
                     if state != 'in_doubt':
                         self.backend.execute(cur, f"UPDATE budget SET reserved_micros={self._greatest('0', 'reserved_micros-?')}, spent_micros=spent_micros+? WHERE id=1", (cost, actual))
                     if isinstance(session_value, str) and SESSION_ID_RE.fullmatch(session_value):
