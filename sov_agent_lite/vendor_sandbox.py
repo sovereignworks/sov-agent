@@ -42,6 +42,7 @@ _EPHEMERAL_VENDOR_SUBDIRS = frozenset({
 _EPHEMERAL_VENDOR_FILES = frozenset({
     "config.toml", "mcp_config.json", "history.jsonl", "cli.log",
     "last_check.timestamp", "models_cache.json", ".sandbox_migration",
+    "installation_id",
 })
 _EPHEMERAL_VENDOR_SUFFIXES = (
     ".lock", ".db", ".db-shm", ".db-wal",
