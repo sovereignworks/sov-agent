@@ -7,3 +7,5 @@ tests/test_live_smoke_script_attack.py::LiveSmokeScriptAttackTests.test_require_
 tests/test_live_smoke_script_attack.py::LiveSmokeScriptAttackTests.test_require_family_passes_against_real_server
 # The CI contract pins the sov-qa gate sha; it moves deliberately with each gate bump (Helm 12-04).
 tests/test_ci_evidence_workflow_contract.py::TestCiEvidenceWorkflowContract.test_pins_merged_sov_qa_sha
+# Story 89efd8be exempts IPv6 loopback and unspecified addresses from private_ipv6 redaction, matching IPv4 loopback behavior, and replaces the loopback fixture with a ULA.
+tests/test_18faa443_suspected_secret_flag_and_exact_log_redaction.py::SuspectedSecretFlagAndExactLogRedactionTests.test_detect_suspected_secrets_non_mutating_and_deduplicated
