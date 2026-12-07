@@ -55,7 +55,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
-          python3 -m pip install --no-deps "git+https://github.com/sovereignworks/sov-qa.git@53997594b6e2422ad73c4f13bc85978fbe93685f"
+          python3 -m pip install --no-deps "git+https://github.com/sovereignworks/sov-qa.git@44f7da034fcac1129b67b505f814c9b978601f11"
           git diff --name-only --diff-filter=ACMR -z "$BASE_SHA"...HEAD -- 'tests/*.py' > /tmp/changed_tests.nul
           mapfile -d '' -t CHANGED_TESTS < /tmp/changed_tests.nul
           git diff --name-only --diff-filter=ACMR "$BASE_SHA"...HEAD -- 'sov_agent_lite/*.py' 'scripts/*.py' > /tmp/changed_prod.txt
@@ -63,9 +63,17 @@ jobs:
             echo "production_change_requires_tests" >&2; exit 1
           fi
           if [ "${#CHANGED_TESTS[@]}" -gt 0 ]; then
-            python3 -W error -m sov_qa.test_gate "${CHANGED_TESTS[@]}"
+            for f in "${CHANGED_TESTS[@]}"; do if [ -f "$f" ]; then python3 -W error -m sov_qa.test_gate "$f"; fi; done
             set -o pipefail
-            python3 -W error -m sov_qa.red_green --repo . --base "$BASE_SHA" --test-cmd python3 -W error -m unittest "${CHANGED_TESTS[@]}" | tee /tmp/red_green.json
+            python3 -W error -m sov_qa.red_green_gate --repo . --base "$BASE_SHA" --json --test-cmd python3 -W error -m unittest discover -s tests -v | tee /tmp/red_green.json
+          fi
+          set -a
+          . /tmp/full_suite_counts.env
+          set +a
+          if [ -f /tmp/red_green.json ]; then
+            python3 -W error -m sov_qa.ci_evidence --head-sha "${{ github.event.pull_request.head.sha }}" --tested-main-sha "$BASE_SHA" --integration-result-ref "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}" --full-suite-ran "$FULL_RAN" --full-suite-ok true --full-suite-skipped "$FULL_SKIPPED" --red-green-json /tmp/red_green.json --append-summary "$GITHUB_STEP_SUMMARY"
+          else
+            python3 -W error -m sov_qa.ci_evidence --head-sha "${{ github.event.pull_request.head.sha }}" --tested-main-sha "$BASE_SHA" --integration-result-ref "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}" --full-suite-ran "$FULL_RAN" --full-suite-ok true --full-suite-skipped "$FULL_SKIPPED" --append-summary "$GITHUB_STEP_SUMMARY"
           fi
       - name: Emit failure annotations
         if: failure()
