@@ -36,7 +36,7 @@ def _make_bare_mirror(mirror_root: Path, name: str, files: dict[str, str]) -> Pa
 
 
 class RealWorkspaceExecutionTests(unittest.TestCase):
-    def test_build_vendor_argv_modes_and_policy_controlled_authoring(self):
+    def test_build_vendor_argv_modes_and_claude_author_block(self):
         codex_ro = build_vendor_argv("codex", "gpt-6.2-sol", workspace="/tmp/ws", workspace_mode="read_only")
         self.assertIn("-C", codex_ro)
         self.assertIn("read-only", codex_ro)
@@ -75,7 +75,7 @@ class RealWorkspaceExecutionTests(unittest.TestCase):
         self.assertIn("bypassPermissions", claude_rw)
         self.assertIn("Read,Edit,Write,Glob,Grep,Bash", claude_rw)
 
-    def test_sandbox_supports_claude_writable_isolated(self):
+    def test_sandbox_blocks_claude_writable(self):
         with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
             wrapped, _ = _sandbox_argv(["claude"], "claude", stack, td, None, writable_cwd=True)
             self.assertIn("--bind", wrapped)
