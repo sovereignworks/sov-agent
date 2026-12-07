@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
-import sys
 import time
 import urllib.error
 import urllib.parse
@@ -157,7 +156,7 @@ def format_markdown(results: list[dict], *, workspace_repos: list[str], title: s
         )
     lines.append("")
     for r in results:
-        lines.append(f"---")
+        lines.append("---")
         lines.append(f"## Seat: `{r['family']}` (`{r.get('lane_key') or r['state']}`, call `{r.get('call_id') or '-'}`)")
         lines.append("")
         if r["ok"]:

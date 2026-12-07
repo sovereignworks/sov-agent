@@ -7,12 +7,10 @@ import tempfile
 from contextlib import ExitStack
 from pathlib import Path
 
-from .privacy import is_verified_loopback_url
+from .privacy import is_verified_loopback_url, read_secret_file
 
 ALLOWED_BROKER_MCP_ROLES = frozenset({"factory", "reader"})
-_FORBIDDEN_RO_BIND_SEGMENTS = frozenset({
-    ".ssh", ".gnupg", ".aws", ".codex", ".claude", ".gemini", ".muse", ".grok",
-})
+_FORBIDDEN_RO_BIND_SEGMENTS = frozenset({".ssh", ".gnupg", ".aws", ".codex", ".claude", ".gemini", ".muse", ".grok"})
 _FORBIDDEN_RO_BIND_PREFIXES = ("/etc/sovworks", "/root")
 
 
@@ -60,16 +58,8 @@ def normalize_ro_bind_paths(raw: object) -> tuple[str, ...]:
     return tuple(result)
 
 
-def resolve_call_agile_mcp(
-    agile_mcp: dict | None,
-    *,
-    policy: dict | None = None,
-    writable_workspace: bool = False,
-    workspace_spec: dict | None = None,
-) -> dict | None:
-    if not agile_mcp:
-        return None
-    if not writable_workspace and workspace_spec is None:
+def resolve_call_agile_mcp(agile_mcp: dict | None, *, policy: dict | None = None, writable_workspace: bool = False, workspace_spec: dict | None = None) -> dict | None:
+    if not agile_mcp or (not writable_workspace and workspace_spec is None):
         return None
     pol = policy if isinstance(policy, dict) else {}
     policy_role = pol.get("agile_mcp_role")
@@ -82,12 +72,10 @@ def resolve_call_agile_mcp(
     else:
         role = "reader"
     token_file = agile_mcp["role_tokens"].get(role)
-    if not token_file:
-        return None
-    return {"url": agile_mcp["url"], "token_file": token_file, "role": role}
+    return {"url": agile_mcp["url"], "token_file": token_file, "role": role} if token_file else None
 
 
-def _write_private_text(directory: str, filename: str, text: str) -> str:
+def _write_private(directory: str, filename: str, text: str) -> str:
     path = os.path.join(directory, filename)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
@@ -101,130 +89,34 @@ def _write_private_text(directory: str, filename: str, text: str) -> str:
     return path
 
 
-def _write_private_json(directory: str, filename: str, payload: dict) -> str:
-    return _write_private_text(directory, filename, json.dumps(payload, ensure_ascii=False))
-
-
-def prepare_cli_mcp(
-    client: str,
-    mcp_config: dict | None,
-    resources: ExitStack,
-) -> dict:
-    empty = {
-        "mcp_enabled": False,
-        "mcp_url": None,
-        "mcp_config_path": None,
-        "extra_env": {},
-        "extra_ro_binds": (),
-        "home_ro_binds": (),
-    }
+def prepare_cli_mcp(client: str, mcp_config: dict | None, resources: ExitStack) -> dict:
+    base = {"mcp_enabled": False, "mcp_url": None, "mcp_config_path": None, "extra_env": {}, "extra_ro_binds": (), "home_ro_binds": ()}
     if not mcp_config:
-        return empty
-    from .preflight import check_secret_file
-
+        return base
     url = _clean_path_str(mcp_config.get("url"), "invalid_agile_mcp_url").strip()
     if not is_verified_loopback_url(url):
         raise PermissionError("agile_mcp_requires_loopback_url")
-    token_file = _clean_path_str(mcp_config.get("token_file"), "invalid_agile_mcp_token_path")
-    token = check_secret_file(token_file, "credential", _return_contents=True)
+    token = read_secret_file(_clean_path_str(mcp_config.get("token_file"), "invalid_agile_mcp_token_path"))
     extra_env = {"SOV_AGILE_MCP_TOKEN": token, "SOV_AGILE_URL": url}
+    out = {**base, "mcp_enabled": True, "mcp_url": url, "extra_env": extra_env}
     if client == "codex":
-        return {
-            "mcp_enabled": True,
-            "mcp_url": url,
-            "mcp_config_path": None,
-            "extra_env": extra_env,
-            "extra_ro_binds": (),
-            "home_ro_binds": (),
-        }
+        return out
+    folder = resources.enter_context(tempfile.TemporaryDirectory(prefix="sov-mcp-"))
+    os.chmod(folder, 0o700)
     if client == "claude":
-        folder = resources.enter_context(tempfile.TemporaryDirectory(prefix="sov-mcp-"))
-        os.chmod(folder, 0o700)
-        cfg = {
-            "mcpServers": {
-                "sov-agile": {
-                    "type": "http",
-                    "url": url,
-                    "headers": {"Authorization": "Bearer ${SOV_AGILE_MCP_TOKEN}"},
-                }
-            }
-        }
-        path = _write_private_json(folder, "mcp.json", cfg)
-        return {
-            "mcp_enabled": True,
-            "mcp_url": url,
-            "mcp_config_path": path,
-            "extra_env": extra_env,
-            "extra_ro_binds": ((path, path),),
-            "home_ro_binds": (),
-        }
+        cfg = {"mcpServers": {"sov-agile": {"type": "http", "url": url, "headers": {"Authorization": "Bearer ${SOV_AGILE_MCP_TOKEN}"}}}}
+        path = _write_private(folder, "mcp.json", json.dumps(cfg, ensure_ascii=False))
+        return {**out, "mcp_config_path": path, "extra_ro_binds": ((path, path),)}
     if client == "agy":
-        folder = resources.enter_context(tempfile.TemporaryDirectory(prefix="sov-mcp-"))
-        os.chmod(folder, 0o700)
-        cfg = {
-            "mcpServers": {
-                "sov-agile": {
-                    "disabled": False,
-                    "serverUrl": url,
-                    "headers": {"Authorization": f"Bearer {token}"},
-                }
-            }
-        }
-        path = _write_private_json(folder, "mcp_config.json", cfg)
-        return {
-            "mcp_enabled": True,
-            "mcp_url": url,
-            "mcp_config_path": path,
-            "extra_env": extra_env,
-            "extra_ro_binds": (),
-            "home_ro_binds": ((path, ".gemini/config/mcp_config.json"),),
-        }
+        cfg = {"mcpServers": {"sov-agile": {"disabled": False, "serverUrl": url, "headers": {"Authorization": f"Bearer {token}"}}}}
+        path = _write_private(folder, "mcp_config.json", json.dumps(cfg, ensure_ascii=False))
+        return {**out, "mcp_config_path": path, "home_ro_binds": ((path, ".gemini/config/mcp_config.json"),)}
     if client in ("grok", "grok-build"):
-        folder = resources.enter_context(tempfile.TemporaryDirectory(prefix="sov-mcp-"))
-        os.chmod(folder, 0o700)
-        toml_body = (
-            "[mcp_servers.sov_agile]\n"
-            f"url = {json.dumps(url)}\n"
-            "enabled = true\n\n"
-            "[mcp_servers.sov_agile.headers]\n"
-            f"Authorization = {json.dumps(f'Bearer {token}')}\n"
-        )
-        path = _write_private_text(folder, "config.toml", toml_body)
-        return {
-            "mcp_enabled": True,
-            "mcp_url": url,
-            "mcp_config_path": path,
-            "extra_env": extra_env,
-            "extra_ro_binds": (),
-            "home_ro_binds": ((path, ".grok/config.toml"),),
-        }
+        body = f"[mcp_servers.sov_agile]\nurl = {json.dumps(url)}\nenabled = true\n\n[mcp_servers.sov_agile.headers]\nAuthorization = {json.dumps(f'Bearer {token}')}\n"
+        path = _write_private(folder, "config.toml", body)
+        return {**out, "mcp_config_path": path, "home_ro_binds": ((path, ".grok/config.toml"),)}
     if client == "muse":
-        folder = resources.enter_context(tempfile.TemporaryDirectory(prefix="sov-mcp-"))
-        os.chmod(folder, 0o700)
-        cfg = {
-            "schema_version": 1,
-            "mcpServers": {
-                "sov_agile": {
-                    "type": "streamable-http",
-                    "url": url,
-                    "headers": {"Authorization": "Bearer ${SOV_AGILE_MCP_TOKEN}"},
-                }
-            },
-        }
-        path = _write_private_json(folder, "settings.json", cfg)
-        return {
-            "mcp_enabled": True,
-            "mcp_url": url,
-            "mcp_config_path": path,
-            "extra_env": extra_env,
-            "extra_ro_binds": (),
-            "home_ro_binds": ((path, ".config/muse/settings.json"),),
-        }
-    return {
-        "mcp_enabled": True,
-        "mcp_url": url,
-        "mcp_config_path": None,
-        "extra_env": extra_env,
-        "extra_ro_binds": (),
-        "home_ro_binds": (),
-    }
+        cfg = {"schema_version": 1, "mcpServers": {"sov_agile": {"type": "streamable-http", "url": url, "headers": {"Authorization": "Bearer ${SOV_AGILE_MCP_TOKEN}"}}}}
+        path = _write_private(folder, "settings.json", json.dumps(cfg, ensure_ascii=False))
+        return {**out, "mcp_config_path": path, "home_ro_binds": ((path, ".config/muse/settings.json"),)}
+    return out

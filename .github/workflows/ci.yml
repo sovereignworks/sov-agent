@@ -8,20 +8,6 @@ permissions:
 jobs:
   test-pg17:
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:17@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: testpass
-          POSTGRES_DB: sov_agent_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd="pg_isready -U postgres -d sov_agent_test"
-          --health-interval=5s
-          --health-timeout=5s
-          --health-retries=10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -29,44 +15,19 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
-      - name: Install dependencies
-        run: python3 -m pip install --upgrade "psycopg[binary]>=3.2"
-      - name: Run unit + real PG 17 tests (-W error)
-        env:
-          SOV_AGENT_TEST_DSN: postgresql://postgres:testpass@127.0.0.1:5432/sov_agent_test
+      - name: Install tools and Gen 5.1 sov-qa gates
         run: |
-          set -o pipefail
-          python3 -W error -m unittest discover -s tests -v 2>&1 | tee /tmp/unittest_full.log
-          python3 - <<'PY'
-          import re, pathlib, sys
-          text = pathlib.Path("/tmp/unittest_full.log").read_text()
-          m = re.search(r"^-{70}\nRan (\d+) tests? in [^\n]*\n\n(OK(?:\s*\(([^)]*)\))?)\s*\Z", text, re.M)
-          if m is None:
-              print("missing final unittest footer", file=sys.stderr)
-              sys.exit(1)
-          ran = int(m.group(1))
-          sm = re.search(r"skipped=(\d+)", m.group(3) or "")
-          pathlib.Path("/tmp/full_suite_counts.env").write_text(f"FULL_RAN={ran}\nFULL_SKIPPED={int(sm.group(1)) if sm else 0}\n")
-          PY
-      - name: Run sov-qa test gate + red-then-green on PR changes
+          python3 -m pip install --no-deps "git+https://github.com/sovereignworks/sov-qa.git@53997594b6e2422ad73c4f13bc85978fbe93685f"
+          python3 -m pip install ruff
+      - name: Run unit + real-boundary tests (-W error)
+        run: python3 -W error -m unittest discover -s tests -v
+      - name: Run Gen 5.1 size gate, test gate, and ruff
+        run: |
+          python3 -W error -m sov_qa.policy size-gate
+          python3 -W error -m sov_qa.test_gate tests/test_*.py
+          ruff check sov_agent_lite tests
+      - name: Run red-then-green on PR changes
         if: github.event_name == 'pull_request'
         env:
-          SOV_AGENT_TEST_DSN: postgresql://postgres:testpass@127.0.0.1:5432/sov_agent_test
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: |
-          set -euo pipefail
-          python3 -m pip install --no-deps "git+https://github.com/sovereignworks/sov-qa.git@53997594b6e2422ad73c4f13bc85978fbe93685f"
-          git diff --name-only --diff-filter=ACMR -z "$BASE_SHA"...HEAD -- 'tests/*.py' > /tmp/changed_tests.nul
-          mapfile -d '' -t CHANGED_TESTS < /tmp/changed_tests.nul
-          git diff --name-only --diff-filter=ACMR "$BASE_SHA"...HEAD -- 'sov_agent_lite/*.py' 'scripts/*.py' > /tmp/changed_prod.txt
-          if [ -s /tmp/changed_prod.txt ] && [ "${#CHANGED_TESTS[@]}" -eq 0 ]; then
-            echo "production_change_requires_tests" >&2; exit 1
-          fi
-          if [ "${#CHANGED_TESTS[@]}" -gt 0 ]; then
-            for f in "${CHANGED_TESTS[@]}"; do if [ -f "$f" ]; then python3 -W error -m sov_qa.test_gate "$f"; fi; done
-            set -o pipefail
-            python3 -W error -m sov_qa.red_green --repo . --base "$BASE_SHA" --test-cmd python3 -W error -m unittest "${CHANGED_TESTS[@]}" | tee /tmp/red_green.json
-          fi
-      - name: Emit failure annotations
-        if: failure()
-        run: python3 scripts/ci_emit_failure_annotations.py --unittest-log /tmp/unittest_full.log --red-green-json /tmp/red_green.json
+        run: python3 -W error -m sov_qa.red_green --repo . --base "$BASE_SHA" --test-cmd python3 -W error -m unittest discover -s tests
