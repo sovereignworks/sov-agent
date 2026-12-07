@@ -13,6 +13,7 @@ from pathlib import Path
 
 from .adapters import run_local_http_adapter, run_subprocess_adapter
 from .autopsy import classify_failure
+from .mcp_inject import prepare_cli_mcp
 from .privacy import is_verified_loopback_url, redact_log_text, redact_text
 from .vendor_sandbox import VENDOR_LOGIN_DIRS, _sandbox_argv
 
@@ -40,7 +41,7 @@ def validate_session_id(session_id: str) -> str:
     return session_id
 
 
-def build_vendor_argv(client: str, model: str, *, binary: str = "", resume_session_id: str | None = None, effort: str = "medium", prompt: str | None = None, prompt_file: str | None = None, workspace: str | None = None, timeout_s: float | None = None, workspace_mode: str = "none") -> list[str]:
+def build_vendor_argv(client: str, model: str, *, binary: str = "", resume_session_id: str | None = None, effort: str = "medium", prompt: str | None = None, prompt_file: str | None = None, workspace: str | None = None, timeout_s: float | None = None, workspace_mode: str = "none", mcp_url: str | None = None, mcp_config_path: str | None = None, mcp_enabled: bool = False) -> list[str]:
     name = str(client or "").strip().lower()
     spec = VENDOR_SPECS.get(name)
     if spec is None:
@@ -69,10 +70,15 @@ def build_vendor_argv(client: str, model: str, *, binary: str = "", resume_sessi
             if workspace_mode == "writable"
             else ["--sandbox", "read-only"]
         )
+        mcp_args = (
+            ["-c", f'mcp_servers.sov_agile.url="{mcp_url}"', "-c", 'mcp_servers.sov_agile.bearer_token_env_var="SOV_AGILE_MCP_TOKEN"']
+            if mcp_url
+            else []
+        )
         if resume_session_id:
-            argv = [bin_name, "exec", "resume", "--json", "--skip-git-repo-check"] + ws_args + sandbox_args + effort_args + model_args + [resume_session_id, "-"]
+            argv = [bin_name, "exec", "resume", "--json", "--skip-git-repo-check"] + ws_args + sandbox_args + effort_args + mcp_args + model_args + [resume_session_id, "-"]
         else:
-            argv = [bin_name, "exec", "--json", "--color", "never", "--skip-git-repo-check"] + ws_args + sandbox_args + effort_args + model_args + ["-"]
+            argv = [bin_name, "exec", "--json", "--color", "never", "--skip-git-repo-check"] + ws_args + sandbox_args + effort_args + mcp_args + model_args + ["-"]
     elif name == "agy":
         workspace_value = os.fspath(workspace) if workspace else "."
         if workspace_mode == "writable":
@@ -86,7 +92,10 @@ def build_vendor_argv(client: str, model: str, *, binary: str = "", resume_sessi
         if workspace_mode == "none":
             argv.extend(["--settings", '{"permissions":{"allow":[],"deny":["write_file(*)","command(*)"]}}'])
         elif workspace_mode == "read_only":
-            argv.extend(["--settings", '{"permissions":{"allow":["read_file(*)","list_dir(*)","grep_search(*)","find_by_name(*)","command(*)"],"deny":["write_file(*)","edit_file(*)"]}}'])
+            allow_rules = ["read_file(*)", "list_dir(*)", "grep_search(*)", "find_by_name(*)", "command(*)"]
+            if mcp_enabled:
+                allow_rules.append("mcp(sov-agile/*)")
+            argv.extend(["--settings", json.dumps({"permissions": {"allow": allow_rules, "deny": ["write_file(*)", "edit_file(*)"]}}, separators=(",", ":"))])
     elif name == "muse":
         argv = [bin_name, "exec", "--json"] + model_args
         if prompt_file:
@@ -122,10 +131,16 @@ def build_vendor_argv(client: str, model: str, *, binary: str = "", resume_sessi
             argv = [bin_name, "-p", "--output-format", "json"]
             if workspace:
                 argv.extend(["--add-dir", os.fspath(workspace)])
-            argv.extend(["--permission-mode", "dontAsk", "--allowedTools", "Read,Glob,Grep,Bash"])
+            allowed_tools = "Read,Glob,Grep,Bash,mcp__sov-agile__*" if (mcp_enabled or mcp_config_path) else "Read,Glob,Grep,Bash"
+            argv.extend(["--permission-mode", "dontAsk", "--allowedTools", allowed_tools])
+            if mcp_config_path:
+                argv.extend(["--mcp-config", mcp_config_path, "--strict-mcp-config"])
             argv.extend(model_args)
         else:
-            argv = [bin_name, "-p", "--output-format", "json", "--permission-mode", "plan"] + model_args
+            argv = [bin_name, "-p", "--output-format", "json", "--permission-mode", "plan"]
+            if mcp_config_path:
+                argv.extend(["--mcp-config", mcp_config_path, "--strict-mcp-config"])
+            argv.extend(model_args)
         if resume_session_id:
             argv.extend(["--resume", resume_session_id])
     if any(arg.split("=", 1)[0] in ("--continue", "--last") for arg in argv):
@@ -428,11 +443,11 @@ def _result_returncode(result):
     return None
 
 
-def execute_vendor_lane(*args, effort: str | None = None, writable_workspace: bool = False, workspace_mode: str | None = None, **kwargs):
-    return _execute_vendor_lane_with_effort(effort, *args, writable_workspace=writable_workspace, workspace_mode=workspace_mode, **kwargs)
+def execute_vendor_lane(*args, effort: str | None = None, writable_workspace: bool = False, workspace_mode: str | None = None, agile_mcp: dict | None = None, ro_bind_paths: tuple[str, ...] = (), **kwargs):
+    return _execute_vendor_lane_with_effort(effort, *args, writable_workspace=writable_workspace, workspace_mode=workspace_mode, agile_mcp=agile_mcp, ro_bind_paths=ro_bind_paths, **kwargs)
 
 
-def _execute_vendor_lane_with_effort(effort: str | None, lane, prompt: str, *, timeout_s: float = 60.0, resume_session_id: str | None = None, on_spawn=None, on_cancel_hook=None, cwd=None, writable_workspace: bool = False, workspace_mode: str | None = None) -> dict:
+def _execute_vendor_lane_with_effort(effort: str | None, lane, prompt: str, *, timeout_s: float = 60.0, resume_session_id: str | None = None, on_spawn=None, on_cancel_hook=None, cwd=None, writable_workspace: bool = False, workspace_mode: str | None = None, agile_mcp: dict | None = None, ro_bind_paths: tuple[str, ...] = ()) -> dict:
     client = str(_lane_value(lane, "client", "vendor", "kind", default="") or "").strip().lower()
     model = str(_lane_value(lane, "model", default="") or "")
     binary = str(_lane_value(lane, "binary", "binary_path", default="") or "")
@@ -483,10 +498,27 @@ def _execute_vendor_lane_with_effort(effort: str | None, lane, prompt: str, *, t
                     if fd is not None:
                         os.close(fd)
             effective_mode = workspace_mode if workspace_mode is not None else ("writable" if writable_workspace else "none")
-            if effective_mode == "none":
-                argv = build_vendor_argv(client, model, binary=binary, resume_session_id=resume_session_id, prompt=prompt, prompt_file=prompt_file, workspace=run_cwd, timeout_s=timeout_s, effort=effort or "medium")
-            else:
-                argv = build_vendor_argv(client, model, binary=binary, resume_session_id=resume_session_id, prompt=prompt, prompt_file=prompt_file, workspace=run_cwd, timeout_s=timeout_s, effort=effort or "medium", workspace_mode=effective_mode)
+            mcp_prep = prepare_cli_mcp(client, agile_mcp, resources)
+            if mcp_prep["extra_env"]:
+                lane_env.update(mcp_prep["extra_env"])
+            build_kwargs = {
+                "binary": binary,
+                "resume_session_id": resume_session_id,
+                "prompt": prompt,
+                "prompt_file": prompt_file,
+                "workspace": run_cwd,
+                "timeout_s": timeout_s,
+                "effort": effort or "medium",
+            }
+            if effective_mode != "none":
+                build_kwargs["workspace_mode"] = effective_mode
+            if mcp_prep["mcp_enabled"]:
+                build_kwargs["mcp_enabled"] = True
+                if mcp_prep["mcp_url"]:
+                    build_kwargs["mcp_url"] = mcp_prep["mcp_url"]
+                if mcp_prep["mcp_config_path"]:
+                    build_kwargs["mcp_config_path"] = mcp_prep["mcp_config_path"]
+            argv = build_vendor_argv(client, model, **build_kwargs)
             guard_env = {}
             if effective_mode == "none" and not writable_workspace and client in ("grok", "grok-build"):
                 guard_env["GROK_SANDBOX"] = "read-only"
@@ -496,7 +528,18 @@ def _execute_vendor_lane_with_effort(effort: str | None, lane, prompt: str, *, t
             elif not writable_workspace and client == "opencode":
                 guard_env["OPENCODE_DISABLE_WRITE"] = "1"
                 guard_env["GIT_TERMINAL_PROMPT"] = "0"
-            argv, subprocess_env = _sandbox_argv(argv, client, resources, run_cwd, prompt_file, writable_cwd=writable_workspace, extra_env=guard_env, credential_env=lane_env)
+            sandbox_kwargs = {
+                "writable_cwd": writable_workspace,
+                "extra_env": guard_env,
+                "credential_env": lane_env,
+            }
+            if ro_bind_paths:
+                sandbox_kwargs["ro_bind_paths"] = ro_bind_paths
+            if mcp_prep["extra_ro_binds"]:
+                sandbox_kwargs["extra_ro_binds"] = mcp_prep["extra_ro_binds"]
+            if mcp_prep["home_ro_binds"]:
+                sandbox_kwargs["home_ro_binds"] = mcp_prep["home_ro_binds"]
+            argv, subprocess_env = _sandbox_argv(argv, client, resources, run_cwd, prompt_file, **sandbox_kwargs)
             if client == "agy":
                 stdin_prompt = json.dumps({"event": "user", "message": {"role": "user", "content": [{"type": "text", "text": prompt}]}}, ensure_ascii=False) + "\n"
             elif client in ("codex", "claude", "opencode"):

@@ -16,6 +16,7 @@ from .adapters import kill_process_group, pid_matches, run_local_http_adapter, r
 from .catalog import VALID_REVIEW_TIERS, TOP_TIER_REVIEW_CAPABILITY, is_smoke_only_model
 from .db_backend import open_backend
 from .http_adapters import run_ollama_http_adapter, run_openai_http_adapter
+from .mcp_inject import normalize_agile_mcp_config, normalize_ro_bind_paths, resolve_call_agile_mcp
 from .privacy import PRIVACY_ORDER, contains_sensitive_data, effective_privacy_tier, is_verified_loopback_url, redact_text
 from .quota import QuotaTracker, QuotaWindow
 from .router_lifecycle import RouterLifecycleMixin, _classify_returncode
@@ -120,7 +121,7 @@ class LaneSpec:
     def key(self):
         return '/'.join((self.client, self.service, self.model))
 
-def _default_executor(lane, prompt, timeout_s, on_spawn, on_cancel_hook=None, resume_session_id=None, workspace_dir=None, effort=None, writable_workspace=False, workspace_mode=None):
+def _default_executor(lane, prompt, timeout_s, on_spawn, on_cancel_hook=None, resume_session_id=None, workspace_dir=None, effort=None, writable_workspace=False, workspace_mode=None, agile_mcp=None, ro_bind_paths=()):
     cwd = str(workspace_dir) if workspace_dir is not None else None
     if lane.adapter_kind == 'openai-http':
         return run_openai_http_adapter(lane.endpoint_url, lane.model, prompt, timeout_s=timeout_s, allowed_hosts=lane.allowed_hosts, on_cancel_hook=on_cancel_hook)
@@ -132,7 +133,7 @@ def _default_executor(lane, prompt, timeout_s, on_spawn, on_cancel_hook=None, re
     if "--continue" in tokens:
         raise ValueError("blind_continue_forbidden")
     if lane.client in VENDOR_SPECS:
-        return execute_vendor_lane(lane, prompt, timeout_s=timeout_s, resume_session_id=resume_session_id, on_spawn=on_spawn, on_cancel_hook=on_cancel_hook, cwd=cwd, **({'effort': effort} if effort is not None else {}), **({'writable_workspace': True} if writable_workspace else {}), **({'workspace_mode': workspace_mode} if workspace_mode is not None else {}))
+        return execute_vendor_lane(lane, prompt, timeout_s=timeout_s, resume_session_id=resume_session_id, on_spawn=on_spawn, on_cancel_hook=on_cancel_hook, cwd=cwd, **({'effort': effort} if effort is not None else {}), **({'writable_workspace': True} if writable_workspace else {}), **({'workspace_mode': workspace_mode} if workspace_mode is not None else {}), **({'agile_mcp': agile_mcp} if agile_mcp is not None else {}), **({'ro_bind_paths': ro_bind_paths} if ro_bind_paths else {}))
     return run_subprocess_adapter(tokens, prompt, timeout_s=timeout_s, on_spawn=on_spawn, cwd=cwd)
 
 def _validate_bounds(wait_s, deadline_s):
@@ -147,7 +148,7 @@ class _NoCapacity(LookupError, RuntimeError):
         self.busy = busy
 
 class RouterStore(RouterLifecycleMixin):
-    def __init__(self, db_path, lanes, *, aliases=None, budget_cap_micros=0, executor=None, max_workers=4, lease_s=120.0, privacy_floor='external_ok', auto_migrate=True, caller_policies=None, in_doubt_release_s: float = 3600.0, preflight_holds: dict[str, str] | None = None, workspace_root: str | Path | None = None, mirror_root: str | Path | None = None):
+    def __init__(self, db_path, lanes, *, aliases=None, budget_cap_micros=0, executor=None, max_workers=4, lease_s=120.0, privacy_floor='external_ok', auto_migrate=True, caller_policies=None, in_doubt_release_s: float = 3600.0, preflight_holds: dict[str, str] | None = None, workspace_root: str | Path | None = None, mirror_root: str | Path | None = None, agile_mcp: dict | None = None, ro_binds: tuple[str, ...] | list[str] | None = None):
         if privacy_floor not in PRIVACY_ORDER or lease_s <= 0:
             raise ValueError('invalid privacy floor or lease')
         if type(budget_cap_micros) is not int or budget_cap_micros < 0:
@@ -157,6 +158,8 @@ class RouterStore(RouterLifecycleMixin):
         self.in_doubt_release_s = float(in_doubt_release_s)
         self.workspace_root = Path(workspace_root) if workspace_root is not None else None
         self.mirror_root = Path(mirror_root) if mirror_root is not None else None
+        self.agile_mcp = normalize_agile_mcp_config(agile_mcp)
+        self.ro_bind_paths = normalize_ro_bind_paths(ro_binds)
         self.lanes = list(lanes)
         self._preflight_holds = {str(k): str(v) for k, v in (preflight_holds or {}).items()}
         if len({lane.key for lane in self.lanes}) != len(self.lanes):
@@ -523,8 +526,9 @@ class RouterStore(RouterLifecycleMixin):
                     parameter.kind == inspect.Parameter.VAR_KEYWORD
                     for parameter in parameters.values()
                 )
-                if accepts_writable:
-                    kwargs['writable_workspace'] = writable_workspace
+                if not accepts_writable:
+                    raise RuntimeError('executor_lacks_writable_workspace')
+                kwargs['writable_workspace'] = writable_workspace
             if workspace_mode is not None:
                 mode_param = parameters.get('workspace_mode')
                 accepts_mode = (
@@ -533,6 +537,23 @@ class RouterStore(RouterLifecycleMixin):
                 ) or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values())
                 if accepts_mode:
                     kwargs['workspace_mode'] = workspace_mode
+            call_mcp = resolve_call_agile_mcp(self.agile_mcp, policy=policy, writable_workspace=writable_workspace, workspace_spec=workspace_spec)
+            if call_mcp is not None:
+                mcp_param = parameters.get('agile_mcp')
+                accepts_mcp = (
+                    mcp_param is not None
+                    and mcp_param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+                ) or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values())
+                if accepts_mcp:
+                    kwargs['agile_mcp'] = call_mcp
+            if self.ro_bind_paths:
+                ro_param = parameters.get('ro_bind_paths')
+                accepts_ro = (
+                    ro_param is not None
+                    and ro_param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+                ) or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values())
+                if accepts_ro:
+                    kwargs['ro_bind_paths'] = self.ro_bind_paths
             if workspace_dir is not None and self._accepts_workspace_dir:
                 kwargs['workspace_dir'] = workspace_dir
             if self.legacy:

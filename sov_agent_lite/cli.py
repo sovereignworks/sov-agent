@@ -90,6 +90,12 @@ def _store(db, config=None, *, loaded=None, workspace_root=None, mirror_root=Non
         kwargs['privacy_floor'] = data['privacy_floor']
     if isinstance(data.get('caller_policies'), dict):
         kwargs['caller_policies'] = data['caller_policies']
+    if data.get('agile_mcp') is not None:
+        kwargs['agile_mcp'] = data['agile_mcp']
+    if data.get('ro_bind_paths') is not None:
+        kwargs['ro_binds'] = data['ro_bind_paths']
+    elif data.get('ro_binds') is not None:
+        kwargs['ro_binds'] = data['ro_binds']
     return RouterStore(db, lanes, **kwargs)
 
 
