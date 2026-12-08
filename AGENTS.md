@@ -16,4 +16,5 @@ Stateless multi-family model execution broker, `bwrap` workspace sandbox, lane p
 
 ## Runtime Environment
 - `SOV_MIRROR_REFRESH_CMD` (optional): operator-configured command invoked (with per-mirror lock + 10s debounce) when a requested git ref is missing from the local bare mirror.
+- Caller PO MCP gating: `agile_mcp_role: "po"` requires `"allow_po_mcp": true` in server-side `caller_policies` and restricts lane selection to lanes with `"po"` in `allowed_roles`; `human` and `admin` remain forbidden.
 

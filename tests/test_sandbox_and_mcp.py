@@ -31,7 +31,11 @@ class TestSandboxAndMcp(unittest.TestCase):
         with self.assertRaisesRegex(PermissionError, "agile_mcp_requires_loopback_url"):
             normalize_agile_mcp_config({"url": "https://evil.example/mcp", "role_tokens": {"reader": "/tmp/r"}})
         with self.assertRaisesRegex(PermissionError, "forbidden_agile_mcp_role"):
-            normalize_agile_mcp_config({"url": "http://127.0.0.1:18780/mcp", "role_tokens": {"po": "/tmp/p"}})
+            normalize_agile_mcp_config({"url": "http://127.0.0.1:18780/mcp", "role_tokens": {"human": "/tmp/h"}})
+        with self.assertRaisesRegex(PermissionError, "forbidden_agile_mcp_role"):
+            normalize_agile_mcp_config({"url": "http://127.0.0.1:18780/mcp", "role_tokens": {"admin": "/tmp/a"}})
+        po_norm = normalize_agile_mcp_config({"url": "http://127.0.0.1:18780/mcp", "role_tokens": {"po": "/tmp/p", "reader": "/tmp/r"}})
+        self.assertEqual(po_norm, {"url": "http://127.0.0.1:18780/mcp", "role_tokens": {"po": "/tmp/p", "reader": "/tmp/r"}})
         with self.assertRaisesRegex(PermissionError, "forbidden_ro_bind_path"):
             normalize_ro_bind_paths(["/etc/sovworks/lanes.json"])
         with self.assertRaisesRegex(PermissionError, "forbidden_ro_bind_path"):
@@ -78,12 +82,80 @@ class TestSandboxAndMcp(unittest.TestCase):
                         self.assertEqual(prep["home_ro_binds"][0][1], ".config/muse/settings.json")
 
             resolved = resolve_call_agile_mcp(
-                {"url": "http://127.0.0.1:18780/mcp", "role_tokens": {"factory": "/f", "reader": "/r"}},
+                {"url": "http://127.0.0.1:18780/mcp", "role_tokens": {"po": "/p", "factory": "/f", "reader": "/r"}},
                 policy={"agile_mcp_role": "factory"},
                 writable_workspace=False,
                 workspace_spec={"mode": "multi", "repos": []},
             )
             self.assertEqual(resolved["role"], "reader")
+
+    def test_po_mcp_gating_and_submit_call_lane_selection(self):
+        from sov_agent_lite.router import LaneSpec, RouterStore
+
+        po_cfg = {"url": "http://127.0.0.1:18780/mcp", "role_tokens": {"po": "/p", "factory": "/f", "reader": "/r"}}
+        for bad_flag in (None, False, 1, "true"):
+            pol = {"agile_mcp_role": "po"} if bad_flag is None else {"agile_mcp_role": "po", "allow_po_mcp": bad_flag}
+            with self.assertRaisesRegex(PermissionError, "po_mcp_requires_allow_po_mcp"):
+                resolve_call_agile_mcp(po_cfg, policy=pol, writable_workspace=False, workspace_spec=None)
+
+        po_pol = {"agile_mcp_role": "po", "allow_po_mcp": True}
+        self.assertEqual(resolve_call_agile_mcp(po_cfg, policy=po_pol, writable_workspace=False, workspace_spec=None)["role"], "po")
+        self.assertEqual(resolve_call_agile_mcp(po_cfg, policy=po_pol, writable_workspace=False, workspace_spec={"mode": "single", "repo": "r", "ref": "main"})["role"], "po")
+        self.assertEqual(resolve_call_agile_mcp(po_cfg, policy=po_pol, writable_workspace=True, workspace_spec={"mode": "single", "repo": "r", "ref": "main"})["role"], "po")
+        self.assertEqual(resolve_call_agile_mcp(po_cfg, policy=po_pol, writable_workspace=False, workspace_spec={"mode": "multi", "repos": []})["role"], "reader")
+        self.assertIsNone(resolve_call_agile_mcp({"url": "http://127.0.0.1:18780/mcp", "role_tokens": {"reader": "/r"}}, policy=po_pol, writable_workspace=False, workspace_spec=None))
+        self.assertEqual(resolve_call_agile_mcp({"url": "http://127.0.0.1:18780/mcp", "role_tokens": {"po": "/p", "reader": "/r"}}, policy={}, writable_workspace=True, workspace_spec=None)["role"], "reader")
+
+        # Provider none-mode MCP argv checks (positive and negative).
+        self.assertIn("mcp(sov-agile/*)", " ".join(build_vendor_argv("agy", "gemini-4-neon-high", workspace_mode="none", mcp_enabled=True)))
+        self.assertIn("edit_file(*)", " ".join(build_vendor_argv("agy", "gemini-4-neon-high", workspace_mode="none", mcp_enabled=True)))
+        self.assertNotIn("mcp(sov-agile/*)", " ".join(build_vendor_argv("agy", "gemini-4-neon-high", workspace_mode="none", mcp_enabled=False)))
+        self.assertIn("Edit,Write,NotebookEdit,Bash", " ".join(build_vendor_argv("grok", "grok-4.7", workspace_mode="none", mcp_enabled=True)))
+        self.assertNotIn("--always-approve", " ".join(build_vendor_argv("grok", "grok-4.7", workspace_mode="none", mcp_enabled=False)))
+        self.assertIn("mcp__sov-agile__*", " ".join(build_vendor_argv("claude", "claude-opus-5-5", workspace_mode="none", mcp_enabled=True)))
+        self.assertIn("mcp_servers.sov_agile.url", " ".join(build_vendor_argv("codex", "gpt-6.2-sol", workspace_mode="none", mcp_url="http://127.0.0.1:18780/mcp", mcp_enabled=True)))
+
+        # Fail-fast caller policy validation at RouterStore init.
+        roleless_smoke = LaneSpec(client="grok", service="xai-sub", model="grok-smoke-roleless", family="xai", review_tier="smoke_only")
+        smoke_lane = LaneSpec(client="grok", service="xai-sub", model="grok-smoke", family="xai", review_tier="smoke_only", allowed_roles=("smoke",))
+        po_lane = LaneSpec(client="claude", service="anthropic-sub", model="claude-opus-5-5", family="anthropic", allowed_roles=("review", "council", "po"))
+        with self.assertRaisesRegex(PermissionError, "po_mcp_requires_allow_po_mcp"):
+            RouterStore(":memory:", [po_lane], caller_policies={"bad-po": {"agile_mcp_role": "po"}})
+
+        # submit_call end-to-end: role-less & smoke lanes blocked from po; factory+allow_po_mcp blocked from po writable lane.
+        seen: list[tuple[str, dict | None]] = []
+
+        def fake_exec(lane, prompt, timeout_s, on_spawn, **kw):
+            seen.append((lane.model, kw.get("agile_mcp")))
+            return {"ok": True, "state": "done", "answer": lane.model}
+
+        with tempfile.TemporaryDirectory() as td:
+            store = RouterStore(
+                ":memory:",
+                [roleless_smoke, smoke_lane, po_lane],
+                executor=fake_exec,
+                workspace_root=td,
+                agile_mcp=po_cfg,
+                caller_policies={
+                    "sovworks-author": {"allow_writable_workspace": True, "agile_mcp_role": "factory"},
+                    "misconfig-factory": {"allow_writable_workspace": True, "agile_mcp_role": "factory", "allow_po_mcp": True},
+                    "sovworks-po": {"allow_writable_workspace": True, "agile_mcp_role": "po", "allow_po_mcp": True},
+                },
+            )
+            try:
+                status, row = store.submit_call("sovworks-po", "plan", wait_s=5.0)
+                self.assertEqual((status, row["state"], row["answer"]), (200, "done", "claude-opus-5-5"))
+                self.assertEqual(seen[-1], ("claude-opus-5-5", {"url": "http://127.0.0.1:18780/mcp", "token_file": "/p", "role": "po"}))
+
+                status_w, row_w = store.submit_call("sovworks-po", "specs", writable_workspace=True, wait_s=5.0)
+                self.assertEqual((status_w, row_w["state"], row_w["answer"]), (200, "done", "claude-opus-5-5"))
+
+                with self.assertRaises(LookupError):
+                    store.submit_call("sovworks-author", "code", select={"model": "claude-opus-5-5"}, writable_workspace=True, wait_s=5.0)
+                with self.assertRaises(LookupError):
+                    store.submit_call("misconfig-factory", "code", select={"model": "claude-opus-5-5"}, writable_workspace=True, wait_s=5.0)
+            finally:
+                store.close()
 
     def test_real_bwrap_isolates_vendor_dir_skips_volatile_files_and_hides_etc_sovworks(self):
         if not shutil.which("bwrap"):
