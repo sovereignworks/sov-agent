@@ -110,7 +110,10 @@ def build_vendor_argv(
         if resume_session_id:
             argv.extend(["--conversation", resume_session_id])
         if workspace_mode == "none":
-            argv.extend(["--settings", '{"permissions":{"allow":["search_web(*)","read_url_content(*)"],"deny":["write_file(*)","command(*)"]}}'])
+            allow_rules = ["search_web(*)", "read_url_content(*)"]
+            if mcp_enabled:
+                allow_rules.append("mcp(sov-agile/*)")
+            argv.extend(["--settings", json.dumps({"permissions": {"allow": allow_rules, "deny": ["write_file(*)", "command(*)"]}}, separators=(",", ":"))])
         elif workspace_mode == "read_only":
             allow_rules = ["read_file(*)", "list_dir(*)", "grep_search(*)", "find_by_name(*)", "command(*)", "search_web(*)", "read_url_content(*)"]
             if mcp_enabled:

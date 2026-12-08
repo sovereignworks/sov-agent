@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .privacy import is_verified_loopback_url, read_secret_file
 
-ALLOWED_BROKER_MCP_ROLES = frozenset({"factory", "reader"})
+ALLOWED_BROKER_MCP_ROLES = frozenset({"po", "factory", "reader"})
 _FORBIDDEN_RO_BIND_SEGMENTS = frozenset({".ssh", ".gnupg", ".aws", ".codex", ".claude", ".gemini", ".muse", ".grok"})
 _FORBIDDEN_RO_BIND_PREFIXES = ("/etc/sovworks", "/root")
 
@@ -59,14 +59,20 @@ def normalize_ro_bind_paths(raw: object) -> tuple[str, ...]:
 
 
 def resolve_call_agile_mcp(agile_mcp: dict | None, *, policy: dict | None = None, writable_workspace: bool = False, workspace_spec: dict | None = None) -> dict | None:
-    if not agile_mcp or (not writable_workspace and workspace_spec is None):
+    if not agile_mcp:
         return None
     pol = policy if isinstance(policy, dict) else {}
     policy_role = pol.get("agile_mcp_role")
     if policy_role is not None:
         if not isinstance(policy_role, str) or policy_role not in ALLOWED_BROKER_MCP_ROLES:
             raise PermissionError("forbidden_agile_mcp_role")
+        if policy_role == "po" and pol.get("allow_po_mcp") is not True:
+            raise PermissionError("po_mcp_requires_allow_po_mcp")
+        if not writable_workspace and workspace_spec is None and policy_role != "po":
+            return None
         role = "reader" if (workspace_spec and workspace_spec.get("mode") == "multi") else policy_role
+    elif not writable_workspace and workspace_spec is None:
+        return None
     elif writable_workspace:
         role = "factory" if "factory" in agile_mcp["role_tokens"] else "reader"
     else:

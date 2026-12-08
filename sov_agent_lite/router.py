@@ -190,7 +190,8 @@ class RouterStore:
         for lane in self.lanes:
             if allowed_clients is not None and lane.client not in allowed_clients:
                 continue
-            if writable_workspace and lane.allowed_roles and "author" not in lane.allowed_roles:
+            allowed_writable = ("author", "po") if policy.get("allow_po_mcp") is True else ("author",)
+            if writable_workspace and lane.allowed_roles and not any(r in lane.allowed_roles for r in allowed_writable):
                 continue
             if exclude_family and lane.family.casefold() == exclude_family.casefold():
                 continue
