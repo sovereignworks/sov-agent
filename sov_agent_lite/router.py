@@ -19,6 +19,7 @@ from .mcp_inject import (
     normalize_agile_mcp_config,
     normalize_ro_bind_paths,
     resolve_call_agile_mcp,
+    validate_caller_agile_policy,
 )
 from .privacy import redact_log_text
 from .vendor_adapters import CLIENT_FAMILY, canonical_family, execute_vendor_lane
@@ -114,6 +115,8 @@ class RouterStore:
         self.workspace_root = Path(workspace_root) if workspace_root else None
         self.mirror_root = Path(mirror_root) if mirror_root else None
         self.caller_policies = dict(caller_policies or {})
+        for pol in self.caller_policies.values():
+            validate_caller_agile_policy(pol if isinstance(pol, dict) else None)
         self.agile_mcp = normalize_agile_mcp_config(agile_mcp)
         self.ro_bind_paths = normalize_ro_bind_paths(ro_binds)
         self.aliases = dict(aliases or {})
@@ -182,7 +185,7 @@ class RouterStore:
             raise ValueError("invalid_selector")
         return res
 
-    def _choose_lane(self, select: dict | None, exclude_family: str | None, *, caller: str, writable_workspace: bool) -> LaneSpec:
+    def _choose_lane(self, select: dict | None, exclude_family: str | None, *, caller: str, writable_workspace: bool, po_call: bool = False) -> LaneSpec:
         policy = self.caller_policies.get(caller) or {}
         allowed_clients = policy.get("allowed_clients")
         if allowed_clients is not None and select and select.get("client") and select["client"] not in allowed_clients:
@@ -190,8 +193,9 @@ class RouterStore:
         for lane in self.lanes:
             if allowed_clients is not None and lane.client not in allowed_clients:
                 continue
-            allowed_writable = ("author", "po") if policy.get("allow_po_mcp") is True else ("author",)
-            if writable_workspace and lane.allowed_roles and not any(r in lane.allowed_roles for r in allowed_writable):
+            if po_call and lane.allowed_roles and "po" not in lane.allowed_roles:
+                continue
+            if not po_call and writable_workspace and lane.allowed_roles and "author" not in lane.allowed_roles:
                 continue
             if exclude_family and lane.family.casefold() == exclude_family.casefold():
                 continue
@@ -280,6 +284,13 @@ class RouterStore:
         if workspace_spec is not None and (self.workspace_root is None or self.mirror_root is None):
             raise PermissionError("workspace_not_configured")
         timeout_s = resolve_deadline_s(timeout_s, caller_policy=policy if isinstance(policy, dict) else None)
+        call_agile_mcp = resolve_call_agile_mcp(self.agile_mcp, policy=policy, writable_workspace=writable_workspace, workspace_spec=workspace_spec)
+        po_call = bool(
+            isinstance(policy, dict)
+            and policy.get("agile_mcp_role") == "po"
+            and policy.get("allow_po_mcp") is True
+            and not (workspace_spec and workspace_spec.get("mode") == "multi")
+        )
         resolved_select = self.resolve_select(select)
         req_hash = hashlib.sha256(json.dumps({"p": prompt, "s": resolved_select, "w": writable_workspace, "ws": workspace_spec}, sort_keys=True).encode()).hexdigest()
 
@@ -293,7 +304,7 @@ class RouterStore:
                     row_dict = self._row_to_dict(existing)
                     assert row_dict is not None
                     return 200, row_dict
-            lane = self._choose_lane(resolved_select, exclude_family, caller=caller, writable_workspace=writable_workspace)
+            lane = self._choose_lane(resolved_select, exclude_family, caller=caller, writable_workspace=writable_workspace, po_call=po_call)
             call_id, attempt_id = uuid.uuid4().hex, uuid.uuid4().hex
             self._conn.execute(
                 "INSERT INTO runs (id, caller, idempotency_key, request_hash, lane_key, family, review_tier, state, attempt_id, lease_until, created_at, updated_at, target_repo, target_branch, story_id) VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?)",
@@ -301,7 +312,7 @@ class RouterStore:
             )
             ev = threading.Event()
             self._events[call_id] = ev
-            t = threading.Thread(target=self._run_worker, args=(call_id, lane, prompt, timeout_s, resume_session_id, effort, writable_workspace, workspace_spec, policy), daemon=True)
+            t = threading.Thread(target=self._run_worker, args=(call_id, lane, prompt, timeout_s, resume_session_id, effort, writable_workspace, workspace_spec, policy, call_agile_mcp), daemon=True)
             self._threads.add(t)
             t.start()
 
@@ -311,7 +322,7 @@ class RouterStore:
         assert row is not None
         return (200 if row["state"] != "running" else 202), row
 
-    def _run_worker(self, call_id, lane, prompt, timeout_s, resume_session_id, effort, writable_workspace, workspace_spec, policy) -> None:
+    def _run_worker(self, call_id, lane, prompt, timeout_s, resume_session_id, effort, writable_workspace, workspace_spec, policy, call_agile_mcp) -> None:
         def on_spawn(pid: int, pgid: int, ticks: str | None) -> None:
             with self.lock:
                 self._conn.execute("UPDATE runs SET child_pid=?, child_pgid=?, child_start_ticks=?, updated_at=? WHERE id=?", (pid, pgid, ticks, time.time(), call_id))
@@ -324,7 +335,7 @@ class RouterStore:
             opt = {
                 "resume_session_id": resume_session_id, "workspace_dir": ws_path, "effort": effort,
                 "writable_workspace": writable_workspace, "workspace_mode": ws_mode,
-                "agile_mcp": resolve_call_agile_mcp(self.agile_mcp, policy=policy, writable_workspace=writable_workspace, workspace_spec=workspace_spec),
+                "agile_mcp": call_agile_mcp,
                 "ro_bind_paths": self.ro_bind_paths,
             }
             return self.executor(lane, prompt, timeout_s, on_spawn, **{k: v for k, v in opt.items() if has_kw or k in params})

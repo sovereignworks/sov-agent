@@ -113,7 +113,7 @@ def build_vendor_argv(
             allow_rules = ["search_web(*)", "read_url_content(*)"]
             if mcp_enabled:
                 allow_rules.append("mcp(sov-agile/*)")
-            argv.extend(["--settings", json.dumps({"permissions": {"allow": allow_rules, "deny": ["write_file(*)", "command(*)"]}}, separators=(",", ":"))])
+            argv.extend(["--settings", json.dumps({"permissions": {"allow": allow_rules, "deny": ["write_file(*)", "edit_file(*)", "command(*)"]}}, separators=(",", ":"))])
         elif workspace_mode == "read_only":
             allow_rules = ["read_file(*)", "list_dir(*)", "grep_search(*)", "find_by_name(*)", "command(*)", "search_web(*)", "read_url_content(*)"]
             if mcp_enabled:
@@ -142,6 +142,8 @@ def build_vendor_argv(
             argv.extend(["--permission-mode", "bypassPermissions", "--always-approve"])
         elif workspace_mode == "read_only":
             argv.extend(["--permission-mode", "bypassPermissions", "--always-approve", "--disallowed-tools", "Edit,Write,NotebookEdit"])
+        elif mcp_enabled:
+            argv.extend(["--permission-mode", "bypassPermissions", "--always-approve", "--disallowed-tools", "Edit,Write,NotebookEdit,Bash"])
         if prompt_file:
             argv.extend(["--prompt-file", os.fspath(prompt_file)])
         if resume_session_id:

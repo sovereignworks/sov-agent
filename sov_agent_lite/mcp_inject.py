@@ -58,16 +58,23 @@ def normalize_ro_bind_paths(raw: object) -> tuple[str, ...]:
     return tuple(result)
 
 
-def resolve_call_agile_mcp(agile_mcp: dict | None, *, policy: dict | None = None, writable_workspace: bool = False, workspace_spec: dict | None = None) -> dict | None:
-    if not agile_mcp:
-        return None
+def validate_caller_agile_policy(policy: dict | None) -> str | None:
     pol = policy if isinstance(policy, dict) else {}
     policy_role = pol.get("agile_mcp_role")
+    if policy_role is None:
+        return None
+    if not isinstance(policy_role, str) or policy_role not in ALLOWED_BROKER_MCP_ROLES:
+        raise PermissionError("forbidden_agile_mcp_role")
+    if policy_role == "po" and pol.get("allow_po_mcp") is not True:
+        raise PermissionError("po_mcp_requires_allow_po_mcp")
+    return policy_role
+
+
+def resolve_call_agile_mcp(agile_mcp: dict | None, *, policy: dict | None = None, writable_workspace: bool = False, workspace_spec: dict | None = None) -> dict | None:
+    policy_role = validate_caller_agile_policy(policy)
+    if not agile_mcp:
+        return None
     if policy_role is not None:
-        if not isinstance(policy_role, str) or policy_role not in ALLOWED_BROKER_MCP_ROLES:
-            raise PermissionError("forbidden_agile_mcp_role")
-        if policy_role == "po" and pol.get("allow_po_mcp") is not True:
-            raise PermissionError("po_mcp_requires_allow_po_mcp")
         if not writable_workspace and workspace_spec is None and policy_role != "po":
             return None
         role = "reader" if (workspace_spec and workspace_spec.get("mode") == "multi") else policy_role
