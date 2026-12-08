@@ -82,8 +82,8 @@ def create_server(
     class Handler(BaseHTTPRequestHandler):
         timeout = 5.0
 
-        def log_message(self, fmt, *args) -> None:
-            pass
+        def log_message(self, format: str, *args: object) -> None:
+            _ = (format, args)
 
         def _caller(self) -> str:
             headers = self.headers.get_all("Authorization", [])

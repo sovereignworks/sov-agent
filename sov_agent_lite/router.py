@@ -289,7 +289,9 @@ class RouterStore:
                 if existing is not None:
                     if existing["request_hash"] != req_hash:
                         raise RuntimeError("idempotency_conflict")
-                    return 200, self._row_to_dict(existing)
+                    row_dict = self._row_to_dict(existing)
+                    assert row_dict is not None
+                    return 200, row_dict
             lane = self._choose_lane(resolved_select, exclude_family, caller=caller, writable_workspace=writable_workspace)
             call_id, attempt_id = uuid.uuid4().hex, uuid.uuid4().hex
             self._conn.execute(
@@ -305,7 +307,8 @@ class RouterStore:
         if wait_s > 0:
             ev.wait(timeout=wait_s)
         row = self.get_run(call_id)
-        return (200 if row and row["state"] != "running" else 202), row
+        assert row is not None
+        return (200 if row["state"] != "running" else 202), row
 
     def _run_worker(self, call_id, lane, prompt, timeout_s, resume_session_id, effort, writable_workspace, workspace_spec, policy) -> None:
         def on_spawn(pid: int, pgid: int, ticks: str | None) -> None:
@@ -325,10 +328,15 @@ class RouterStore:
             }
             return self.executor(lane, prompt, timeout_s, on_spawn, **{k: v for k, v in opt.items() if has_kw or k in params})
 
+        result: dict = {"ok": False, "state": "failed", "answer": "", "error": "uninitialized", "session_id": None}
         try:
             if self.workspace_root is not None:
                 with create_author_workspace(self.workspace_root, call_id, caller_policy=policy, writable=writable_workspace) as ws_path:
-                    ws_meta = populate_workspace(ws_path, workspace_spec, mirror_root=self.mirror_root, writable=writable_workspace) if workspace_spec is not None else None
+                    ws_meta = None
+                    if workspace_spec is not None:
+                        if self.mirror_root is None:
+                            raise RuntimeError("mirror_root_not_configured")
+                        ws_meta = populate_workspace(ws_path, workspace_spec, mirror_root=self.mirror_root, writable=writable_workspace)
                     ws_mode = ("writable" if writable_workspace else "read_only") if (workspace_spec is not None or writable_workspace) else None
                     result = invoke(ws_path, ws_mode)
                     if not isinstance(result, dict):

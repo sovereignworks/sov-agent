@@ -4,10 +4,12 @@ import hashlib
 import math
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
 import tempfile
+from collections.abc import Callable
 from numbers import Real
 from pathlib import Path
 
@@ -183,7 +185,21 @@ def _git_env_with_safe_dir(gitconfig_path: Path) -> dict[str, str]:
     }
 
 
-def _clone_repo_into(mirror_path: Path, dest: Path, *, ref: str | None, env: dict[str, str]) -> str:
+def _default_mirror_refresh() -> None:
+    cmd_str = os.environ.get("SOV_MIRROR_REFRESH_CMD", "").strip()
+    if not cmd_str:
+        return
+    subprocess.run(shlex.split(cmd_str), check=False, capture_output=True, text=True, timeout=60)
+
+
+def _clone_repo_into(
+    mirror_path: Path,
+    dest: Path,
+    *,
+    ref: str | None,
+    env: dict[str, str],
+    refresh_fn: Callable[[], None] | None = None,
+) -> str:
     _run_git(["clone", "--no-hardlinks", "--no-checkout", str(mirror_path), str(dest)], env=env)
     checkout_target = ref
     if checkout_target is None:
@@ -207,7 +223,12 @@ def _clone_repo_into(mirror_path: Path, dest: Path, *, ref: str | None, env: dic
             except RuntimeError:
                 continue
         if not checked:
-            _run_git(["fetch", "--no-tags", "origin", checkout_target], cwd=dest, env=env)
+            try:
+                _run_git(["fetch", "--no-tags", "origin", checkout_target], cwd=dest, env=env)
+            except RuntimeError:
+                refresher = _default_mirror_refresh if refresh_fn is None else refresh_fn
+                refresher()
+                _run_git(["fetch", "--no-tags", "origin", checkout_target], cwd=dest, env=env)
             _run_git(["checkout", "--detach", "FETCH_HEAD"], cwd=dest, env=env)
     return _run_git(["rev-parse", "HEAD"], cwd=dest, env=env).strip()
 
@@ -218,6 +239,7 @@ def populate_workspace(
     *,
     mirror_root: Path,
     writable: bool = False,
+    refresh_fn: Callable[[], None] | None = None,
 ) -> dict:
     with tempfile.TemporaryDirectory(prefix="sov-gitcfg-") as cfg_dir:
         env = _git_env_with_safe_dir(Path(cfg_dir) / "gitconfig")
@@ -226,12 +248,12 @@ def populate_workspace(
             for item in spec["repos"]:
                 mirror = _resolve_mirror_path(mirror_root, item["repo"])
                 dest = ws_path / item["name"]
-                sha = _clone_repo_into(mirror, dest, ref=item["ref"], env=env)
+                sha = _clone_repo_into(mirror, dest, ref=item["ref"], env=env, refresh_fn=refresh_fn)
                 repos_meta.append({"repo": item["repo"], "name": item["name"], "sha": sha})
             return {"mode": "multi", "repos": repos_meta, "base_sha": None}
 
         mirror = _resolve_mirror_path(mirror_root, spec["repo"])
-        base_sha = _clone_repo_into(mirror, ws_path, ref=spec["ref"], env=env)
+        base_sha = _clone_repo_into(mirror, ws_path, ref=spec["ref"], env=env, refresh_fn=refresh_fn)
         patch = spec.get("patch")
         if patch:
             _run_git(["apply", "--whitespace=nowarn", "-"], cwd=ws_path, env=env, input_text=patch)

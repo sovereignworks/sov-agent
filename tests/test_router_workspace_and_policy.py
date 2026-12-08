@@ -233,6 +233,60 @@ class TestRouterWorkspaceAndPolicy(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "lane_family_mismatch"):
                 _load_config(str(bad))
 
+    def test_stale_mirror_refreshes_on_missing_ref(self):
+        import os
+        import subprocess
+
+        from sov_agent_lite.workspaces import populate_workspace
+
+        def git(cwd: Path, *args: str) -> str:
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+                "LANG": "C.UTF-8",
+                "GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@local",
+                "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": "t@local",
+            }
+            return subprocess.run(["git", *args], cwd=str(cwd), env=env, check=True, text=True, capture_output=True).stdout.strip()
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            upstream = root / "upstream.git"
+            git(root, "init", "--bare", str(upstream))
+            seed = root / "seed"
+            git(root, "clone", str(upstream), str(seed))
+            git(seed, "checkout", "-b", "main")
+            (seed / "f.py").write_text("X = 1\n", encoding="utf-8")
+            git(seed, "add", "-A")
+            git(seed, "commit", "-m", "init")
+            git(seed, "push", "-u", "origin", "main")
+
+            mirror_root = root / "mirrors"
+            mirror_root.mkdir()
+            mirror = mirror_root / "app-sync.git"
+            git(root, "clone", "--bare", str(upstream), str(mirror))
+
+            # Push a brand-new branch+commit to upstream AFTER mirror was cloned
+            git(seed, "checkout", "-b", "story/fresh1")
+            (seed / "f.py").write_text("X = 2\n", encoding="utf-8")
+            git(seed, "add", "-A")
+            git(seed, "commit", "-m", "fresh")
+            fresh_sha = git(seed, "rev-parse", "HEAD")
+            git(seed, "push", "origin", "HEAD:refs/heads/story/fresh1")
+
+            refreshed = {"count": 0}
+
+            def do_refresh() -> None:
+                refreshed["count"] += 1
+                git(mirror, "fetch", "--prune", "origin", "+refs/heads/*:refs/heads/*")
+
+            ws = root / "ws"
+            ws.mkdir()
+            spec = {"mode": "single", "repo": "app-sync", "ref": fresh_sha, "patch": None}
+            meta = populate_workspace(ws, spec, mirror_root=mirror_root, writable=False, refresh_fn=do_refresh)
+            self.assertEqual(refreshed["count"], 1)
+            self.assertEqual(meta["base_sha"], fresh_sha)
+            self.assertEqual((ws / "f.py").read_text(encoding="utf-8"), "X = 2\n")
+
 
 if __name__ == "__main__":
     unittest.main()
