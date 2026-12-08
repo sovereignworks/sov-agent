@@ -105,6 +105,7 @@ def _sandbox_argv(argv, client, resources, run_cwd, prompt_file, *, writable_cwd
         "XDG_DATA_HOME": f"{home}/.local/share",
         "XDG_STATE_HOME": f"{home}/.local/state",
         "XDG_CACHE_HOME": f"{home}/.cache",
+        "RUFF_CACHE_DIR": "/tmp/ruff-cache",
     }
     if client == "agy":
         sandbox_env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "1"
