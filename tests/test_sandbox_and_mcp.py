@@ -116,12 +116,13 @@ class TestSandboxAndMcp(unittest.TestCase):
         self.assertIn("mcp_servers.sov_agile.url", " ".join(build_vendor_argv("codex", "gpt-6.2-sol", workspace_mode="none", mcp_url="http://127.0.0.1:18780/mcp", mcp_enabled=True)))
 
         # Fail-fast caller policy validation at RouterStore init.
+        roleless_smoke = LaneSpec(client="grok", service="xai-sub", model="grok-smoke-roleless", family="xai", review_tier="smoke_only")
         smoke_lane = LaneSpec(client="grok", service="xai-sub", model="grok-smoke", family="xai", review_tier="smoke_only", allowed_roles=("smoke",))
         po_lane = LaneSpec(client="claude", service="anthropic-sub", model="claude-opus-5-5", family="anthropic", allowed_roles=("review", "council", "po"))
         with self.assertRaisesRegex(PermissionError, "po_mcp_requires_allow_po_mcp"):
             RouterStore(":memory:", [po_lane], caller_policies={"bad-po": {"agile_mcp_role": "po"}})
 
-        # submit_call end-to-end: smoke lane blocked from po; factory+allow_po_mcp blocked from po writable lane.
+        # submit_call end-to-end: role-less & smoke lanes blocked from po; factory+allow_po_mcp blocked from po writable lane.
         seen: list[tuple[str, dict | None]] = []
 
         def fake_exec(lane, prompt, timeout_s, on_spawn, **kw):
@@ -131,7 +132,7 @@ class TestSandboxAndMcp(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             store = RouterStore(
                 ":memory:",
-                [smoke_lane, po_lane],
+                [roleless_smoke, smoke_lane, po_lane],
                 executor=fake_exec,
                 workspace_root=td,
                 agile_mcp=po_cfg,

@@ -193,7 +193,7 @@ class RouterStore:
         for lane in self.lanes:
             if allowed_clients is not None and lane.client not in allowed_clients:
                 continue
-            if po_call and lane.allowed_roles and "po" not in lane.allowed_roles:
+            if po_call and "po" not in lane.allowed_roles:
                 continue
             if not po_call and writable_workspace and lane.allowed_roles and "author" not in lane.allowed_roles:
                 continue
