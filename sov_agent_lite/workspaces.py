@@ -8,7 +8,10 @@ import shlex
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
+import threading
+import time
 from collections.abc import Callable
 from numbers import Real
 from pathlib import Path
@@ -185,11 +188,46 @@ def _git_env_with_safe_dir(gitconfig_path: Path) -> dict[str, str]:
     }
 
 
-def _default_mirror_refresh() -> None:
+_REFRESH_LOCK = threading.Lock()
+_LAST_REFRESH: dict[str, float] = {}
+_REFRESH_COOLDOWN_S = 10.0
+_MISSING_REF_TOKENS = ("not our ref", "couldn't find remote ref", "no such ref", "bad object")
+
+
+def _default_mirror_refresh(mirror_path: Path) -> None:
     cmd_str = os.environ.get("SOV_MIRROR_REFRESH_CMD", "").strip()
     if not cmd_str:
         return
-    subprocess.run(shlex.split(cmd_str), check=False, capture_output=True, text=True, timeout=60)
+    try:
+        proc = subprocess.run(
+            shlex.split(cmd_str),
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()[:300]
+            print(f"[sov-agent] mirror_refresh_failed path={mirror_path} rc={proc.returncode} err={detail}", file=sys.stderr, flush=True)
+    except subprocess.TimeoutExpired:
+        print(f"[sov-agent] mirror_refresh_timeout path={mirror_path}", file=sys.stderr, flush=True)
+
+
+def _refresh_mirror_debounced(
+    mirror_path: Path,
+    refresh_fn: Callable[[Path], None] | None,
+    *,
+    cooldown_s: float = _REFRESH_COOLDOWN_S,
+) -> bool:
+    key = str(mirror_path.resolve())
+    with _REFRESH_LOCK:
+        now = time.monotonic()
+        if cooldown_s > 0 and (now - _LAST_REFRESH.get(key, -1e9)) < cooldown_s:
+            return False
+        refresher = _default_mirror_refresh if refresh_fn is None else refresh_fn
+        refresher(mirror_path)
+        _LAST_REFRESH[key] = time.monotonic()
+        return True
 
 
 def _clone_repo_into(
@@ -198,7 +236,7 @@ def _clone_repo_into(
     *,
     ref: str | None,
     env: dict[str, str],
-    refresh_fn: Callable[[], None] | None = None,
+    refresh_fn: Callable[[Path], None] | None = None,
 ) -> str:
     _run_git(["clone", "--no-hardlinks", "--no-checkout", str(mirror_path), str(dest)], env=env)
     checkout_target = ref
@@ -225,9 +263,11 @@ def _clone_repo_into(
         if not checked:
             try:
                 _run_git(["fetch", "--no-tags", "origin", checkout_target], cwd=dest, env=env)
-            except RuntimeError:
-                refresher = _default_mirror_refresh if refresh_fn is None else refresh_fn
-                refresher()
+            except RuntimeError as exc:
+                low = str(exc).lower()
+                if not any(tok in low for tok in _MISSING_REF_TOKENS):
+                    raise
+                _refresh_mirror_debounced(mirror_path, refresh_fn)
                 _run_git(["fetch", "--no-tags", "origin", checkout_target], cwd=dest, env=env)
             _run_git(["checkout", "--detach", "FETCH_HEAD"], cwd=dest, env=env)
     return _run_git(["rev-parse", "HEAD"], cwd=dest, env=env).strip()
@@ -239,7 +279,7 @@ def populate_workspace(
     *,
     mirror_root: Path,
     writable: bool = False,
-    refresh_fn: Callable[[], None] | None = None,
+    refresh_fn: Callable[[Path], None] | None = None,
 ) -> dict:
     with tempfile.TemporaryDirectory(prefix="sov-gitcfg-") as cfg_dir:
         env = _git_env_with_safe_dir(Path(cfg_dir) / "gitconfig")

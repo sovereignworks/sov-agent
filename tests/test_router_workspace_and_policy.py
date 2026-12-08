@@ -273,10 +273,11 @@ class TestRouterWorkspaceAndPolicy(unittest.TestCase):
             fresh_sha = git(seed, "rev-parse", "HEAD")
             git(seed, "push", "origin", "HEAD:refs/heads/story/fresh1")
 
-            refreshed = {"count": 0}
+            refreshed = {"count": 0, "paths": []}
 
-            def do_refresh() -> None:
+            def do_refresh(mp: Path) -> None:
                 refreshed["count"] += 1
+                refreshed["paths"].append(mp)
                 git(mirror, "fetch", "--prune", "origin", "+refs/heads/*:refs/heads/*")
 
             ws = root / "ws"
@@ -284,8 +285,49 @@ class TestRouterWorkspaceAndPolicy(unittest.TestCase):
             spec = {"mode": "single", "repo": "app-sync", "ref": fresh_sha, "patch": None}
             meta = populate_workspace(ws, spec, mirror_root=mirror_root, writable=False, refresh_fn=do_refresh)
             self.assertEqual(refreshed["count"], 1)
+            self.assertEqual(refreshed["paths"], [mirror])
             self.assertEqual(meta["base_sha"], fresh_sha)
             self.assertEqual((ws / "f.py").read_text(encoding="utf-8"), "X = 2\n")
+
+            # Debounce proof: immediate bogus ref within 10s cooldown does NOT trigger a second refresh!
+            ws2 = root / "ws2"
+            ws2.mkdir()
+            with self.assertRaises(RuntimeError):
+                populate_workspace(
+                    ws2,
+                    {"mode": "single", "repo": "app-sync", "ref": "f" * 40, "patch": None},
+                    mirror_root=mirror_root,
+                    writable=False,
+                    refresh_fn=do_refresh,
+                )
+            self.assertEqual(refreshed["count"], 1)
+
+            # Default env-driven path (SOV_MIRROR_REFRESH_CMD) runs on a fresh mirror path
+            mirror2 = mirror_root / "app-sync2.git"
+            git(root, "clone", "--bare", str(upstream), str(mirror2))
+            git(seed, "checkout", "-b", "story/fresh2")
+            (seed / "f.py").write_text("X = 3\n", encoding="utf-8")
+            git(seed, "add", "-A")
+            git(seed, "commit", "-m", "fresh2")
+            fresh_sha2 = git(seed, "rev-parse", "HEAD")
+            git(seed, "push", "origin", "HEAD:refs/heads/story/fresh2")
+            ws3 = root / "ws3"
+            ws3.mkdir()
+            old_cmd = os.environ.get("SOV_MIRROR_REFRESH_CMD")
+            os.environ["SOV_MIRROR_REFRESH_CMD"] = f"git -C {mirror2} fetch --prune origin +refs/heads/*:refs/heads/*"
+            try:
+                meta3 = populate_workspace(
+                    ws3,
+                    {"mode": "single", "repo": "app-sync2", "ref": fresh_sha2, "patch": None},
+                    mirror_root=mirror_root,
+                    writable=False,
+                )
+            finally:
+                if old_cmd is None:
+                    os.environ.pop("SOV_MIRROR_REFRESH_CMD", None)
+                else:
+                    os.environ["SOV_MIRROR_REFRESH_CMD"] = old_cmd
+            self.assertEqual(meta3["base_sha"], fresh_sha2)
 
 
 if __name__ == "__main__":

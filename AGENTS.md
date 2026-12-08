@@ -13,3 +13,7 @@ Stateless multi-family model execution broker, `bwrap` workspace sandbox, lane p
 | AST test integrity & red-then-green | `python3 -W error -m sov_qa.test_gate` + `sov_qa.red_green` |
 | Staging gate before production deploy | `/usr/local/sbin/sov-deploy --staging` + `/usr/local/sbin/sov-verify-staging` |
 | Policy, attestation, and sandbox tests | `python3 -W error -m unittest discover -s tests -v` |
+
+## Runtime Environment
+- `SOV_MIRROR_REFRESH_CMD` (optional): operator-configured command invoked (with per-mirror lock + 10s debounce) when a requested git ref is missing from the local bare mirror.
+
