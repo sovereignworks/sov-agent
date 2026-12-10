@@ -102,6 +102,39 @@ class _NoCapacity(LookupError, RuntimeError):
     pass
 
 
+_SELECTOR_KEYS = frozenset({"client", "service", "model", "family", "review_tier", "capability"})
+
+
+def _validate_selector_dict(raw: object) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        raise ValueError("invalid_selector")  # noqa: TRY004
+    if set(raw) - _SELECTOR_KEYS:
+        raise ValueError("invalid_selector")
+    if any(not isinstance(k, str) or not isinstance(v, str) or not v.strip() for k, v in raw.items()):
+        raise ValueError("invalid_selector")
+    return {str(k): str(v).strip() for k, v in raw.items()}
+
+
+def _normalize_aliases(raw: dict | None) -> dict[str, tuple[dict[str, str], ...]]:
+    if not raw:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("invalid_alias_config")  # noqa: TRY004
+    normalized: dict[str, tuple[dict[str, str], ...]] = {}
+    for name, spec in raw.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("invalid_alias_config")
+        items = [spec] if isinstance(spec, dict) else list(spec) if isinstance(spec, (list, tuple)) else []
+        if not items:
+            raise ValueError("invalid_alias_config")
+        try:
+            chain = tuple(_validate_selector_dict(item) for item in items)
+        except ValueError as exc:
+            raise ValueError("invalid_alias_config") from exc
+        normalized[name.strip()] = chain
+    return normalized
+
+
 class RouterStore:
     def __init__(
         self, db_path: str | Path, lanes: list[LaneSpec], *, executor=None,
@@ -119,7 +152,7 @@ class RouterStore:
             validate_caller_agile_policy(pol if isinstance(pol, dict) else None)
         self.agile_mcp = normalize_agile_mcp_config(agile_mcp)
         self.ro_bind_paths = normalize_ro_bind_paths(ro_binds)
-        self.aliases = dict(aliases or {})
+        self.aliases = _normalize_aliases(aliases)
         self.lock = threading.RLock()
         self._events: dict[str, threading.Event] = {}
         self._threads: set[threading.Thread] = set()
@@ -179,28 +212,34 @@ class RouterStore:
         if story_id is not None and (not isinstance(story_id, str) or not 1 <= len(story_id) <= 64 or _STORY_RE.fullmatch(story_id) is None):
             raise ValueError("invalid_story_id")
 
-    def resolve_select(self, select: dict | None) -> dict | None:
+    def resolve_select_candidates(self, select: dict | None) -> tuple[dict[str, str], ...]:
         if not select:
-            return None
+            return ({},)
         if not isinstance(select, dict):
             raise ValueError("invalid_selector")  # noqa: TRY004
         res = dict(select)
         alias = res.pop("alias", None)
-        if alias is not None:
-            if alias not in self.aliases:
-                raise ValueError("unknown_alias")
-            res = {**self.aliases[alias], **res}
-        if set(res) - {"client", "service", "model", "family", "review_tier", "capability"}:
-            raise ValueError("invalid_selector")
-        if any(not isinstance(v, str) or not v.strip() for v in res.values()):
-            raise ValueError("invalid_selector")
-        return res
+        overrides = _validate_selector_dict(res)
+        if alias is None:
+            return (overrides,)
+        if not isinstance(alias, str) or alias not in self.aliases:
+            raise ValueError("unknown_alias")
+        return tuple(_validate_selector_dict({**cand, **overrides}) for cand in self.aliases[alias])
 
-    def _choose_lane(self, select: dict | None, exclude_family: str | None, *, caller: str, writable_workspace: bool, po_call: bool = False) -> LaneSpec:
-        policy = self.caller_policies.get(caller) or {}
-        allowed_clients = policy.get("allowed_clients")
-        if allowed_clients is not None and select and select.get("client") and select["client"] not in allowed_clients:
-            raise PermissionError("lane_not_allowed_for_caller")
+    def resolve_select(self, select: dict | None) -> dict | None:
+        if not select:
+            return None
+        return dict(self.resolve_select_candidates(select)[0])
+
+    def _match_lane_for_selector(
+        self,
+        sel: dict[str, str],
+        exclude_family: str | None,
+        *,
+        allowed_clients: list[str] | tuple[str, ...] | None,
+        writable_workspace: bool,
+        po_call: bool,
+    ) -> LaneSpec | None:
         for lane in self.lanes:
             if allowed_clients is not None and lane.client not in allowed_clients:
                 continue
@@ -210,12 +249,29 @@ class RouterStore:
                 continue
             if exclude_family and lane.family.casefold() == exclude_family.casefold():
                 continue
-            if any((v not in lane.capabilities if k == "capability" else getattr(lane, k) != v) for k, v in (select or {}).items()):
+            if any((v not in lane.capabilities if k == "capability" else getattr(lane, k) != v) for k, v in sel.items()):
                 continue
             n = int(self._conn.execute("SELECT count(*) AS n FROM runs WHERE lane_key=? AND state IN ('running', 'cancelling')", (lane.key,)).fetchone()["n"])
             if n >= lane.workers:
                 continue
             return lane
+        return None
+
+    def _choose_lane(self, candidates: tuple[dict[str, str], ...], exclude_family: str | None, *, caller: str, writable_workspace: bool, po_call: bool = False) -> LaneSpec:
+        policy = self.caller_policies.get(caller) or {}
+        allowed_clients = policy.get("allowed_clients")
+        disallowed_count = 0
+        for sel in candidates:
+            if allowed_clients is not None and sel.get("client") and sel["client"] not in allowed_clients:
+                disallowed_count += 1
+                continue
+            matched = self._match_lane_for_selector(
+                sel, exclude_family, allowed_clients=allowed_clients, writable_workspace=writable_workspace, po_call=po_call,
+            )
+            if matched is not None:
+                return matched
+        if disallowed_count == len(candidates) and disallowed_count > 0:
+            raise PermissionError("lane_not_allowed_for_caller")
         raise _NoCapacity("no_capacity")
 
     def _row_to_dict(self, row: sqlite3.Row | None) -> dict | None:
@@ -272,7 +328,12 @@ class RouterStore:
             for lane in self.lanes:
                 n = int(self._conn.execute("SELECT count(*) AS n FROM runs WHERE lane_key=? AND state IN ('running', 'cancelling')", (lane.key,)).fetchone()["n"])
                 snap[lane.key] = {"client": lane.client, "family": lane.family, "model": lane.model, "review_tier": lane.review_tier, "allowed_roles": list(lane.allowed_roles), "workers": lane.workers, "running": n}
-            return {"ok": True, "lanes": snap, "canonical_families": dict(CLIENT_FAMILY)}
+            return {
+                "ok": True,
+                "lanes": snap,
+                "aliases": {name: [dict(c) for c in chain] for name, chain in self.aliases.items()},
+                "canonical_families": dict(CLIENT_FAMILY),
+            }
 
     def submit_call(
         self, caller: str, prompt: str, *, select: dict | None = None, exclude_family: str | None = None,
@@ -306,8 +367,8 @@ class RouterStore:
             and policy.get("allow_po_mcp") is True
             and not (workspace_spec and workspace_spec.get("mode") == "multi")
         )
-        resolved_select = self.resolve_select(select)
-        req_hash = hashlib.sha256(json.dumps({"p": prompt, "s": resolved_select, "w": writable_workspace, "ws": workspace_spec}, sort_keys=True).encode()).hexdigest()
+        resolved_candidates = self.resolve_select_candidates(select)
+        req_hash = hashlib.sha256(json.dumps({"p": prompt, "s": [dict(c) for c in resolved_candidates], "w": writable_workspace, "ws": workspace_spec}, sort_keys=True).encode()).hexdigest()
 
         now = time.time()
         with self.lock:
@@ -319,7 +380,7 @@ class RouterStore:
                     row_dict = self._row_to_dict(existing)
                     assert row_dict is not None
                     return 200, row_dict
-            lane = self._choose_lane(resolved_select, exclude_family, caller=caller, writable_workspace=writable_workspace, po_call=po_call)
+            lane = self._choose_lane(resolved_candidates, exclude_family, caller=caller, writable_workspace=writable_workspace, po_call=po_call)
             call_id, attempt_id = uuid.uuid4().hex, uuid.uuid4().hex
             is_mem = self.db_path == ":memory:" or "mode=memory" in self.db_path or self.db_path.startswith("file::memory:")
             trace_path = None if is_mem else str(Path(self.db_path).parent / "traces" / f"{call_id}.jsonl")
