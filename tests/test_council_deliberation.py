@@ -21,9 +21,9 @@ from sov_agent_lite.council_deliberation import (
 class TestCouncilDeliberation(unittest.TestCase):
     def test_anonymize_redacts_identities_and_is_input_order_invariant(self) -> None:
         seats_a = [
-            {"family": "openai", "ok": True, "answer": "As GPT-6.2-sol, check codex locks."},
+            {"family": "openai", "ok": True, "answer": "As GPT-6.2-sol from OpenAI, check codex locks."},
             {"family": "anthropic", "ok": True, "answer": "As Claude Opus, check auth."},
-            {"family": "xai", "ok": True, "answer": "I am Grok: check SQL."},
+            {"family": "xai", "ok": True, "answer": "Grok here: check SQL."},
             {"family": "meta", "ok": False, "answer": ""},
         ]
         seats_b = list(reversed(seats_a))
@@ -35,7 +35,7 @@ class TestCouncilDeliberation(unittest.TestCase):
         prompt = build_peer_review_prompt(topic="Security", labeled_responses=labeled1)
         self.assertIn("<BEGIN_CANDIDATE_", prompt)
         self.assertIn("codex locks", prompt)
-        for leaked in ("gpt-6.2-sol", "grok"):
+        for leaked in ("openai", "gpt-6.2-sol", ".2-sol", "grok"):
             self.assertNotIn(leaked, prompt.lower())
 
     def test_parse_peer_ranking_handles_bad_types_nan_and_partial_borda(self) -> None:
