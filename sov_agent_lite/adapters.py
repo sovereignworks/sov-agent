@@ -41,7 +41,13 @@ def kill_process_group(pgid: int | None, grace_s: float = 0.2, expected_ticks: s
         pass
 
 
-def _drain(pipe, buf: bytearray, remaining: list[int], lock: threading.Lock, truncated: list[bool]) -> None:
+_MAX_LINE_BYTES = 2 * 1024 * 1024
+
+
+def _drain(pipe, buf: bytearray, remaining: list[int], lock: threading.Lock, truncated: list[bool], on_line=None) -> None:
+    pending = bytearray()
+    skip_until_nl = False
+    cb = on_line
     try:
         while chunk := pipe.read(8192):
             with lock:
@@ -50,6 +56,35 @@ def _drain(pipe, buf: bytearray, remaining: list[int], lock: threading.Lock, tru
                 size = min(len(chunk), remaining[0])
                 buf.extend(chunk[:size])
                 remaining[0] -= size
+            if cb is None:
+                continue
+            start = 0
+            if skip_until_nl:
+                nl = chunk.find(b"\n")
+                if nl == -1:
+                    continue
+                skip_until_nl = False
+                start = nl + 1
+            search_from = len(pending)
+            pending.extend(chunk[start:])
+            while (nl := pending.find(b"\n", search_from)) != -1:
+                raw_line = bytes(pending[:nl])
+                del pending[: nl + 1]
+                search_from = 0
+                try:
+                    cb(raw_line.decode("utf-8", "replace"))
+                except Exception:  # noqa: BLE001
+                    cb = None
+                    pending.clear()
+                    break
+            if cb is not None and len(pending) > _MAX_LINE_BYTES:
+                pending.clear()
+                skip_until_nl = True
+        if cb is not None and pending and not skip_until_nl:
+            try:
+                cb(bytes(pending).decode("utf-8", "replace"))
+            except Exception:  # noqa: BLE001
+                cb = None
     except (OSError, ValueError):
         pass
     finally:
@@ -82,6 +117,7 @@ def run_subprocess_adapter(
     max_stderr_bytes: int = 256 * 1024,
     cwd: str | None = None,
     on_spawn=None,
+    on_stdout_line=None,
     extra_env: dict[str, str] | None = None,
     exact_env: bool = False,
 ) -> dict:
@@ -115,7 +151,7 @@ def run_subprocess_adapter(
         out_trunc, err_trunc = [False], [False]
         lock = threading.Lock()
         threads = [
-            threading.Thread(target=_drain, args=(proc.stdout, out_buf, [max_stdout_bytes], lock, out_trunc), daemon=True),
+            threading.Thread(target=_drain, args=(proc.stdout, out_buf, [max_stdout_bytes], lock, out_trunc, on_stdout_line), daemon=True),
             threading.Thread(target=_drain, args=(proc.stderr, err_buf, [max_stderr_bytes], lock, err_trunc), daemon=True),
             threading.Thread(target=_feed, args=(proc.stdin, prompt), daemon=True),
         ]
