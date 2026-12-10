@@ -134,6 +134,17 @@ class RouterStore:
             cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(run_workspace_artifacts)")}
             if "patch_sha256" not in cols:
                 self._conn.execute("ALTER TABLE run_workspace_artifacts ADD COLUMN patch_sha256 TEXT")
+            run_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(runs)")}
+            for col, ddl in (
+                ("input_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                ("output_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                ("cache_read_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                ("tool_calls", "INTEGER NOT NULL DEFAULT 0"),
+                ("tool_errors", "INTEGER NOT NULL DEFAULT 0"),
+                ("trace_path", "TEXT"),
+            ):
+                if col not in run_cols:
+                    self._conn.execute(f"ALTER TABLE runs ADD COLUMN {col} {ddl}")
 
     def close(self) -> None:
         with self.lock:
@@ -210,7 +221,11 @@ class RouterStore:
     def _row_to_dict(self, row: sqlite3.Row | None) -> dict | None:
         if row is None:
             return None
-        fields = ("id", "caller", "lane_key", "family", "review_tier", "state", "answer", "error", "session_id", "target_repo", "target_branch", "story_id", "created_at", "updated_at", "finished_at")
+        fields = (
+            "id", "caller", "lane_key", "family", "review_tier", "state", "answer", "error", "session_id",
+            "target_repo", "target_branch", "story_id", "created_at", "updated_at", "finished_at",
+            "input_tokens", "output_tokens", "cache_read_tokens", "tool_calls", "tool_errors", "trace_path",
+        )
         data = {k: row[k] for k in fields}
         art = self._conn.execute("SELECT base_sha, changed_files_json, patch, patch_sha256 FROM run_workspace_artifacts WHERE run_id=?", (row["id"],)).fetchone()
         if art is not None:
@@ -312,7 +327,8 @@ class RouterStore:
             )
             ev = threading.Event()
             self._events[call_id] = ev
-            t = threading.Thread(target=self._run_worker, args=(call_id, lane, prompt, timeout_s, resume_session_id, effort, writable_workspace, workspace_spec, policy, call_agile_mcp), daemon=True)
+            trace_meta = {"call_id": call_id, "caller": caller, "lane_key": lane.key, "story_id": story_id, "target_repo": target_repo, "writable_workspace": writable_workspace}
+            t = threading.Thread(target=self._run_worker, args=(call_id, lane, prompt, timeout_s, resume_session_id, effort, writable_workspace, workspace_spec, policy, call_agile_mcp, trace_meta), daemon=True)
             self._threads.add(t)
             t.start()
 
@@ -322,7 +338,9 @@ class RouterStore:
         assert row is not None
         return (200 if row["state"] != "running" else 202), row
 
-    def _run_worker(self, call_id, lane, prompt, timeout_s, resume_session_id, effort, writable_workspace, workspace_spec, policy, call_agile_mcp) -> None:
+    def _run_worker(self, call_id, lane, prompt, timeout_s, resume_session_id, effort, writable_workspace, workspace_spec, policy, call_agile_mcp, trace_meta) -> None:
+        trace_path = str(Path(self.db_path).parent / "traces" / f"{call_id}.jsonl") if self.db_path != ":memory:" else None
+
         def on_spawn(pid: int, pgid: int, ticks: str | None) -> None:
             with self.lock:
                 self._conn.execute("UPDATE runs SET child_pid=?, child_pgid=?, child_start_ticks=?, updated_at=? WHERE id=?", (pid, pgid, ticks, time.time(), call_id))
@@ -337,6 +355,8 @@ class RouterStore:
                 "writable_workspace": writable_workspace, "workspace_mode": ws_mode,
                 "agile_mcp": call_agile_mcp,
                 "ro_bind_paths": self.ro_bind_paths,
+                "trace_path": trace_path,
+                "trace_meta": trace_meta,
             }
             return self.executor(lane, prompt, timeout_s, on_spawn, **{k: v for k, v in opt.items() if has_kw or k in params})
 
@@ -371,8 +391,12 @@ class RouterStore:
             cur = self._conn.execute("SELECT state FROM runs WHERE id=?", (call_id,)).fetchone()
             if cur is not None and cur["state"] != "cancelled":
                 self._conn.execute(
-                    "UPDATE runs SET state=?, answer=?, error=?, session_id=?, updated_at=?, finished_at=? WHERE id=?",
-                    (state, str(result.get("answer") or ""), redact_log_text(str(result.get("error") or "")), result.get("session_id"), now, now, call_id),
+                    "UPDATE runs SET state=?, answer=?, error=?, session_id=?, input_tokens=?, output_tokens=?, cache_read_tokens=?, tool_calls=?, tool_errors=?, trace_path=?, updated_at=?, finished_at=? WHERE id=?",
+                    (
+                        state, str(result.get("answer") or ""), redact_log_text(str(result.get("error") or "")), result.get("session_id"),
+                        int(result.get("input_tokens") or 0), int(result.get("output_tokens") or 0), int(result.get("cache_read_tokens") or 0),
+                        int(result.get("tool_calls") or 0), int(result.get("tool_errors") or 0), result.get("trace_path"), now, now, call_id,
+                    ),
                 )
                 if "workspace_patch" in result:
                     self._conn.execute(

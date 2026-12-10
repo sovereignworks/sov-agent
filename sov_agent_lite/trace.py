@@ -1,0 +1,237 @@
+"""Bounded, redacted real-time JSONL flight recorder for vendor CLI trajectories."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import threading
+import time
+from pathlib import Path
+
+from .privacy import redact_log_text
+
+MAX_TRACE_BYTES = 512 * 1024
+MAX_TRACE_EVENTS = 500
+MAX_DETAIL_CHARS = 600
+
+
+def _scrub(text: str, extra: tuple[str, ...] = ()) -> str:
+    out = str(text or "")
+    for secret in extra:
+        if secret in out:
+            out = out.replace(secret, "[REDACTED]")
+    return redact_log_text(out)
+
+
+def _compact(value, extra: tuple[str, ...]) -> str:
+    if isinstance(value, str):
+        raw = value
+    else:
+        raw = json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str)
+    return _scrub(raw[:MAX_DETAIL_CHARS], extra)
+
+
+def _pos_int(val) -> int:
+    return val if type(val) is int and val >= 0 else 0
+
+
+class TraceRecorder:
+    """Thread-safe incremental JSONL trajectory writer with redaction and strict size caps."""
+
+    def __init__(
+        self,
+        trace_path: str | Path | None,
+        *,
+        call_id: str,
+        client: str,
+        meta: dict,
+        extra_secrets: tuple[str, ...] = (),
+    ) -> None:
+        self.trace_path = Path(trace_path) if trace_path else None
+        self.client = str(client or "").strip().lower()
+        self.extra = tuple(s for s in extra_secrets if isinstance(s, str) and len(s) >= 6)
+        self._lock = threading.Lock()
+        self._fh = None
+        self._bytes = self._events = self._raw_lines = 0
+        self._t0 = time.monotonic()
+        self.truncated = False
+        self.tool_calls = self.tool_errors = 0
+        self.input_tokens = self.output_tokens = self.cache_read_tokens = 0
+        self._open_file()
+        prompt = str(meta.get("prompt") or "")
+        self._emit({
+            "event": "call.start",
+            "call_id": call_id,
+            "caller": meta.get("caller"),
+            "client": self.client,
+            "lane_key": meta.get("lane_key"),
+            "story_id": meta.get("story_id"),
+            "target_repo": meta.get("target_repo"),
+            "writable_workspace": bool(meta.get("writable_workspace")),
+            "prompt_chars": len(prompt),
+            "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:16],
+        })
+
+    def _open_file(self) -> None:
+        if self.trace_path is None:
+            return
+        try:
+            self.trace_path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(self.trace_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
+            self._fh = os.fdopen(fd, "w", encoding="utf-8")
+        except OSError:
+            self._fh = None
+
+    def _emit(self, record: dict, *, force: bool = False) -> None:
+        if self._fh is None:
+            return
+        if not force and (self._events >= MAX_TRACE_EVENTS or self._bytes >= MAX_TRACE_BYTES):
+            self.truncated = True
+            return
+        body = json.dumps({"ts": round(time.time(), 3), **record}, ensure_ascii=False, separators=(",", ":"))
+        line = _scrub(body, self.extra) + "\n"
+        size = len(line.encode("utf-8"))
+        if not force and self._bytes + size > MAX_TRACE_BYTES:
+            self.truncated = True
+            return
+        try:
+            self._fh.write(line)
+            self._fh.flush()
+            self._bytes += size
+            self._events += 1
+        except OSError:
+            pass
+
+    def _emit_tool_call(self, name: str, detail, call_ref=None) -> None:
+        self.tool_calls += 1
+        self._emit({
+            "event": "tool.call",
+            "name": name,
+            "call_ref": call_ref,
+            "detail": _compact(detail, self.extra),
+        })
+
+    def _emit_tool_result(self, *, is_error: bool, output, call_ref=None, exit_code=None, name: str | None = None) -> None:
+        self.tool_errors += int(is_error)
+        rec = {
+            "event": "tool.result",
+            "call_ref": call_ref,
+            "is_error": is_error,
+            "output_chars": len(str(output or "")),
+            "snippet": _compact(output, self.extra),
+        }
+        if exit_code is not None:
+            rec["exit_code"] = exit_code
+        if name:
+            rec["name"] = name
+        self._emit(rec)
+
+    def _add_usage(self, usage: dict) -> None:
+        inp = _pos_int(usage.get("input_tokens"))
+        out = _pos_int(usage.get("output_tokens"))
+        cache = _pos_int(usage.get("cache_read_input_tokens") or usage.get("cached_input_tokens"))
+        if not (inp or out or cache):
+            return
+        self.input_tokens += inp
+        self.output_tokens += out
+        self.cache_read_tokens += cache
+        self._emit({"event": "usage", "input_tokens": inp, "output_tokens": out, "cache_read_tokens": cache})
+
+    def _record_claude_block(self, blk: dict) -> None:
+        btype = blk.get("type")
+        if btype == "tool_use":
+            self._emit_tool_call(str(blk.get("name") or "tool"), blk.get("input"), blk.get("id"))
+        elif btype == "tool_result":
+            self._emit_tool_result(
+                is_error=bool(blk.get("is_error")),
+                output=blk.get("content"),
+                call_ref=blk.get("tool_use_id"),
+            )
+
+    def _record_claude(self, obj: dict) -> None:
+        kind = obj.get("type")
+        if kind in ("assistant", "user") and isinstance(obj.get("message"), dict):
+            content = obj["message"].get("content")
+            if isinstance(content, list):
+                for blk in content:
+                    if isinstance(blk, dict):
+                        self._record_claude_block(blk)
+        elif kind == "result" and isinstance(obj.get("usage"), dict):
+            self._add_usage(obj["usage"])
+
+    def _record_codex(self, obj: dict) -> None:
+        kind = obj.get("type")
+        item = obj.get("item")
+        if kind == "turn.completed" and isinstance(obj.get("usage"), dict):
+            self._add_usage(obj["usage"])
+            return
+        if not isinstance(item, dict) or item.get("type") not in ("command_execution", "mcp_tool_call", "file_change"):
+            return
+        item_type = str(item.get("type"))
+        if kind == "item.started":
+            detail = item.get("command") or item.get("tool") or item.get("changes") or item
+            self._emit_tool_call(item_type, detail, item.get("id"))
+        elif kind == "item.completed":
+            rc = item.get("exit_code")
+            is_err = bool(item.get("status") == "failed" or (type(rc) is int and rc != 0))
+            out = item.get("aggregated_output") or item.get("result") or ""
+            self._emit_tool_result(is_error=is_err, output=out, call_ref=item.get("id"), exit_code=rc, name=item_type)
+
+    def _record_generic(self, obj: dict) -> None:
+        if isinstance(obj.get("usage"), dict):
+            self._add_usage(obj["usage"])
+        kind = str(obj.get("type") or obj.get("event") or "").lower()
+        if any(tok in kind for tok in ("tool_use", "tool_call", "command_execution", "function_call")):
+            self._emit_tool_call(str(obj.get("name") or obj.get("tool") or kind), obj.get("input") or obj.get("command") or obj)
+        elif "tool_result" in kind:
+            self._emit_tool_result(is_error=bool(obj.get("is_error") or obj.get("error")), output=obj.get("output") or obj.get("result") or "")
+
+    def record_line(self, line: str) -> None:
+        with self._lock:
+            self._raw_lines += 1
+            text = line.strip()
+            if not text.startswith("{"):
+                return
+            try:
+                obj = json.loads(text)
+            except (ValueError, TypeError, RecursionError):
+                return
+            if not isinstance(obj, dict):
+                return
+            if self.client == "claude":
+                self._record_claude(obj)
+            elif self.client == "codex":
+                self._record_codex(obj)
+            else:
+                self._record_generic(obj)
+
+    def finish(self, *, state: str, ok: bool, error: str = "") -> dict:
+        with self._lock:
+            summary = {
+                "input_tokens": self.input_tokens,
+                "output_tokens": self.output_tokens,
+                "cache_read_tokens": self.cache_read_tokens,
+                "tool_calls": self.tool_calls,
+                "tool_errors": self.tool_errors,
+                "trace_path": str(self.trace_path) if self.trace_path else None,
+            }
+            self._emit(
+                {
+                    "event": "call.end",
+                    "state": state,
+                    "ok": ok,
+                    "elapsed_s": round(time.monotonic() - self._t0, 2),
+                    "error": _scrub(error[:400], self.extra),
+                    "raw_lines": self._raw_lines,
+                    "truncated": self.truncated,
+                    **summary,
+                },
+                force=True,
+            )
+            if self._fh is not None:
+                try:
+                    self._fh.close()
+                except OSError:
+                    pass
+                self._fh = None
+            return summary

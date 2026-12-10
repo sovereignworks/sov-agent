@@ -26,11 +26,16 @@ path = "sov_agent_lite.adapters"
 depends_on = ["sov_agent_lite.privacy"]
 
 [[modules]]
+path = "sov_agent_lite.trace"
+depends_on = ["sov_agent_lite.privacy"]
+
+[[modules]]
 path = "sov_agent_lite.vendor_adapters"
 depends_on = [
   "sov_agent_lite.adapters",
   "sov_agent_lite.mcp_inject",
   "sov_agent_lite.privacy",
+  "sov_agent_lite.trace",
   "sov_agent_lite.vendor_sandbox",
 ]
 
