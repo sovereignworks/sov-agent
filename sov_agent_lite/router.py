@@ -178,6 +178,7 @@ class RouterStore:
                 ("tool_calls", "INTEGER NOT NULL DEFAULT 0"),
                 ("tool_errors", "INTEGER NOT NULL DEFAULT 0"),
                 ("trace_path", "TEXT"),
+                ("resolved_alias", "TEXT"),
             ):
                 if col not in run_cols:
                     self._conn.execute(f"ALTER TABLE runs ADD COLUMN {col} {ddl}")
@@ -292,7 +293,7 @@ class RouterStore:
         fields = (
             "id", "caller", "lane_key", "family", "review_tier", "state", "answer", "error", "session_id",
             "target_repo", "target_branch", "story_id", "created_at", "updated_at", "finished_at",
-            "input_tokens", "output_tokens", "cache_read_tokens", "tool_calls", "tool_errors", "trace_path",
+            "input_tokens", "output_tokens", "cache_read_tokens", "tool_calls", "tool_errors", "trace_path", "resolved_alias",
         )
         data = {k: row[k] for k in fields}
         art = self._conn.execute("SELECT base_sha, changed_files_json, patch, patch_sha256 FROM run_workspace_artifacts WHERE run_id=?", (row["id"],)).fetchone()
@@ -308,7 +309,7 @@ class RouterStore:
     def get_run_attestation(self, call_id: str) -> dict | None:
         with self.lock:
             row = self._conn.execute(
-                "SELECT id, caller, state, lane_key, family, review_tier, target_repo, target_branch, story_id, created_at, finished_at FROM runs WHERE id=?",
+                "SELECT id, caller, state, lane_key, family, review_tier, resolved_alias, target_repo, target_branch, story_id, created_at, finished_at FROM runs WHERE id=?",
                 (call_id,),
             ).fetchone()
             if row is None:
@@ -380,6 +381,7 @@ class RouterStore:
             and not (workspace_spec and workspace_spec.get("mode") == "multi")
         )
         resolved_candidates = self.resolve_select_candidates(select)
+        resolved_alias = str(select.get("alias") or "").strip() or None if isinstance(select, dict) and select.get("alias") else None
         hash_select = None if not select else (dict(resolved_candidates[0]) if len(resolved_candidates) == 1 else [dict(c) for c in resolved_candidates])
         req_hash = hashlib.sha256(json.dumps({"p": prompt, "s": hash_select, "w": writable_workspace, "ws": workspace_spec}, sort_keys=True).encode()).hexdigest()
 
@@ -398,12 +400,12 @@ class RouterStore:
             is_mem = self.db_path == ":memory:" or "mode=memory" in self.db_path or self.db_path.startswith("file::memory:")
             trace_path = None if is_mem else str(Path(self.db_path).parent / "traces" / f"{call_id}.jsonl")
             self._conn.execute(
-                "INSERT INTO runs (id, caller, idempotency_key, request_hash, lane_key, family, review_tier, state, attempt_id, lease_until, created_at, updated_at, target_repo, target_branch, story_id, trace_path) VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?)",
-                (call_id, caller, idempotency_key, req_hash, lane.key, lane.family, lane.review_tier, attempt_id, now + timeout_s + 30.0, now, now, target_repo, target_branch, story_id, trace_path),
+                "INSERT INTO runs (id, caller, idempotency_key, request_hash, lane_key, family, review_tier, resolved_alias, state, attempt_id, lease_until, created_at, updated_at, target_repo, target_branch, story_id, trace_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?)",
+                (call_id, caller, idempotency_key, req_hash, lane.key, lane.family, lane.review_tier, resolved_alias, attempt_id, now + timeout_s + 30.0, now, now, target_repo, target_branch, story_id, trace_path),
             )
             ev = threading.Event()
             self._events[call_id] = ev
-            trace_meta = {"call_id": call_id, "caller": caller, "lane_key": lane.key, "story_id": story_id, "target_repo": target_repo, "writable_workspace": writable_workspace}
+            trace_meta = {"call_id": call_id, "caller": caller, "lane_key": lane.key, "resolved_alias": resolved_alias, "story_id": story_id, "target_repo": target_repo, "writable_workspace": writable_workspace}
             t = threading.Thread(target=self._run_worker, args=(call_id, lane, prompt, timeout_s, resume_session_id, effort, writable_workspace, workspace_spec, policy, call_agile_mcp, trace_path, trace_meta), daemon=True)
             self._threads.add(t)
             t.start()
