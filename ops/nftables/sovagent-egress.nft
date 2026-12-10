@@ -1,0 +1,18 @@
+# Dedicated egress filter for uid=sovagent (SovWorks coding/review/oracle bwrap sandboxes).
+# Never flushes host or Tailscale nftables tables; replaces only inet sovagent_egress atomically.
+table inet sovagent_egress
+delete table inet sovagent_egress
+
+table inet sovagent_egress {
+    chain output {
+        type filter hook output priority filter; policy accept;
+        meta skuid != "sovagent" accept
+        oifname "lo" accept
+        ct state established,related accept
+        # Allow live UAT Oracle HTTP probing of sov-apps UAT app ports only (blocks SSH :22 & admin ports).
+        ip daddr 192.168.0.125 tcp dport 8080-8199 accept
+        # Block RFC1918 LAN, Tailscale CGNAT, link-local, and IPv6 ULA/Tailscale/link-local.
+        ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16 } counter reject with icmp type admin-prohibited
+        ip6 daddr { fc00::/7, fe80::/10 } counter reject with icmpv6 type admin-prohibited
+    }
+}
