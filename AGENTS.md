@@ -9,7 +9,7 @@ Stateless multi-family model execution broker, `bwrap` workspace sandbox, lane p
 | Lint & formatting | `ruff check sov_agent_lite tests` |
 | Module import boundaries (leaf modules cannot import `router`/`server`) | `tach check` (`tach.toml`) |
 | Dead-code detection | `vulture sov_agent_lite --min-confidence 80` |
-| Hard LOC caps (`<=2500` src, `<=1500` test, `<=500`/file) | `python3 -W error -m sov_qa.policy size-gate` |
+| Hard LOC caps (`<=3000` src, `<=1500` test, `<=500`/file, authoritative in `sov-program.toml`) | `python3 -W error -m sov_qa.policy size-gate` |
 | AST test integrity & red-then-green | `python3 -W error -m sov_qa.test_gate` + `sov_qa.red_green` |
 | Staging gate before production deploy | `/usr/local/sbin/sov-deploy --staging` + `/usr/local/sbin/sov-verify-staging` |
 | Policy, attestation, and sandbox tests | `python3 -W error -m unittest discover -s tests -v` |
