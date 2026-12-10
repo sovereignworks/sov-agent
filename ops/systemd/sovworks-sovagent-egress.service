@@ -3,6 +3,7 @@ Description=SovWorks sovagent Sandbox Egress Firewall (nftables inet sovagent_eg
 After=network-online.target tailscaled.service nftables.service
 Wants=network-online.target
 PartOf=nftables.service
+ReloadPropagatedFrom=nftables.service
 Before=sovworks-agent.service
 
 [Service]
