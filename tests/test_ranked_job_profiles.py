@@ -1,6 +1,7 @@
 """Unit and adversarial tests for configurable ranked job-profile aliases."""
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 import unittest
@@ -35,6 +36,10 @@ def _sample_aliases() -> dict:
         "restricted_chain": [
             {"client": "claude", "model": "claude-opus-5-5"},
             {"client": "codex", "model": "gpt-6.2-sol"},
+        ],
+        "mixed_chain": [
+            {"client": "claude", "model": "claude-opus-5-5"},
+            {"family": "openai"},
         ],
     }
 
@@ -101,8 +106,14 @@ class TestRankedJobProfiles(unittest.TestCase):
             gate.set()
             store.close()
 
-    def test_caller_allowed_clients_restriction_and_fallback(self) -> None:
+    def test_caller_allowed_clients_restriction_and_http_403_mapping(self) -> None:
+        gate = threading.Event()
+        started = threading.Event()
+
         def ok_exec(lane, prompt, timeout_s, on_spawn, **kw):
+            if prompt == "hold_grok":
+                started.set()
+                gate.wait(timeout=3.0)
             return {"ok": True, "answer": lane.key}
 
         policies = {
@@ -112,22 +123,96 @@ class TestRankedJobProfiles(unittest.TestCase):
         store = RouterStore(
             ":memory:", _sample_lanes(), executor=ok_exec, aliases=_sample_aliases(), caller_policies=policies
         )
+        srv = create_server(store, {"tok_codex": "codex_only", "tok_grok": "grok_only"}, host="127.0.0.1", port=0)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
         try:
+            port = srv.server_address[1]
             # Primary candidate (claude) is disallowed for codex_only -> falls back to permitted #2 (codex)
             code, r1 = store.submit_call("codex_only", "run", select={"alias": "restricted_chain"}, wait_s=2.0)
             self.assertEqual(code, 200)
             self.assertEqual(r1["lane_key"], "codex/openai-sub/gpt-6.2-sol")
 
-            # Every candidate in restricted_chain (claude, codex) is disallowed for grok_only -> 403 PermissionError
-            with self.assertRaises(PermissionError):
-                store.submit_call("grok_only", "run", select={"alias": "restricted_chain"}, wait_s=0.0)
+            # Explicit client-only, mixed client+family, and family-only chains all map to HTTP 403
+            for tok, alias in (("tok_grok", "restricted_chain"), ("tok_grok", "mixed_chain"), ("tok_codex", "review_security")):
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/calls",
+                    data=json.dumps({"prompt": "run", "select": {"alias": alias}}).encode(),
+                    headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req, timeout=5)
+                self.assertEqual(ctx.exception.code, 403)
+                self.assertIn("forbidden", ctx.exception.read().decode())
+
+            # When an allowed lane matches but is full, caller still gets HTTP 503 (not 403)
+            code_hold, _ = store.submit_call("grok_only", "hold_grok", select={"alias": "legacy_single"}, wait_s=0.0)
+            self.assertEqual(code_hold, 202)
+            self.assertTrue(started.wait(timeout=2.0))
+            full_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/v1/calls",
+                data=json.dumps({"prompt": "second", "select": {"alias": "legacy_single"}}).encode(),
+                headers={"Authorization": "Bearer tok_grok", "Content-Type": "application/json"},
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(full_req, timeout=5)
+            self.assertEqual(ctx.exception.code, 503)
+        finally:
+            gate.set()
+            srv.shutdown()
+            srv.server_close()
+            thread.join(timeout=3.0)
+            store.close()
+
+    def test_idempotency_hash_compat_and_ranked_replay_conflict(self) -> None:
+        calls: list[str] = []
+
+        def ok_exec(lane, prompt, timeout_s, on_spawn, **kw):
+            calls.append(prompt)
+            return {"ok": True, "answer": lane.key}
+
+        store = RouterStore(":memory:", _sample_lanes(), executor=ok_exec, aliases=_sample_aliases())
+        try:
+            # Pin legacy req_hash shape for None, plain selector, and single-dict alias
+            _, r_none = store.submit_call("neon", "p0", select=None, idempotency_key="k0", wait_s=2.0)
+            _, r_plain = store.submit_call("neon", "p1", select={"family": "xai"}, idempotency_key="k1", wait_s=2.0)
+            _, r_single = store.submit_call("neon", "p2", select={"alias": "legacy_single"}, idempotency_key="k2", wait_s=2.0)
+            for run, prompt, expected_s in (
+                (r_none, "p0", None),
+                (r_plain, "p1", {"family": "xai"}),
+                (r_single, "p2", {"family": "xai", "model": "grok-4.7"}),
+            ):
+                row = store._conn.execute("SELECT request_hash FROM runs WHERE id=?", (run["id"],)).fetchone()
+                want = hashlib.sha256(json.dumps({"p": prompt, "s": expected_s, "w": False, "ws": None}, sort_keys=True).encode()).hexdigest()
+                self.assertEqual(row["request_hash"], want)
+
+            # Ranked alias idempotency replay returns same run; different prompt raises conflict
+            _, r_rank1 = store.submit_call("neon", "rev", select={"alias": "review_standard"}, idempotency_key="kr", wait_s=2.0)
+            _, r_rank2 = store.submit_call("neon", "rev", select={"alias": "review_standard"}, idempotency_key="kr", wait_s=2.0)
+            self.assertEqual(r_rank1["id"], r_rank2["id"])
+            with self.assertRaises(RuntimeError) as ctx:
+                store.submit_call("neon", "rev_other", select={"alias": "review_standard"}, idempotency_key="kr", wait_s=0.0)
+            self.assertEqual(str(ctx.exception), "idempotency_conflict")
+
+            # Deduplicate identical candidates produced by overrides while preserving order
+            deduped = store.resolve_select_candidates({"alias": "review_security", "model": "claude-opus-5-5"})
+            self.assertEqual(deduped, ({"family": "anthropic", "model": "claude-opus-5-5"},))
         finally:
             store.close()
 
     def test_invalid_alias_config_unknown_alias_400_and_capacity_snapshot(self) -> None:
-        for bad in ({"": {"model": "x"}}, {"empty": []}, {"badkey": [{"secret": "nope"}]}, {"badval": [{"model": "  "}]}):
+        for bad in (
+            [],
+            "",
+            0,
+            {"": {"model": "x"}},
+            {"dup": {"model": "x"}, "dup ": {"model": "y"}},
+            {"empty": []},
+            {"badkey": [{"secret": "nope"}]},
+            {"badval": [{"model": "  "}]},
+        ):
             with self.assertRaises(ValueError):
-                RouterStore(":memory:", _sample_lanes(), aliases=bad)
+                RouterStore(":memory:", _sample_lanes(), aliases=bad)  # type: ignore[arg-type]
 
         lanes = [
             LaneSpec(
@@ -150,16 +235,17 @@ class TestRankedJobProfiles(unittest.TestCase):
             self.assertEqual(len(snap["aliases"]["review_standard"]), 3)
             self.assertEqual(snap["aliases"]["legacy_single"], [{"family": "xai", "model": "grok-4.7"}])
 
-            # Unknown alias returns HTTP 400
-            bad_req = urllib.request.Request(
-                f"http://127.0.0.1:{port}/v1/calls",
-                data=json.dumps({"prompt": "hi", "select": {"alias": "does_not_exist"}}).encode(),
-                headers={"Authorization": "Bearer tok123", "Content-Type": "application/json"},
-            )
-            with self.assertRaises(urllib.error.HTTPError) as ctx:
-                urllib.request.urlopen(bad_req, timeout=5)
-            self.assertEqual(ctx.exception.code, 400)
-            self.assertIn("unknown_alias", ctx.exception.read().decode())
+            # Unknown or non-string alias returns HTTP 400
+            for bad_alias in ("does_not_exist", 123, ["review_standard"]):
+                bad_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/calls",
+                    data=json.dumps({"prompt": "hi", "select": {"alias": bad_alias}}).encode(),
+                    headers={"Authorization": "Bearer tok123", "Content-Type": "application/json"},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(bad_req, timeout=5)
+                self.assertEqual(ctx.exception.code, 400)
+                self.assertIn("unknown_alias", ctx.exception.read().decode())
         finally:
             srv.shutdown()
             srv.server_close()

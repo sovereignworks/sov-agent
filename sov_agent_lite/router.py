@@ -115,14 +115,17 @@ def _validate_selector_dict(raw: object) -> dict[str, str]:
     return {str(k): str(v).strip() for k, v in raw.items()}
 
 
-def _normalize_aliases(raw: dict | None) -> dict[str, tuple[dict[str, str], ...]]:
-    if not raw:
+def _normalize_aliases(raw: object) -> dict[str, tuple[dict[str, str], ...]]:
+    if raw is None:
         return {}
     if not isinstance(raw, dict):
         raise ValueError("invalid_alias_config")  # noqa: TRY004
     normalized: dict[str, tuple[dict[str, str], ...]] = {}
     for name, spec in raw.items():
         if not isinstance(name, str) or not name.strip():
+            raise ValueError("invalid_alias_config")
+        key = name.strip()
+        if key in normalized:
             raise ValueError("invalid_alias_config")
         items = [spec] if isinstance(spec, dict) else list(spec) if isinstance(spec, (list, tuple)) else []
         if not items:
@@ -131,7 +134,7 @@ def _normalize_aliases(raw: dict | None) -> dict[str, tuple[dict[str, str], ...]
             chain = tuple(_validate_selector_dict(item) for item in items)
         except ValueError as exc:
             raise ValueError("invalid_alias_config") from exc
-        normalized[name.strip()] = chain
+        normalized[key] = chain
     return normalized
 
 
@@ -222,55 +225,64 @@ class RouterStore:
         overrides = _validate_selector_dict(res)
         if alias is None:
             return (overrides,)
-        if not isinstance(alias, str) or alias not in self.aliases:
+        if not isinstance(alias, str):
+            raise ValueError("unknown_alias")  # noqa: TRY004
+        alias_key = alias.strip()
+        if alias_key not in self.aliases:
             raise ValueError("unknown_alias")
-        return tuple(_validate_selector_dict({**cand, **overrides}) for cand in self.aliases[alias])
+        out: list[dict[str, str]] = []
+        seen: set[tuple[tuple[str, str], ...]] = set()
+        for cand in self.aliases[alias_key]:
+            merged = _validate_selector_dict({**cand, **overrides})
+            sig = tuple(sorted(merged.items()))
+            if sig not in seen:
+                seen.add(sig)
+                out.append(merged)
+        return tuple(out)
 
     def resolve_select(self, select: dict | None) -> dict | None:
+        """Backward-compatible helper returning the top-ranked selector candidate."""
         if not select:
             return None
         return dict(self.resolve_select_candidates(select)[0])
 
-    def _match_lane_for_selector(
-        self,
+    @staticmethod
+    def _lane_matches_selector(
+        lane: LaneSpec,
         sel: dict[str, str],
         exclude_family: str | None,
         *,
-        allowed_clients: list[str] | tuple[str, ...] | None,
         writable_workspace: bool,
         po_call: bool,
-    ) -> LaneSpec | None:
-        for lane in self.lanes:
-            if allowed_clients is not None and lane.client not in allowed_clients:
-                continue
-            if po_call and "po" not in lane.allowed_roles:
-                continue
-            if not po_call and writable_workspace and lane.allowed_roles and "author" not in lane.allowed_roles:
-                continue
-            if exclude_family and lane.family.casefold() == exclude_family.casefold():
-                continue
-            if any((v not in lane.capabilities if k == "capability" else getattr(lane, k) != v) for k, v in sel.items()):
-                continue
-            n = int(self._conn.execute("SELECT count(*) AS n FROM runs WHERE lane_key=? AND state IN ('running', 'cancelling')", (lane.key,)).fetchone()["n"])
-            if n >= lane.workers:
-                continue
-            return lane
-        return None
+    ) -> bool:
+        if po_call and "po" not in lane.allowed_roles:
+            return False
+        if not po_call and writable_workspace and lane.allowed_roles and "author" not in lane.allowed_roles:
+            return False
+        if exclude_family and lane.family.casefold() == exclude_family.casefold():
+            return False
+        return not any((v not in lane.capabilities if k == "capability" else getattr(lane, k) != v) for k, v in sel.items())
 
     def _choose_lane(self, candidates: tuple[dict[str, str], ...], exclude_family: str | None, *, caller: str, writable_workspace: bool, po_call: bool = False) -> LaneSpec:
         policy = self.caller_policies.get(caller) or {}
         allowed_clients = policy.get("allowed_clients")
-        disallowed_count = 0
+        matched_disallowed = False
+        matched_allowed = False
         for sel in candidates:
             if allowed_clients is not None and sel.get("client") and sel["client"] not in allowed_clients:
-                disallowed_count += 1
+                matched_disallowed = True
                 continue
-            matched = self._match_lane_for_selector(
-                sel, exclude_family, allowed_clients=allowed_clients, writable_workspace=writable_workspace, po_call=po_call,
-            )
-            if matched is not None:
-                return matched
-        if disallowed_count == len(candidates) and disallowed_count > 0:
+            for lane in self.lanes:
+                if not self._lane_matches_selector(lane, sel, exclude_family, writable_workspace=writable_workspace, po_call=po_call):
+                    continue
+                if allowed_clients is not None and lane.client not in allowed_clients:
+                    matched_disallowed = True
+                    continue
+                matched_allowed = True
+                n = int(self._conn.execute("SELECT count(*) AS n FROM runs WHERE lane_key=? AND state IN ('running', 'cancelling')", (lane.key,)).fetchone()["n"])
+                if n < lane.workers:
+                    return lane
+        if matched_disallowed and not matched_allowed:
             raise PermissionError("lane_not_allowed_for_caller")
         raise _NoCapacity("no_capacity")
 
@@ -368,7 +380,8 @@ class RouterStore:
             and not (workspace_spec and workspace_spec.get("mode") == "multi")
         )
         resolved_candidates = self.resolve_select_candidates(select)
-        req_hash = hashlib.sha256(json.dumps({"p": prompt, "s": [dict(c) for c in resolved_candidates], "w": writable_workspace, "ws": workspace_spec}, sort_keys=True).encode()).hexdigest()
+        hash_select = None if not select else (dict(resolved_candidates[0]) if len(resolved_candidates) == 1 else [dict(c) for c in resolved_candidates])
+        req_hash = hashlib.sha256(json.dumps({"p": prompt, "s": hash_select, "w": writable_workspace, "ws": workspace_spec}, sort_keys=True).encode()).hexdigest()
 
         now = time.time()
         with self.lock:
