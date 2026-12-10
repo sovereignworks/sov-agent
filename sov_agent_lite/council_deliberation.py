@@ -10,15 +10,14 @@ import secrets
 from collections import defaultdict
 
 _IDENTITY_RE = re.compile(
-    r"\b(anthropic|claude(?:-[a-z0-9.-]+)?|opus|fable|openai|gpt(?:-[a-z0-9.-]+)?|codex|"
-    r"google|gemini(?:-[a-z0-9.-]+)?|xai|grok(?:-[a-z0-9.-]+)?|meta|llama(?:-[a-z0-9.-]+)?|muse(?:-[a-z0-9.-]+)?)\b",
+    r"\b(?:as|i(?:'m|\s+am)|from)\s+(?:an?\s+)?(?:anthropic|claude|opus|fable|sonnet|haiku|openai|chatgpt|gpt|gemini|grok|xai|llama|muse)[^\n,.:;]*",
     re.IGNORECASE,
 )
 _MAX_SEAT_CHARS_IN_CHAIR = 12_000
 
 
 def redact_model_identities(text: str) -> str:
-    """Mask vendor/family/model self-identifications before blind peer grading."""
+    """Mask explicit model self-identifications without mangling technical terms like 'codex'."""
     return _IDENTITY_RE.sub("[REDACTED_MODEL]", text or "")
 
 
@@ -103,8 +102,13 @@ def parse_peer_ranking(raw_text: str, valid_labels: set[str]) -> dict:
     scores: dict[str, float] = {}
     if isinstance(parsed.get("scores"), dict):
         for k, v in parsed["scores"].items():
-            if (lbl := str(k).strip()) in valid_labels and isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
-                scores[lbl] = max(1.0, min(10.0, float(v)))
+            if (lbl := str(k).strip()) in valid_labels and isinstance(v, (int, float)) and not isinstance(v, bool):
+                try:
+                    fv = float(v)
+                except OverflowError:
+                    continue
+                if math.isfinite(fv):
+                    scores[lbl] = max(1.0, min(10.0, fv))
 
     return {
         "ok": bool(rankings or scores), "rankings": rankings, "scores": scores,

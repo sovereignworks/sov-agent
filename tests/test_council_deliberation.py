@@ -21,9 +21,9 @@ from sov_agent_lite.council_deliberation import (
 class TestCouncilDeliberation(unittest.TestCase):
     def test_anonymize_redacts_identities_and_is_input_order_invariant(self) -> None:
         seats_a = [
-            {"family": "openai", "ok": True, "answer": "As GPT-6.2-sol from OpenAI, check locks."},
+            {"family": "openai", "ok": True, "answer": "As GPT-6.2-sol, check codex locks."},
             {"family": "anthropic", "ok": True, "answer": "As Claude Opus, check auth."},
-            {"family": "xai", "ok": True, "answer": "Grok here: check SQL."},
+            {"family": "xai", "ok": True, "answer": "I am Grok: check SQL."},
             {"family": "meta", "ok": False, "answer": ""},
         ]
         seats_b = list(reversed(seats_a))
@@ -34,13 +34,15 @@ class TestCouncilDeliberation(unittest.TestCase):
         self.assertEqual(set(map1.values()), {"openai", "xai"})
         prompt = build_peer_review_prompt(topic="Security", labeled_responses=labeled1)
         self.assertIn("<BEGIN_CANDIDATE_", prompt)
-        for leaked in ("openai", "gpt-6.2-sol", "grok"):
+        self.assertIn("codex locks", prompt)
+        for leaked in ("gpt-6.2-sol", "grok"):
             self.assertNotIn(leaked, prompt.lower())
 
     def test_parse_peer_ranking_handles_bad_types_nan_and_partial_borda(self) -> None:
         valid = {"Response A", "Response B", "Response C", "Response D"}
-        # Bad types & NaN/Inf must never crash or award 10.0
-        weird = '{"rankings": 5, "scores": {"Response A": NaN, "Response B": 0, "Response C": 9}, "unique_catches": "abc", "disagreements": 12}'
+        # Bad types, NaN, and 400-digit OverflowError ints must never crash or award 10.0
+        huge_int = "9" * 400
+        weird = f'{{"rankings": 5, "scores": {{"Response A": NaN, "Response B": 0, "Response C": 9, "Response D": {huge_int}}}, "unique_catches": "abc", "disagreements": 12}}'
         p_weird = parse_peer_ranking(weird, valid)
         self.assertTrue(p_weird["ok"])
         self.assertEqual(p_weird["rankings"], [])

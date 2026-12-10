@@ -50,7 +50,7 @@ def _http_json(method: str, url: str, token: str, payload: dict | None = None, t
 def _as_int(val: object) -> int:
     try:
         return int(float(val)) if val is not None else 0  # type: ignore[arg-type]
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
 
 
@@ -212,14 +212,17 @@ def run_deliberative_council(
                 prompt=build_peer_review_prompt(topic=topic, labeled_responses=labeled),
                 workspace_repos=[], review_tier=review_tier, timeout_s=min(timeout_s, 180.0),
             )
-            parsed = parse_peer_ranking(peer_run.get("answer", ""), set(label_map)) if peer_run.get("ok") else {"ok": False}
+            try:
+                parsed = parse_peer_ranking(peer_run.get("answer", ""), set(label_map)) if peer_run.get("ok") else {"ok": False}
+            except Exception:  # noqa: BLE001
+                parsed = {"ok": False}
             return {
                 "reviewer_family": reviewer_fam, "call_id": peer_run.get("call_id"),
                 "lane_key": peer_run.get("lane_key"), "label_to_family": label_map,
                 "output_tokens": peer_run.get("output_tokens", 0), "error": peer_run.get("error", ""), **parsed,
             }
 
-        peer_workers = max(1, min(len(ok_seats), max_concurrency))
+        peer_workers = max(1, min(len(ok_seats), max_concurrency)) if max_concurrency else max(1, len(ok_seats))
         with concurrent.futures.ThreadPoolExecutor(max_workers=peer_workers) as pool:
             peer_reviews = list(pool.map(_run_peer, [str(s["family"]) for s in ok_seats]))
 
