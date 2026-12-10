@@ -342,21 +342,17 @@ class RouterStore:
 
     def capacity_snapshot(self) -> dict:
         with self.lock:
-            now = time.time()
-            if now - self._last_sweep_at >= 60.0:
-                resilience.sweep_stale_in_doubt(self._conn, now=now)
-                self._last_sweep_at = now
-            daily, backoffs = resilience.daily_lane_counts(self._conn, now=now), resilience.active_lane_backoffs(self._conn, now=now)
-            snap = {}
-            for lane in self.lanes:
-                n = int(self._conn.execute("SELECT count(*) AS n FROM runs WHERE lane_key=? AND state IN ('running', 'cancelling')", (lane.key,)).fetchone()["n"])
-                snap[lane.key] = {"client": lane.client, "family": lane.family, "model": lane.model, "review_tier": lane.review_tier, "allowed_roles": list(lane.allowed_roles), "workers": lane.workers, "running": n, "calls_today": daily.get(lane.key, 0), "paused_until": backoffs.get(lane.key)}
-            return {
-                "ok": True,
-                "lanes": snap,
-                "aliases": {name: [dict(c) for c in chain] for name, chain in self.aliases.items()},
-                "canonical_families": dict(CLIENT_FAMILY),
+            self._last_sweep_at, daily, backoffs = resilience.sweep_and_collect_metrics(self._conn, self._last_sweep_at)
+            snap = {
+                lane.key: {
+                    "client": lane.client, "family": lane.family, "model": lane.model, "review_tier": lane.review_tier,
+                    "allowed_roles": list(lane.allowed_roles), "workers": lane.workers,
+                    "running": int(self._conn.execute("SELECT count(*) AS n FROM runs WHERE lane_key=? AND state IN ('running', 'cancelling')", (lane.key,)).fetchone()["n"]),
+                    "calls_today": daily.get(lane.key, 0), "paused_until": backoffs.get(lane.key),
+                }
+                for lane in self.lanes
             }
+            return {"ok": True, "lanes": snap, "aliases": {n: [dict(c) for c in ch] for n, ch in self.aliases.items()}, "canonical_families": dict(CLIENT_FAMILY)}
 
     def submit_call(
         self, caller: str, prompt: str, *, select: dict | None = None, exclude_family: str | None = None,

@@ -53,14 +53,23 @@ class ResilienceSweepAndBackoffTest(unittest.TestCase):
                         "VALUES ('fresh1','neon','h2','claude/sub/opus','anthropic','top','in_doubt','a2','timeout',?,?,?)",
                         (now - 10, now - 60, now - 10),
                     )
-                settled = store.reap_orphans()
-                self.assertEqual(settled, 1)
+                    store._conn.execute(
+                        "INSERT INTO runs (id, caller, request_hash, lane_key, family, review_tier, state, attempt_id, lease_until, created_at, updated_at) "
+                        "VALUES ('orphan1','neon','h3','claude/sub/opus','anthropic','top','running','a3',?,?,?)",
+                        (now - 900, now - 1200, now - 900),
+                    )
+                reaped_or_settled = store.reap_orphans()
+                self.assertEqual(reaped_or_settled, 2)
                 r_stale = store.get_run("stale1")
                 r_fresh = store.get_run("fresh1")
-                assert r_stale is not None and r_fresh is not None
+                r_orphan = store.get_run("orphan1")
+                assert r_stale is not None and r_fresh is not None and r_orphan is not None
                 self.assertEqual(r_stale["state"], "failed")
                 self.assertIn("settled_stale_in_doubt", r_stale["error"])
                 self.assertEqual(r_fresh["state"], "in_doubt")
+                # Freshly reaped orphan stays in_doubt for grace_s instead of skipping straight to failed
+                self.assertEqual(r_orphan["state"], "in_doubt")
+                self.assertEqual(r_orphan["error"], "orphan_lease_expired")
                 lines = [json.loads(ln) for ln in trace.read_text(encoding="utf-8").splitlines()]
                 self.assertEqual(lines[-1]["event"], "settled_stale_in_doubt")
             finally:

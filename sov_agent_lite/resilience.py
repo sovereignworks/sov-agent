@@ -34,9 +34,7 @@ def classify_quota_backoff_s(error: str, answer: str = "") -> float | None:
     blob = f"{error}\n{answer[:500]}"
     if _BAN_RE.search(blob):
         return BAN_BACKOFF_S
-    if _QUOTA_RE.search(blob):
-        return QUOTA_BACKOFF_S
-    return None
+    return QUOTA_BACKOFF_S if _QUOTA_RE.search(blob) else None
 
 
 def record_lane_backoff(
@@ -53,51 +51,46 @@ def record_lane_backoff(
 
 def active_lane_backoffs(conn: sqlite3.Connection, *, now: float | None = None) -> dict[str, float]:
     ts = time.time() if now is None else float(now)
-    rows = conn.execute(
-        "SELECT service, backoff_until FROM service_backoffs WHERE backoff_until > ?", (ts,)
-    ).fetchall()
+    rows = conn.execute("SELECT service, backoff_until FROM service_backoffs WHERE backoff_until > ?", (ts,)).fetchall()
     return {str(r[0]): float(r[1]) for r in rows}
 
 
 def daily_lane_counts(conn: sqlite3.Connection, *, now: float | None = None) -> dict[str, int]:
     ts = time.time() if now is None else float(now)
-    dt = datetime.fromtimestamp(ts, tz=UTC)
-    midnight = dt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-    rows = conn.execute(
-        "SELECT lane_key, COUNT(*) FROM runs WHERE created_at >= ? GROUP BY lane_key", (midnight,)
-    ).fetchall()
+    midnight = datetime.fromtimestamp(ts, tz=UTC).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    rows = conn.execute("SELECT lane_key, COUNT(*) FROM runs WHERE created_at >= ? GROUP BY lane_key", (midnight,)).fetchall()
     return {str(r[0]): int(r[1]) for r in rows}
 
 
-def _annotate_trace(trace_path: str | None, run_id: str, reason: str, ts: float) -> None:
-    if not trace_path:
-        return
-    p = Path(trace_path)
-    if not p.is_file():
-        return
-    try:
-        with p.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"event": "settled_stale_in_doubt", "run_id": run_id, "reason": reason, "ts": ts}) + "\n")
-    except OSError:
-        pass
+def sweep_and_collect_metrics(
+    conn: sqlite3.Connection, last_sweep_at: float, *, now: float | None = None
+) -> tuple[float, dict[str, int], dict[str, float]]:
+    ts = time.time() if now is None else float(now)
+    if ts - last_sweep_at >= 60.0:
+        sweep_stale_in_doubt(conn, now=ts)
+        last_sweep_at = ts
+    return last_sweep_at, daily_lane_counts(conn, now=ts), active_lane_backoffs(conn, now=ts)
 
 
 def sweep_stale_in_doubt(
     conn: sqlite3.Connection, *, now: float | None = None, grace_s: float = DEFAULT_STALE_GRACE_S
 ) -> int:
-    """Preserve trace and settle in_doubt runs past lease_until + grace to failed."""
+    """Preserve trace and settle in_doubt runs whose updated_at is older than grace_s."""
     ts = time.time() if now is None else float(now)
     cutoff = ts - max(0.0, float(grace_s))
     rows = conn.execute(
-        "SELECT id, error, trace_path FROM runs WHERE state='in_doubt' AND COALESCE(lease_until, updated_at) < ?",
-        (cutoff,),
+        "SELECT id, error, trace_path FROM runs WHERE state='in_doubt' AND updated_at < ?", (cutoff,)
     ).fetchall()
-    for r in rows:
-        run_id, prev_err, trace_path = str(r[0]), str(r[1] or "").strip(), r[2]
-        reason = f"{prev_err}|settled_stale_in_doubt" if prev_err else "settled_stale_in_doubt"
-        _annotate_trace(str(trace_path) if trace_path else None, run_id, reason, ts)
+    for run_id, prev_err, trace_path in rows:
+        reason = f"{prev_err.strip()}|settled_stale_in_doubt" if (prev_err and prev_err.strip()) else "settled_stale_in_doubt"
+        if trace_path and Path(str(trace_path)).is_file():
+            try:
+                with Path(str(trace_path)).open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"event": "settled_stale_in_doubt", "run_id": str(run_id), "reason": reason, "ts": ts}) + "\n")
+            except OSError:
+                pass
         conn.execute(
             "UPDATE runs SET state='failed', error=?, updated_at=?, finished_at=COALESCE(finished_at, ?) WHERE id=?",
-            (reason, ts, ts, run_id),
+            (reason, ts, ts, str(run_id)),
         )
     return len(rows)
