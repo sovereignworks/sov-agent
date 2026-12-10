@@ -13,7 +13,7 @@ read_counters() {
 import re, sys
 txt = sys.argv[1]
 m4 = re.search(r'ip daddr \{[^}]+\} counter packets (\d+)', txt)
-m6 = re.search(r'ip6 daddr \{[^}]+\} counter packets (\d+)', txt)
+m6 = re.search(r'meta nfproto ipv6 counter packets (\d+)', txt)
 assert m4 and m6, f"Missing expected reject rules in inet sovagent_egress:\n{txt}"
 print(f"{m4.group(1)} {m6.group(1)}")
 PY

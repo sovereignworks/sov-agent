@@ -12,12 +12,16 @@ table inet sovagent_egress {
     }
 
     chain sovagent_out {
-        oifname "lo" accept
+        # Allow strict loopback only (does not expose host LAN/Tailnet IPs routed via lo).
+        ip daddr 127.0.0.0/8 accept
+        ip6 daddr ::1 accept
         ct state established,related accept
         # Allow live UAT Oracle HTTP probing of sov-apps UAT app ports only (blocks SSH :22 & admin ports).
         ip daddr 192.168.0.125 tcp dport 8080-8199 accept
-        # Block RFC1918 LAN, Tailscale CGNAT, link-local, multicast/broadcast, and IPv6 ULA/Tailscale/link-local/multicast.
+        # Block RFC1918 LAN, Tailscale CGNAT, link-local, and multicast/broadcast on IPv4.
         ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255 } counter reject with icmp type admin-prohibited
-        ip6 daddr { fc00::/7, fe80::/10, ff00::/8 } counter reject with icmpv6 type admin-prohibited
+        # Default-deny all non-loopback IPv6 (closes ISP-delegated LAN GUA prefixes like SLAAC /64,
+        # Tailscale ULA, link-local, and multicast; public vendor APIs use IPv4).
+        meta nfproto ipv6 counter reject with icmpv6 type admin-prohibited
     }
 }
