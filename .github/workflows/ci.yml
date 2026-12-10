@@ -17,7 +17,7 @@ jobs:
           python-version: "3.12"
       - name: Install tools and Gen 5.1 sov-qa gates
         run: |
-          python3 -m pip install --no-deps "git+https://github.com/sovereignworks/sov-qa.git@53997594b6e2422ad73c4f13bc85978fbe93685f"
+          python3 -m pip install --no-deps "git+https://github.com/sovereignworks/sov-qa.git@50c24909db71"
           python3 -m pip install ruff
       - name: Run unit + real-boundary tests (-W error)
         run: python3 -W error -m unittest discover -s tests -v
