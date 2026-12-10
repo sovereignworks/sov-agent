@@ -380,13 +380,14 @@ def execute_vendor_lane(
             fd = os.open(prompt_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(prompt)
+        cred_secrets = tuple(lane_env.values())
         effective_mode = workspace_mode if workspace_mode is not None else ("writable" if writable_workspace else "none")
         mcp_prep = prepare_cli_mcp(client, agile_mcp, resources)
         lane_env.update(mcp_prep["extra_env"])
         meta = dict(trace_meta or {})
         meta.setdefault("prompt", prompt)
         meta.setdefault("writable_workspace", writable_workspace)
-        recorder = TraceRecorder(trace_path, call_id=str(meta.get("call_id") or ""), client=client, meta=meta, extra_secrets=tuple(lane_env.values()))
+        recorder = TraceRecorder(trace_path, call_id=str(meta.get("call_id") or ""), client=client, meta=meta, extra_secrets=cred_secrets)
         argv = build_vendor_argv(
             client,
             model,
@@ -438,18 +439,29 @@ def execute_vendor_lane(
     if client == "agy" and any("[agy] print timeout after" in str(result.get(k) or "") for k in ("answer", "stderr", "error")):
         telemetry = recorder.finish(state="failed", ok=False, error="agy_print_timeout") if recorder is not None else {}
         return {"ok": False, "state": "failed", "answer": "", "error": "agy_print_timeout", "session_id": None, **telemetry}
-    session_id, answer = extract_session_and_answer(client, raw_output)
-    structured_err = _extract_error(raw_output) if not answer.strip() else ""
+    term = recorder.terminal_result if (client == "claude" and recorder is not None) else None
+    if term is not None:
+        session_id = _valid_session(term.get("session_id"))
+        answer = str(term.get("result") or "").strip()
+        structured_err = (answer or "claude_result_error") if term.get("is_error") else ""
+    else:
+        session_id, answer = extract_session_and_answer(client, raw_output)
+        structured_err = _extract_error(raw_output) if not answer.strip() else ""
     ok = bool(result.get("ok"))
     state = str(result.get("state") or ("done" if ok else "failed"))
     error = str(result.get("error") or "")
+    if error == "output_truncated" and term is not None and not term.get("is_error") and result.get("returncode") == 0:
+        ok, state, error = True, "done", ""
+    elif error == "output_truncated" and client == "claude" and term is None:
+        ok, state, answer, error = False, "failed", "", "stdout_truncated_no_result"
     if ok and structured_err:
         ok, state, answer, error = False, "failed", "", structured_err
     if ok and state == "done":
         telemetry = recorder.finish(state="done", ok=True) if recorder is not None else {}
         return {"ok": True, "state": "done", "answer": answer, "error": "", "session_id": session_id, **telemetry}
     if not error.strip():
-        error = (answer.strip() or structured_err or raw_output.strip())[:2000] or f"cli_failed_rc_{result.get('returncode')}"
+        fallback = structured_err or ("" if client == "claude" else (answer.strip() or raw_output.strip()))
+        error = fallback[:2000] or f"cli_failed_rc_{result.get('returncode')}"
     redacted_err = redact_log_text(error)
     telemetry = recorder.finish(state=state, ok=False, error=redacted_err) if recorder is not None else {}
     return {"ok": False, "state": state, "answer": "", "error": redacted_err, "session_id": session_id, **telemetry}

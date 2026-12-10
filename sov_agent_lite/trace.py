@@ -23,12 +23,26 @@ def _scrub(text: str, extra: tuple[str, ...] = ()) -> str:
     return redact_log_text(out)
 
 
-def _compact(value, extra: tuple[str, ...]) -> str:
+def _scrub_obj(value, extra: tuple[str, ...], depth: int = 0):
+    if depth > 8:
+        return "[DEPTH_LIMIT]"
     if isinstance(value, str):
-        raw = value
+        return _scrub(value, extra)
+    if isinstance(value, dict):
+        return {_scrub(str(k), extra): _scrub_obj(v, extra, depth + 1) for k, v in list(value.items())[:64]}
+    if isinstance(value, list):
+        return [_scrub_obj(v, extra, depth + 1) for v in value[:64]]
+    return value
+
+
+def _compact(value, extra: tuple[str, ...]) -> str:
+    cleaned = _scrub_obj(value, extra)
+    if isinstance(cleaned, str):
+        raw = cleaned
     else:
-        raw = json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str)
-    return _scrub(raw[:MAX_DETAIL_CHARS], extra)
+        raw = json.dumps(cleaned, ensure_ascii=False, separators=(",", ":"), default=str)
+    # Scrub full string BEFORE truncating so secrets straddling MAX_DETAIL_CHARS never leak prefixes.
+    return _scrub(raw, extra)[:MAX_DETAIL_CHARS]
 
 
 def _pos_int(val) -> int:
@@ -49,7 +63,7 @@ class TraceRecorder:
     ) -> None:
         self.trace_path = Path(trace_path) if trace_path else None
         self.client = str(client or "").strip().lower()
-        self.extra = tuple(s for s in extra_secrets if isinstance(s, str) and len(s) >= 6)
+        self.extra = tuple(sorted({s for s in extra_secrets if isinstance(s, str) and len(s) >= 6}, key=len, reverse=True))
         self._lock = threading.Lock()
         self._fh = None
         self._bytes = self._events = self._raw_lines = 0
@@ -57,6 +71,7 @@ class TraceRecorder:
         self.truncated = False
         self.tool_calls = self.tool_errors = 0
         self.input_tokens = self.output_tokens = self.cache_read_tokens = 0
+        self.terminal_result: dict | None = None
         self._open_file()
         prompt = str(meta.get("prompt") or "")
         self._emit({
@@ -69,16 +84,17 @@ class TraceRecorder:
             "target_repo": meta.get("target_repo"),
             "writable_workspace": bool(meta.get("writable_workspace")),
             "prompt_chars": len(prompt),
-            "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:16],
+            "prompt_sha256": hashlib.sha256(prompt.encode("utf-8", "replace")).hexdigest()[:16],
         })
 
     def _open_file(self) -> None:
         if self.trace_path is None:
             return
         try:
-            self.trace_path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(self.trace_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
-            self._fh = os.fdopen(fd, "w", encoding="utf-8")
+            self.trace_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(self.trace_path, flags, 0o600)
+            self._fh = os.fdopen(fd, "w", encoding="utf-8", errors="backslashreplace")
         except OSError:
             self._fh = None
 
@@ -88,28 +104,23 @@ class TraceRecorder:
         if not force and (self._events >= MAX_TRACE_EVENTS or self._bytes >= MAX_TRACE_BYTES):
             self.truncated = True
             return
-        body = json.dumps({"ts": round(time.time(), 3), **record}, ensure_ascii=False, separators=(",", ":"))
-        line = _scrub(body, self.extra) + "\n"
-        size = len(line.encode("utf-8"))
-        if not force and self._bytes + size > MAX_TRACE_BYTES:
-            self.truncated = True
-            return
         try:
+            safe_rec = _scrub_obj({"ts": round(time.time(), 3), **record}, self.extra)
+            line = json.dumps(safe_rec, ensure_ascii=False, separators=(",", ":"), default=str) + "\n"
+            size = len(line.encode("utf-8", "backslashreplace"))
+            if not force and self._bytes + size > MAX_TRACE_BYTES:
+                self.truncated = True
+                return
             self._fh.write(line)
             self._fh.flush()
             self._bytes += size
             self._events += 1
-        except OSError:
+        except (OSError, ValueError, TypeError, RecursionError):
             pass
 
     def _emit_tool_call(self, name: str, detail, call_ref=None) -> None:
         self.tool_calls += 1
-        self._emit({
-            "event": "tool.call",
-            "name": name,
-            "call_ref": call_ref,
-            "detail": _compact(detail, self.extra),
-        })
+        self._emit({"event": "tool.call", "name": name, "call_ref": call_ref, "detail": _compact(detail, self.extra)})
 
     def _emit_tool_result(self, *, is_error: bool, output, call_ref=None, exit_code=None, name: str | None = None) -> None:
         self.tool_errors += int(is_error)
@@ -142,22 +153,28 @@ class TraceRecorder:
         if btype == "tool_use":
             self._emit_tool_call(str(blk.get("name") or "tool"), blk.get("input"), blk.get("id"))
         elif btype == "tool_result":
-            self._emit_tool_result(
-                is_error=bool(blk.get("is_error")),
-                output=blk.get("content"),
-                call_ref=blk.get("tool_use_id"),
-            )
+            self._emit_tool_result(is_error=bool(blk.get("is_error")), output=blk.get("content"), call_ref=blk.get("tool_use_id"))
+
+    def _record_claude_result(self, obj: dict) -> None:
+        self.terminal_result = {
+            "result": obj.get("result") if isinstance(obj.get("result"), str) else "",
+            "is_error": bool(obj.get("is_error")),
+            "session_id": obj.get("session_id") if isinstance(obj.get("session_id"), str) else None,
+        }
+        if isinstance(obj.get("usage"), dict):
+            self._add_usage(obj["usage"])
 
     def _record_claude(self, obj: dict) -> None:
         kind = obj.get("type")
-        if kind in ("assistant", "user") and isinstance(obj.get("message"), dict):
-            content = obj["message"].get("content")
-            if isinstance(content, list):
-                for blk in content:
-                    if isinstance(blk, dict):
-                        self._record_claude_block(blk)
-        elif kind == "result" and isinstance(obj.get("usage"), dict):
-            self._add_usage(obj["usage"])
+        if kind == "result":
+            self._record_claude_result(obj)
+            return
+        msg = obj.get("message")
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if kind in ("assistant", "user") and isinstance(content, list):
+            for blk in content:
+                if isinstance(blk, dict):
+                    self._record_claude_block(blk)
 
     def _record_codex(self, obj: dict) -> None:
         kind = obj.get("type")
@@ -169,8 +186,7 @@ class TraceRecorder:
             return
         item_type = str(item.get("type"))
         if kind == "item.started":
-            detail = item.get("command") or item.get("tool") or item.get("changes") or item
-            self._emit_tool_call(item_type, detail, item.get("id"))
+            self._emit_tool_call(item_type, item.get("command") or item.get("tool") or item.get("changes") or item, item.get("id"))
         elif kind == "item.completed":
             rc = item.get("exit_code")
             is_err = bool(item.get("status") == "failed" or (type(rc) is int and rc != 0))
@@ -194,16 +210,16 @@ class TraceRecorder:
                 return
             try:
                 obj = json.loads(text)
-            except (ValueError, TypeError, RecursionError):
+                if not isinstance(obj, dict):
+                    return
+                if self.client == "claude":
+                    self._record_claude(obj)
+                elif self.client == "codex":
+                    self._record_codex(obj)
+                else:
+                    self._record_generic(obj)
+            except Exception:  # noqa: BLE001
                 return
-            if not isinstance(obj, dict):
-                return
-            if self.client == "claude":
-                self._record_claude(obj)
-            elif self.client == "codex":
-                self._record_codex(obj)
-            else:
-                self._record_generic(obj)
 
     def finish(self, *, state: str, ok: bool, error: str = "") -> dict:
         with self._lock:
@@ -221,7 +237,7 @@ class TraceRecorder:
                     "state": state,
                     "ok": ok,
                     "elapsed_s": round(time.monotonic() - self._t0, 2),
-                    "error": _scrub(error[:400], self.extra),
+                    "error": _scrub(error, self.extra)[:400],
                     "raw_lines": self._raw_lines,
                     "truncated": self.truncated,
                     **summary,

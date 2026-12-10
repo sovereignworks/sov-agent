@@ -137,6 +137,35 @@ class TestTraceFlightRecorder(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_lone_surrogate_boundary_secret_and_truncated_stream_terminal_result(self) -> None:
+        boundary_secret = "SECRET_BOUNDARY_XYZ_987654321"
+        with tempfile.TemporaryDirectory() as td:
+            tp = Path(td) / "hardening.jsonl"
+            rec = TraceRecorder(tp, call_id="c_hard", client="claude", meta={"prompt": "test"}, extra_secrets=(boundary_secret,))
+            # 1) Secret straddling char 600 must be redacted BEFORE truncation
+            pad = "A" * 590 + boundary_secret + " tail"
+            rec.record_line(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"cmd": pad}}]}}))
+            # 2) Lone surrogate line in real subprocess must not kill stdout draining
+            surrogate_script = (
+                "import json, sys\n"
+                r'sys.stdout.write("{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"s1\",\"name\":\"Read\",\"input\":{\"x\":\"\\ud83d\"}}]}}\n")'
+                "\n"
+                "sys.stdout.write(json.dumps({'type':'result','is_error':False,'session_id':'sess_after_surrogate','result':'SURVIVED'}) + '\\n')\n"
+            )
+            res = run_subprocess_adapter([sys.executable, "-c", surrogate_script], "", timeout_s=5.0, max_stdout_bytes=64, on_stdout_line=rec.record_line)
+            rec.finish(state="done", ok=True)
+            # Even with max_stdout_bytes=64 (truncated head), recorder captured terminal result from stream!
+            self.assertEqual(res["error"], "output_truncated")
+            self.assertIsNotNone(rec.terminal_result)
+            assert rec.terminal_result is not None
+            self.assertEqual(rec.terminal_result["result"], "SURVIVED")
+            self.assertEqual(rec.terminal_result["session_id"], "sess_after_surrogate")
+            raw = tp.read_text(encoding="utf-8")
+            self.assertNotIn("SECRET_BOUNDARY", raw)
+            # Every emitted JSONL line must parse cleanly as valid JSON after redaction
+            for line in raw.splitlines():
+                self.assertIsInstance(json.loads(line), dict)
+
 
 if __name__ == "__main__":
     unittest.main()

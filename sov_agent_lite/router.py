@@ -321,14 +321,16 @@ class RouterStore:
                     return 200, row_dict
             lane = self._choose_lane(resolved_select, exclude_family, caller=caller, writable_workspace=writable_workspace, po_call=po_call)
             call_id, attempt_id = uuid.uuid4().hex, uuid.uuid4().hex
+            is_mem = self.db_path == ":memory:" or self.db_path.startswith("file::memory:")
+            trace_path = None if is_mem else str(Path(self.db_path).parent / "traces" / f"{call_id}.jsonl")
             self._conn.execute(
-                "INSERT INTO runs (id, caller, idempotency_key, request_hash, lane_key, family, review_tier, state, attempt_id, lease_until, created_at, updated_at, target_repo, target_branch, story_id) VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?)",
-                (call_id, caller, idempotency_key, req_hash, lane.key, lane.family, lane.review_tier, attempt_id, now + timeout_s + 30.0, now, now, target_repo, target_branch, story_id),
+                "INSERT INTO runs (id, caller, idempotency_key, request_hash, lane_key, family, review_tier, state, attempt_id, lease_until, created_at, updated_at, target_repo, target_branch, story_id, trace_path) VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?)",
+                (call_id, caller, idempotency_key, req_hash, lane.key, lane.family, lane.review_tier, attempt_id, now + timeout_s + 30.0, now, now, target_repo, target_branch, story_id, trace_path),
             )
             ev = threading.Event()
             self._events[call_id] = ev
             trace_meta = {"call_id": call_id, "caller": caller, "lane_key": lane.key, "story_id": story_id, "target_repo": target_repo, "writable_workspace": writable_workspace}
-            t = threading.Thread(target=self._run_worker, args=(call_id, lane, prompt, timeout_s, resume_session_id, effort, writable_workspace, workspace_spec, policy, call_agile_mcp, trace_meta), daemon=True)
+            t = threading.Thread(target=self._run_worker, args=(call_id, lane, prompt, timeout_s, resume_session_id, effort, writable_workspace, workspace_spec, policy, call_agile_mcp, trace_path, trace_meta), daemon=True)
             self._threads.add(t)
             t.start()
 
@@ -338,8 +340,7 @@ class RouterStore:
         assert row is not None
         return (200 if row["state"] != "running" else 202), row
 
-    def _run_worker(self, call_id, lane, prompt, timeout_s, resume_session_id, effort, writable_workspace, workspace_spec, policy, call_agile_mcp, trace_meta) -> None:
-        trace_path = str(Path(self.db_path).parent / "traces" / f"{call_id}.jsonl") if self.db_path != ":memory:" else None
+    def _run_worker(self, call_id, lane, prompt, timeout_s, resume_session_id, effort, writable_workspace, workspace_spec, policy, call_agile_mcp, trace_path, trace_meta) -> None:
 
         def on_spawn(pid: int, pgid: int, ticks: str | None) -> None:
             with self.lock:
@@ -390,12 +391,15 @@ class RouterStore:
         with self.lock:
             cur = self._conn.execute("SELECT state FROM runs WHERE id=?", (call_id,)).fetchone()
             if cur is not None and cur["state"] != "cancelled":
+                def _s_int(val) -> int:
+                    return val if type(val) is int and val >= 0 else 0
+
                 self._conn.execute(
-                    "UPDATE runs SET state=?, answer=?, error=?, session_id=?, input_tokens=?, output_tokens=?, cache_read_tokens=?, tool_calls=?, tool_errors=?, trace_path=?, updated_at=?, finished_at=? WHERE id=?",
+                    "UPDATE runs SET state=?, answer=?, error=?, session_id=?, input_tokens=?, output_tokens=?, cache_read_tokens=?, tool_calls=?, tool_errors=?, trace_path=COALESCE(?, trace_path), updated_at=?, finished_at=? WHERE id=?",
                     (
                         state, str(result.get("answer") or ""), redact_log_text(str(result.get("error") or "")), result.get("session_id"),
-                        int(result.get("input_tokens") or 0), int(result.get("output_tokens") or 0), int(result.get("cache_read_tokens") or 0),
-                        int(result.get("tool_calls") or 0), int(result.get("tool_errors") or 0), result.get("trace_path"), now, now, call_id,
+                        _s_int(result.get("input_tokens")), _s_int(result.get("output_tokens")), _s_int(result.get("cache_read_tokens")),
+                        _s_int(result.get("tool_calls")), _s_int(result.get("tool_errors")), result.get("trace_path"), now, now, call_id,
                     ),
                 )
                 if "workspace_patch" in result:
