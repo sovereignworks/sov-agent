@@ -144,7 +144,9 @@ def build_vendor_argv(
         elif workspace_mode == "read_only":
             argv.extend(["--permission-mode", "bypassPermissions", "--always-approve", "--disallowed-tools", "Edit,Write,NotebookEdit"])
         elif mcp_enabled:
-            argv.extend(["--permission-mode", "bypassPermissions", "--always-approve", "--disallowed-tools", "Edit,Write,NotebookEdit,Bash"])
+            argv.extend(["--permission-mode", "bypassPermissions", "--always-approve", "--disallowed-tools", "Read,Glob,Grep,Edit,Write,NotebookEdit,Bash"])
+        elif workspace_mode == "none":
+            argv.extend(["--permission-mode", "dontAsk", "--disallowed-tools", "Read,Glob,Grep,Edit,Write,NotebookEdit,Bash", "--no-memory", "--no-subagents"])
         if prompt_file:
             argv.extend(["--prompt-file", os.fspath(prompt_file)])
         if resume_session_id:
@@ -277,16 +279,25 @@ def extract_session_and_answer(client: str, stdout: str) -> tuple[str | None, st
     answer = final_answer = agy_answer = ""
     codex_messages: list[str] = []
     grok_parts: list[str] = []
+    grok_saw_tool = False
+    grok_post_tool: list[str] = []
     agy_parts: list[str] = []
     muse_terminal: str | None = None
 
     for obj in objects:
         if isinstance(obj, dict) and str(obj.get("type") or "").lower() != "error":
             if client in ("grok", "grok-build"):
-                if obj.get("type") == "text" and isinstance(obj.get("data"), str):
-                    grok_parts.append(obj["data"])
-                if obj.get("type") == "end":
+                gtype = str(obj.get("type") or "").lower()
+                if "tool" in gtype:
+                    grok_saw_tool = True
+                    grok_post_tool.clear()
+                if gtype == "text" and isinstance(obj.get("data"), str):
+                    (grok_post_tool if grok_saw_tool else grok_parts).append(obj["data"])
+                if gtype in ("end", "result"):
                     provider_session_id = _valid_session(obj.get("sessionId")) or provider_session_id
+                    tail = _response_text(obj.get("result") or obj.get("response") or obj.get("text")).strip()
+                    if tail and ((grok_saw_tool and not grok_post_tool) or (not grok_parts and not grok_post_tool)):
+                        grok_post_tool.append(tail)
             elif client == "muse":
                 stream = obj.get("stream")
                 if isinstance(stream, dict) and stream.get("kind") == "session":
@@ -330,8 +341,8 @@ def extract_session_and_answer(client: str, stdout: str) -> tuple[str | None, st
     session_id = provider_session_id or session_id
     if codex_messages:
         answer = "\n".join(codex_messages)
-    elif grok_parts:
-        answer = "".join(grok_parts).strip()
+    elif grok_post_tool or grok_parts:
+        answer = "".join(grok_post_tool or grok_parts).strip()
     elif muse_terminal is not None:
         answer = muse_terminal
     elif client == "agy" and (agy_answer or agy_parts):

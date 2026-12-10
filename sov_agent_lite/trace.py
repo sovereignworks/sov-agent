@@ -80,6 +80,7 @@ class TraceRecorder:
             "caller": meta.get("caller"),
             "client": self.client,
             "lane_key": meta.get("lane_key"),
+            "resolved_alias": meta.get("resolved_alias"),
             "story_id": meta.get("story_id"),
             "target_repo": meta.get("target_repo"),
             "writable_workspace": bool(meta.get("writable_workspace")),
