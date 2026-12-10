@@ -11,7 +11,7 @@ from collections import defaultdict
 
 _IDENTITY_RE = re.compile(
     r"\b(?:anthropic|claude(?:-[a-z0-9.-]+)?|opus|fable|sonnet|haiku|openai|chatgpt|"
-    r"gpt(?:-[a-z0-9.-]+)?|gemini(?:-[a-z0-9.-]+)?|xai|grok(?:-[a-z0-9.-]+)?|muse(?:-[a-z0-9.-]+)?)\b",
+    r"gpt(?:-[a-z0-9.-]+)?|gemini(?:-[a-z0-9.-]+)?|xai|grok(?:-[a-z0-9.-]+)?|llama(?:-[a-z0-9.-]+)?|muse(?:-[a-z0-9.-]+)?)\b",
     re.IGNORECASE,
 )
 _MAX_SEAT_CHARS_IN_CHAIR = 12_000

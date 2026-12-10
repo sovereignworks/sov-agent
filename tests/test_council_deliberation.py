@@ -24,18 +24,20 @@ class TestCouncilDeliberation(unittest.TestCase):
             {"family": "openai", "ok": True, "answer": "As GPT-6.2-sol from OpenAI, check codex locks."},
             {"family": "anthropic", "ok": True, "answer": "As Claude Opus, check auth."},
             {"family": "xai", "ok": True, "answer": "Grok here: check SQL."},
-            {"family": "meta", "ok": False, "answer": ""},
+            {"family": "meta", "ok": True, "answer": "As Llama-4.1 from Meta, check CSRF."},
+            {"family": "google", "ok": False, "answer": ""},
         ]
         seats_b = list(reversed(seats_a))
         labeled1, map1 = anonymize_and_shuffle_seats(seats_a, reviewer_family="anthropic", seed="seed42")
         labeled2, map2 = anonymize_and_shuffle_seats(seats_b, reviewer_family="anthropic", seed="seed42")
         self.assertEqual(labeled1, labeled2)
         self.assertEqual(map1, map2)
-        self.assertEqual(set(map1.values()), {"openai", "xai"})
+        self.assertEqual(set(map1.values()), {"openai", "xai", "meta"})
         prompt = build_peer_review_prompt(topic="Security", labeled_responses=labeled1)
         self.assertIn("<BEGIN_CANDIDATE_", prompt)
         self.assertIn("codex locks", prompt)
-        for leaked in ("openai", "gpt-6.2-sol", ".2-sol", "grok"):
+        self.assertIn("Meta", prompt)
+        for leaked in ("openai", "gpt-6.2-sol", ".2-sol", "grok", "llama"):
             self.assertNotIn(leaked, prompt.lower())
 
     def test_parse_peer_ranking_handles_bad_types_nan_and_partial_borda(self) -> None:
