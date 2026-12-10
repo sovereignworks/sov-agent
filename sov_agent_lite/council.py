@@ -47,6 +47,13 @@ def _http_json(method: str, url: str, token: str, payload: dict | None = None, t
         return exc.code, body
 
 
+def _as_int(val: object) -> int:
+    try:
+        return int(float(val)) if val is not None else 0  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0
+
+
 def run_council_seat(
     *,
     base_url: str,
@@ -116,12 +123,23 @@ def run_council_seat(
         "lane_key": row.get("lane_key"),
         "error": str(row.get("error") or ""),
         "answer": str(row.get("answer") or ""),
-        "input_tokens": int(row.get("input_tokens") or 0),
-        "output_tokens": int(row.get("output_tokens") or 0),
-        "cache_read_tokens": int(row.get("cache_read_tokens") or 0),
-        "tool_calls": int(row.get("tool_calls") or 0),
+        "input_tokens": _as_int(row.get("input_tokens")),
+        "output_tokens": _as_int(row.get("output_tokens")),
+        "cache_read_tokens": _as_int(row.get("cache_read_tokens")),
+        "tool_calls": _as_int(row.get("tool_calls")),
         "elapsed_s": round(time.monotonic() - t0, 1),
     }
+
+
+def _safe_seat_call(**kwargs) -> dict:
+    try:
+        return run_council_seat(**kwargs)
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "family": kwargs.get("family", "unknown"), "ok": False, "state": "client_error",
+            "call_id": None, "lane_key": None, "error": str(exc)[:300], "answer": "",
+            "input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0, "tool_calls": 0, "elapsed_s": 0.0,
+        }
 
 
 def run_code_council(
@@ -135,12 +153,13 @@ def run_code_council(
     timeout_s: float = 300.0,
     max_concurrency: int | None = None,
 ) -> list[dict]:
+    norm_fams = tuple(dict.fromkeys(f.strip().lower() for f in families if f.strip()))
     results = []
-    workers = max(1, min(len(families), max_concurrency)) if max_concurrency else max(1, len(families))
+    workers = max(1, min(len(norm_fams), max_concurrency)) if max_concurrency else max(1, len(norm_fams))
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         futs = {
             pool.submit(
-                run_council_seat,
+                _safe_seat_call,
                 base_url=base_url,
                 token=token,
                 family=fam,
@@ -149,11 +168,11 @@ def run_code_council(
                 review_tier=review_tier,
                 timeout_s=timeout_s,
             ): fam
-            for fam in families
+            for fam in norm_fams
         }
         for fut in concurrent.futures.as_completed(futs):
             results.append(fut.result())
-    order = {fam: idx for idx, fam in enumerate(families)}
+    order = {fam: idx for idx, fam in enumerate(norm_fams)}
     results.sort(key=lambda item: order.get(item["family"], 999))
     return results
 
@@ -178,28 +197,32 @@ def run_deliberative_council(
         base_url=base_url, token=token, prompt=prompt, workspace_repos=workspace_repos,
         families=families, review_tier=review_tier, timeout_s=timeout_s, max_concurrency=max_concurrency,
     )
-    ok_seats = [s for s in seats if s.get("ok") and str(s.get("answer") or "").strip()]
+    ok_seats = sorted(
+        (s for s in seats if s.get("ok") and str(s.get("answer") or "").strip()),
+        key=lambda s: str(s["family"]).lower(),
+    )
     peer_reviews: list[dict] = []
     if len(ok_seats) >= 2:
-        for seat in ok_seats:
-            reviewer_fam = str(seat["family"])
+        def _run_peer(reviewer_fam: str) -> dict:
             labeled, label_map = anonymize_and_shuffle_seats(ok_seats, reviewer_family=reviewer_fam, seed=run_seed)
             if not labeled:
-                continue
-            peer_prompt = build_peer_review_prompt(topic=topic, labeled_responses=labeled)
-            peer_run = run_council_seat(
-                base_url=base_url, token=token, family=reviewer_fam, prompt=peer_prompt,
+                return {"reviewer_family": reviewer_fam, "ok": False, "label_to_family": {}}
+            peer_run = _safe_seat_call(
+                base_url=base_url, token=token, family=reviewer_fam,
+                prompt=build_peer_review_prompt(topic=topic, labeled_responses=labeled),
                 workspace_repos=[], review_tier=review_tier, timeout_s=min(timeout_s, 180.0),
             )
             parsed = parse_peer_ranking(peer_run.get("answer", ""), set(label_map)) if peer_run.get("ok") else {"ok": False}
-            peer_reviews.append({
-                "reviewer_family": reviewer_fam,
-                "call_id": peer_run.get("call_id"),
-                "lane_key": peer_run.get("lane_key"),
-                "label_to_family": label_map,
-                "output_tokens": peer_run.get("output_tokens", 0),
-                **parsed,
-            })
+            return {
+                "reviewer_family": reviewer_fam, "call_id": peer_run.get("call_id"),
+                "lane_key": peer_run.get("lane_key"), "label_to_family": label_map,
+                "output_tokens": peer_run.get("output_tokens", 0), "error": peer_run.get("error", ""), **parsed,
+            }
+
+        peer_workers = max(1, min(len(ok_seats), max_concurrency))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=peer_workers) as pool:
+            peer_reviews = list(pool.map(_run_peer, [str(s["family"]) for s in ok_seats]))
+
     leaderboard = compute_borda_leaderboard(peer_reviews)
     chair_result: dict | None = None
     if ok_seats:
@@ -207,18 +230,14 @@ def run_deliberative_council(
             topic=topic, seat_results=seats, leaderboard=leaderboard, peer_reviews=peer_reviews
         )
         chair_sel = {"alias": chair_alias} if chair_alias else {"family": ok_seats[0]["family"], "review_tier": review_tier}
-        chair_result = run_council_seat(
+        chair_result = _safe_seat_call(
             base_url=base_url, token=token, family="chairman", prompt=chair_prompt,
             workspace_repos=[], review_tier=review_tier, select_override=chair_sel, timeout_s=min(timeout_s, 240.0),
         )
     return {
-        "ok": bool(ok_seats),
-        "topic": topic,
-        "seed": run_seed,
-        "seats": seats,
-        "peer_reviews": peer_reviews,
-        "leaderboard": leaderboard,
-        "chairman": chair_result,
+        "ok": bool(ok_seats), "chairman_ok": bool(chair_result and chair_result.get("ok")),
+        "topic": topic, "seed": run_seed, "seats": seats, "peer_reviews": peer_reviews,
+        "leaderboard": leaderboard, "chairman": chair_result,
     }
 
 
@@ -226,17 +245,13 @@ def format_deliberation_markdown(report: dict, *, workspace_repos: list[str], ti
     lines = [f"# {title}", "", f"**Topic:** {report.get('topic', '')} | **Seed:** `{report.get('seed', '')}`", ""]
     chair = report.get("chairman")
     if isinstance(chair, dict) and chair.get("ok"):
-        lines.extend([
-            f"## Chairman Synthesis (`{chair.get('lane_key') or '-'}`, call `{chair.get('call_id') or '-'}`)",
-            "",
-            str(chair.get("answer") or "").strip(),
-            "",
-        ])
+        lines.extend([f"## Chairman Synthesis (`{chair.get('lane_key') or '-'}`, call `{chair.get('call_id') or '-'}`)", "", str(chair.get("answer") or "").strip(), ""])
+    elif isinstance(chair, dict):
+        lines.extend([f"## Chairman Synthesis FAILED (`{chair.get('state') or 'error'}`)", "", f"**Error:** `{chair.get('error') or 'unknown'}`", ""])
     board = report.get("leaderboard") or []
     if board:
         lines.extend(["## Blind Cross-Family Peer Leaderboard", "", "| Family | Borda Points | Avg Score | Peer Votes |", "|---|---|---|---|"])
-        for row in board:
-            lines.append(f"| `{row['family']}` | {row['borda_points']} | {row['avg_score']} | {row['peer_votes']} |")
+        lines.extend(f"| `{row['family']}` | {row['borda_points']} | {row['avg_score']} | {row['peer_votes']} |" for row in board)
         lines.append("")
     lines.append(format_markdown(report.get("seats") or [], workspace_repos=workspace_repos, title="Stage 1 Independent Seats"))
     return "\n".join(lines)
@@ -300,7 +315,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--title", default="Code-Grounded Multi-Family Council")
     parser.add_argument("--mode", choices=("panel", "deliberate"), default="panel")
     parser.add_argument("--chair-alias", default="blueprint_architect")
-    parser.add_argument("--max-concurrency", type=int, default=3)
+    parser.add_argument("--max-concurrency", type=int, default=None)
     parser.add_argument("--seed", default="")
     parser.add_argument("--out", help="Write Markdown report to path")
     parser.add_argument("--json-out", help="Write raw JSON results to path")
@@ -318,7 +333,7 @@ def main(argv: list[str] | None = None) -> int:
             base_url=args.url, token=token, topic=args.title, prompt=prompt,
             workspace_repos=repos, families=families, review_tier=args.review_tier,
             chair_alias=args.chair_alias or None, timeout_s=args.timeout_s,
-            max_concurrency=max(1, args.max_concurrency), seed=args.seed or None,
+            max_concurrency=max(1, args.max_concurrency) if args.max_concurrency else 3, seed=args.seed or None,
         )
         md = format_deliberation_markdown(report, workspace_repos=[_repo_label(r) for r in repos], title=args.title)
         if args.out:
@@ -341,7 +356,7 @@ def main(argv: list[str] | None = None) -> int:
         families=families,
         review_tier=args.review_tier,
         timeout_s=args.timeout_s,
-        max_concurrency=max(1, args.max_concurrency),
+        max_concurrency=max(1, args.max_concurrency) if args.max_concurrency else None,
     )
     md = format_markdown(results, workspace_repos=[_repo_label(r) for r in repos], title=args.title)
     if args.out:

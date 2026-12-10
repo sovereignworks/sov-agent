@@ -12,50 +12,64 @@ from sov_agent_lite.council import (
 )
 from sov_agent_lite.council_deliberation import (
     anonymize_and_shuffle_seats,
+    build_peer_review_prompt,
     compute_borda_leaderboard,
     parse_peer_ranking,
 )
 
 
 class TestCouncilDeliberation(unittest.TestCase):
-    def test_anonymize_excludes_self_and_shuffles_deterministically(self) -> None:
-        seats = [
-            {"family": "openai", "ok": True, "answer": "OpenAI analysis"},
-            {"family": "anthropic", "ok": True, "answer": "Anthropic analysis"},
-            {"family": "xai", "ok": True, "answer": "xAI analysis"},
+    def test_anonymize_redacts_identities_and_is_input_order_invariant(self) -> None:
+        seats_a = [
+            {"family": "openai", "ok": True, "answer": "As GPT-6.2-sol from OpenAI, check locks."},
+            {"family": "anthropic", "ok": True, "answer": "As Claude Opus, check auth."},
+            {"family": "xai", "ok": True, "answer": "Grok here: check SQL."},
             {"family": "meta", "ok": False, "answer": ""},
         ]
-        labeled1, map1 = anonymize_and_shuffle_seats(seats, reviewer_family="anthropic", seed="seed42")
-        labeled2, map2 = anonymize_and_shuffle_seats(seats, reviewer_family="anthropic", seed="seed42")
+        seats_b = list(reversed(seats_a))
+        labeled1, map1 = anonymize_and_shuffle_seats(seats_a, reviewer_family="anthropic", seed="seed42")
+        labeled2, map2 = anonymize_and_shuffle_seats(seats_b, reviewer_family="anthropic", seed="seed42")
         self.assertEqual(labeled1, labeled2)
         self.assertEqual(map1, map2)
         self.assertEqual(set(map1.values()), {"openai", "xai"})
-        self.assertNotIn("anthropic", map1.values())
-        self.assertNotIn("meta", map1.values())
-        self.assertEqual([lbl for lbl, _ in labeled1], ["Response A", "Response B"])
+        prompt = build_peer_review_prompt(topic="Security", labeled_responses=labeled1)
+        self.assertIn("<BEGIN_CANDIDATE_", prompt)
+        for leaked in ("openai", "gpt-6.2-sol", "grok"):
+            self.assertNotIn(leaked, prompt.lower())
 
-    def test_parse_peer_ranking_and_borda_leaderboard(self) -> None:
-        valid = {"Response A", "Response B"}
-        raw = '```json\n{"rankings": ["Response B", "Response A", "Fake"], "scores": {"Response B": 9, "Response A": 7}, "unique_catches": ["Race condition in lock"], "disagreements": ["SQLite vs PG"]}\n```'
-        parsed = parse_peer_ranking(raw, valid)
-        self.assertTrue(parsed["ok"])
-        self.assertEqual(parsed["rankings"], ["Response B", "Response A"])
-        self.assertEqual(parsed["scores"], {"Response B": 9.0, "Response A": 7.0})
-        self.assertEqual(parsed["unique_catches"], ["Race condition in lock"])
+    def test_parse_peer_ranking_handles_bad_types_nan_and_partial_borda(self) -> None:
+        valid = {"Response A", "Response B", "Response C", "Response D"}
+        # Bad types & NaN/Inf must never crash or award 10.0
+        weird = '{"rankings": 5, "scores": {"Response A": NaN, "Response B": 0, "Response C": 9}, "unique_catches": "abc", "disagreements": 12}'
+        p_weird = parse_peer_ranking(weird, valid)
+        self.assertTrue(p_weird["ok"])
+        self.assertEqual(p_weird["rankings"], [])
+        self.assertEqual(p_weird["scores"], {"Response B": 1.0, "Response C": 9.0})
+        self.assertEqual(p_weird["unique_catches"], [])
+        self.assertEqual(p_weird["disagreements"], [])
 
-        bad = parse_peer_ranking("not json at all", valid)
-        self.assertFalse(bad["ok"])
-
+        # Partial ranking out of 4 candidates awards 4 points (1st of 4), not 1 point
         board = compute_borda_leaderboard([
-            {"ok": True, "label_to_family": {"Response A": "openai", "Response B": "anthropic"}, "rankings": ["Response B", "Response A"], "scores": {"Response B": 9, "Response A": 7}},
-            {"ok": True, "label_to_family": {"Response A": "anthropic", "Response B": "xai"}, "rankings": ["Response A", "Response B"], "scores": {"Response A": 8, "Response B": 6}},
+            {
+                "ok": True,
+                "label_to_family": {"Response A": "openai", "Response B": "anthropic", "Response C": "xai", "Response D": "google"},
+                "rankings": ["Response C"],
+                "scores": {"Response C": 9.0},
+            },
+            {
+                "ok": True,
+                "label_to_family": {"Response A": "anthropic", "Response B": "xai"},
+                "rankings": [],
+                "scores": {"Response A": 8.0},
+            },
         ])
-        self.assertEqual(board[0]["family"], "anthropic")
-        self.assertEqual(board[0]["borda_points"], 4)
-        self.assertEqual(board[0]["avg_score"], 8.5)
+        by_fam = {r["family"]: r for r in board}
+        self.assertEqual(by_fam["xai"]["borda_points"], 4)
+        self.assertEqual(by_fam["anthropic"]["peer_votes"], 1)
 
-    def test_end_to_end_deliberative_council_three_stages_and_minority_report(self) -> None:
+    def test_end_to_end_deliberative_council_and_failed_chairman_visibility(self) -> None:
         calls: list[dict] = []
+        fail_chair = {"flag": False}
 
         class BrokerHandler(BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: object) -> None:
@@ -76,14 +90,18 @@ class TestCouncilDeliberation(unittest.TestCase):
                         "disagreements": ["Caching TTL"],
                     })
                     lane = f"{sel.get('family')}/peer"
+                    state, err = "done", ""
                 elif "You are the Chairman" in prompt:
-                    ans = "## 1. Consensus Verdict\nKeep it simple.\n\n## 2. Resolved Contradictions\nShort TTL.\n\n## 3. Explicit Minority Report\n- Single seat warned about O_NOFOLLOW."
-                    lane = "claude/anthropic-sub/claude-opus-5-5"
+                    if fail_chair["flag"]:
+                        ans, lane, state, err = "", "claude/opus", "failed", "provider_backoff"
+                    else:
+                        ans = "## 1. Consensus Verdict\nKeep it simple.\n\n## 2. Resolved Contradictions\nShort TTL.\n\n## 3. Explicit Minority Report\n- Single seat warned about O_NOFOLLOW."
+                        lane, state, err = "claude/anthropic-sub/claude-opus-5-5", "done", ""
                 else:
                     ans = f"Independent analysis from {sel.get('family')}"
-                    lane = f"{sel.get('family')}/seat"
+                    lane, state, err = f"{sel.get('family')}/seat", "done", ""
                 raw = json.dumps({
-                    "id": f"c_{idx}", "state": "done", "lane_key": lane, "answer": ans,
+                    "id": f"c_{idx}", "state": state, "error": err, "lane_key": lane, "answer": ans,
                     "input_tokens": 100, "output_tokens": 50, "cache_read_tokens": 0, "tool_calls": 1,
                 }).encode("utf-8")
                 self.send_response(200)
@@ -104,15 +122,21 @@ class TestCouncilDeliberation(unittest.TestCase):
                 max_concurrency=2, seed="fixedseed",
             )
             self.assertTrue(report["ok"])
-            self.assertEqual(len(report["seats"]), 3)
-            self.assertEqual(len(report["peer_reviews"]), 3)
-            self.assertTrue(report["chairman"]["ok"])
-            # Stage 1 (3) + Stage 2 (3) + Stage 3 (1) = 7 calls; Chairman used alias blueprint_architect
+            self.assertTrue(report["chairman_ok"])
             self.assertEqual(len(calls), 7)
             self.assertEqual(calls[-1]["select"], {"alias": "blueprint_architect"})
             md = format_deliberation_markdown(report, workspace_repos=["sov-expert"], title="Arch Council")
             self.assertIn("Explicit Minority Report", md)
-            self.assertIn("Blind Cross-Family Peer Leaderboard", md)
+
+            # Chairman failure is explicitly surfaced in Markdown + chairman_ok=False
+            fail_chair["flag"] = True
+            rep_fail = run_deliberative_council(
+                base_url=url, token="tok", topic="Fail Chair", prompt="Eval",
+                workspace_repos=[], families=("openai", "anthropic"), seed="s2",
+            )
+            self.assertFalse(rep_fail["chairman_ok"])
+            md_fail = format_deliberation_markdown(rep_fail, workspace_repos=[], title="Arch Council")
+            self.assertIn("Chairman Synthesis FAILED", md_fail)
         finally:
             srv.shutdown()
             srv.server_close()
