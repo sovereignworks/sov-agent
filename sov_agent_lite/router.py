@@ -321,7 +321,7 @@ class RouterStore:
                     return 200, row_dict
             lane = self._choose_lane(resolved_select, exclude_family, caller=caller, writable_workspace=writable_workspace, po_call=po_call)
             call_id, attempt_id = uuid.uuid4().hex, uuid.uuid4().hex
-            is_mem = self.db_path == ":memory:" or self.db_path.startswith("file::memory:")
+            is_mem = self.db_path == ":memory:" or "mode=memory" in self.db_path or self.db_path.startswith("file::memory:")
             trace_path = None if is_mem else str(Path(self.db_path).parent / "traces" / f"{call_id}.jsonl")
             self._conn.execute(
                 "INSERT INTO runs (id, caller, idempotency_key, request_hash, lane_key, family, review_tier, state, attempt_id, lease_until, created_at, updated_at, target_repo, target_branch, story_id, trace_path) VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -392,7 +392,7 @@ class RouterStore:
             cur = self._conn.execute("SELECT state FROM runs WHERE id=?", (call_id,)).fetchone()
             if cur is not None and cur["state"] != "cancelled":
                 def _s_int(val) -> int:
-                    return val if type(val) is int and val >= 0 else 0
+                    return min(val, (1 << 63) - 1) if type(val) is int and val >= 0 else 0
 
                 self._conn.execute(
                     "UPDATE runs SET state=?, answer=?, error=?, session_id=?, input_tokens=?, output_tokens=?, cache_read_tokens=?, tool_calls=?, tool_errors=?, trace_path=COALESCE(?, trace_path), updated_at=?, finished_at=? WHERE id=?",

@@ -92,8 +92,10 @@ class TraceRecorder:
             return
         try:
             self.trace_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.chmod(self.trace_path.parent, 0o700)
             flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
             fd = os.open(self.trace_path, flags, 0o600)
+            os.fchmod(fd, 0o600)
             self._fh = os.fdopen(fd, "w", encoding="utf-8", errors="backslashreplace")
         except OSError:
             self._fh = None
@@ -159,6 +161,7 @@ class TraceRecorder:
         self.terminal_result = {
             "result": obj.get("result") if isinstance(obj.get("result"), str) else "",
             "is_error": bool(obj.get("is_error")),
+            "subtype": str(obj.get("subtype") or "").strip().lower(),
             "session_id": obj.get("session_id") if isinstance(obj.get("session_id"), str) else None,
         }
         if isinstance(obj.get("usage"), dict):

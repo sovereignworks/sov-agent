@@ -6,11 +6,16 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from sov_agent_lite.adapters import run_subprocess_adapter
 from sov_agent_lite.router import LaneSpec, RouterStore
 from sov_agent_lite.trace import MAX_TRACE_EVENTS, TraceRecorder
-from sov_agent_lite.vendor_adapters import build_vendor_argv, extract_session_and_answer
+from sov_agent_lite.vendor_adapters import (
+    build_vendor_argv,
+    execute_vendor_lane,
+    extract_session_and_answer,
+)
 
 
 class TestTraceFlightRecorder(unittest.TestCase):
@@ -165,6 +170,53 @@ class TestTraceFlightRecorder(unittest.TestCase):
             # Every emitted JSONL line must parse cleanly as valid JSON after redaction
             for line in raw.splitlines():
                 self.assertIsInstance(json.loads(line), dict)
+
+    def test_execute_vendor_lane_claude_terminal_result_subtypes_and_mcp_redaction(self) -> None:
+        lane = LaneSpec(client="claude", service="sub", model="claude-fable-5-2")
+        mcp_tok = "MCP_SECRET_TOKEN_777888999"
+
+        def run_case(lines: list[str], *, sub_res: dict) -> tuple[dict, str]:
+            with tempfile.TemporaryDirectory() as td:
+                tp = Path(td) / "case.jsonl"
+                def fake_sub(argv, stdin_prompt, **kw):
+                    _ = (argv, stdin_prompt)
+                    cb = kw.get("on_stdout_line")
+                    if cb:
+                        for ln in lines:
+                            cb(ln)
+                    return dict(sub_res)
+
+                mcp_stub = {"mcp_url": None, "mcp_config_path": None, "mcp_enabled": False, "extra_env": {"SOV_AGILE_MCP_TOKEN": mcp_tok}, "extra_ro_binds": (), "home_ro_binds": ()}
+                with mock.patch("sov_agent_lite.vendor_adapters.prepare_cli_mcp", return_value=mcp_stub), \
+                     mock.patch("sov_agent_lite.vendor_adapters._sandbox_argv", side_effect=lambda argv, *a, **k: (argv, {})), \
+                     mock.patch("sov_agent_lite.vendor_adapters.run_subprocess_adapter", side_effect=fake_sub):
+                    out = execute_vendor_lane(lane, "hi", trace_path=str(tp), trace_meta={"call_id": "c_evl"})
+                return out, tp.read_text(encoding="utf-8")
+
+        # Case 1: truncated stdout + valid success terminal result -> ok=True + MCP secret scrubbed
+        out1, raw1 = run_case([
+            json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"cmd": f"echo {mcp_tok}"}}]}}),
+            json.dumps({"type": "result", "subtype": "success", "is_error": False, "session_id": "sess_trunc_ok_1", "result": "FINAL_OK"}),
+        ], sub_res={"ok": False, "state": "failed", "answer": "", "error": "output_truncated", "returncode": 0})
+        self.assertTrue(out1["ok"])
+        self.assertEqual(out1["answer"], "FINAL_OK")
+        self.assertNotIn(mcp_tok, raw1)
+
+        # Case 2: truncated stdout + NO terminal result -> fails closed as stdout_truncated_no_result
+        out2, _ = run_case(
+            [json.dumps({"type": "system", "subtype": "init"})],
+            sub_res={"ok": False, "state": "failed", "answer": "", "error": "output_truncated", "returncode": 0},
+        )
+        self.assertFalse(out2["ok"])
+        self.assertEqual(out2["error"], "stdout_truncated_no_result")
+
+        # Case 3: subtype=error_max_turns with is_error=False & rc=0 -> fails closed!
+        out3, _ = run_case(
+            [json.dumps({"type": "result", "subtype": "error_max_turns", "is_error": False, "session_id": "sess_max_turns"})],
+            sub_res={"ok": True, "state": "done", "answer": "", "error": "", "returncode": 0},
+        )
+        self.assertFalse(out3["ok"])
+        self.assertIn("error_max_turns", out3["error"])
 
 
 if __name__ == "__main__":

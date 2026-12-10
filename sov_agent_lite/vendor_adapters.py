@@ -380,9 +380,13 @@ def execute_vendor_lane(
             fd = os.open(prompt_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(prompt)
-        cred_secrets = tuple(lane_env.values())
         effective_mode = workspace_mode if workspace_mode is not None else ("writable" if writable_workspace else "none")
         mcp_prep = prepare_cli_mcp(client, agile_mcp, resources)
+        mcp_secret_vals = tuple(
+            v for k, v in mcp_prep["extra_env"].items()
+            if any(tok in k.upper() for tok in ("TOKEN", "SECRET", "KEY", "PASS", "AUTH"))
+        )
+        cred_secrets = (*lane_env.values(), *mcp_secret_vals)
         lane_env.update(mcp_prep["extra_env"])
         meta = dict(trace_meta or {})
         meta.setdefault("prompt", prompt)
@@ -442,18 +446,27 @@ def execute_vendor_lane(
     term = recorder.terminal_result if (client == "claude" and recorder is not None) else None
     if term is not None:
         session_id = _valid_session(term.get("session_id"))
-        answer = str(term.get("result") or "").strip()
-        structured_err = (answer or "claude_result_error") if term.get("is_error") else ""
+        answer = str(term.get("result") or "").encode("utf-8", "replace").decode("utf-8").strip()
+        subtype = str(term.get("subtype") or "")
+        bad_sub = bool(subtype and subtype != "success")
+        if term.get("is_error") or bad_sub or not answer:
+            structured_err = _extract_error(raw_output) or answer or (f"claude_{subtype}" if bad_sub else "claude_empty_result")
+        else:
+            structured_err = ""
     else:
         session_id, answer = extract_session_and_answer(client, raw_output)
+        answer = answer.encode("utf-8", "replace").decode("utf-8")
         structured_err = _extract_error(raw_output) if not answer.strip() else ""
     ok = bool(result.get("ok"))
     state = str(result.get("state") or ("done" if ok else "failed"))
-    error = str(result.get("error") or "")
-    if error == "output_truncated" and term is not None and not term.get("is_error") and result.get("returncode") == 0:
-        ok, state, error = True, "done", ""
-    elif error == "output_truncated" and client == "claude" and term is None:
-        ok, state, answer, error = False, "failed", "", "stdout_truncated_no_result"
+    error = str(result.get("error") or "").encode("utf-8", "replace").decode("utf-8")
+    if error == "output_truncated":
+        if term is not None and not structured_err and answer and result.get("returncode") == 0:
+            ok, state, error = True, "done", ""
+        elif structured_err:
+            ok, state, answer, error = False, "failed", "", structured_err
+        elif client == "claude" and term is None:
+            ok, state, answer, error = False, "failed", "", "stdout_truncated_no_result"
     if ok and structured_err:
         ok, state, answer, error = False, "failed", "", structured_err
     if ok and state == "done":
