@@ -38,6 +38,13 @@ def _http_json(method: str, url: str, token: str, payload: dict | None = None, t
         return exc.code, body
 
 
+def _as_int(val: object) -> int:
+    try:
+        return int(float(val)) if val is not None else 0  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 def run_council_seat(
     *,
     base_url: str,
@@ -46,13 +53,14 @@ def run_council_seat(
     prompt: str,
     workspace_repos: list[str],
     review_tier: str = "top",
+    select_override: dict | None = None,
     timeout_s: float = 300.0,
     poll_interval_s: float = 2.0,
 ) -> dict:
     t0 = time.monotonic()
     payload: dict = {
         "prompt": prompt,
-        "select": {"family": family, "review_tier": review_tier},
+        "select": dict(select_override) if select_override else {"family": family, "review_tier": review_tier},
         "input_tiers": ["external_ok"],
         "writable_workspace": False,
         "wait_s": 0,
@@ -99,14 +107,11 @@ def run_council_seat(
         if st == 200 and isinstance(polled, dict):
             row = polled
     return {
-        "family": family,
-        "ok": row.get("state") == "done",
-        "state": str(row.get("state") or "unknown"),
-        "call_id": call_id,
-        "lane_key": row.get("lane_key"),
-        "error": str(row.get("error") or ""),
-        "answer": str(row.get("answer") or ""),
-        "elapsed_s": round(time.monotonic() - t0, 1),
+        "family": family, "ok": row.get("state") == "done", "state": str(row.get("state") or "unknown"),
+        "call_id": call_id, "lane_key": row.get("lane_key"), "error": str(row.get("error") or ""),
+        "answer": str(row.get("answer") or ""), "input_tokens": _as_int(row.get("input_tokens")),
+        "output_tokens": _as_int(row.get("output_tokens")), "cache_read_tokens": _as_int(row.get("cache_read_tokens")),
+        "tool_calls": _as_int(row.get("tool_calls")), "elapsed_s": round(time.monotonic() - t0, 1),
     }
 
 
@@ -119,26 +124,17 @@ def run_code_council(
     families: tuple[str, ...] = DEFAULT_FAMILIES,
     review_tier: str = "top",
     timeout_s: float = 300.0,
+    max_concurrency: int | None = None,
 ) -> list[dict]:
-    results = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(families))) as pool:
-        futs = {
-            pool.submit(
-                run_council_seat,
-                base_url=base_url,
-                token=token,
-                family=fam,
-                prompt=prompt,
-                workspace_repos=workspace_repos,
-                review_tier=review_tier,
-                timeout_s=timeout_s,
-            ): fam
-            for fam in families
-        }
-        for fut in concurrent.futures.as_completed(futs):
-            results.append(fut.result())
-    order = {fam: idx for idx, fam in enumerate(families)}
-    results.sort(key=lambda item: order.get(item["family"], 999))
+    norm_fams = tuple(dict.fromkeys(f.strip().lower() for f in families if f.strip()))
+    workers = max(1, min(len(norm_fams), max_concurrency)) if max_concurrency else max(1, len(norm_fams))
+    def _call(fam: str) -> dict:
+        try:
+            return run_council_seat(base_url=base_url, token=token, family=fam, prompt=prompt, workspace_repos=workspace_repos, review_tier=review_tier, timeout_s=timeout_s)
+        except Exception as exc:  # noqa: BLE001
+            return {"family": fam, "ok": False, "state": "client_error", "call_id": None, "lane_key": None, "error": str(exc)[:300], "answer": "", "input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0, "tool_calls": 0, "elapsed_s": 0.0}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        results = list(pool.map(_call, norm_fams))
     return results
 
 
@@ -196,6 +192,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--families", default=",".join(DEFAULT_FAMILIES))
     parser.add_argument("--review-tier", default="top")
     parser.add_argument("--timeout-s", type=float, default=300.0)
+    parser.add_argument("--max-concurrency", type=int, default=None)
     parser.add_argument("--prompt-file", required=True)
     parser.add_argument("--title", default="Code-Grounded Multi-Family Council")
     parser.add_argument("--out", help="Write Markdown report to path")
@@ -217,6 +214,7 @@ def main(argv: list[str] | None = None) -> int:
         families=families,
         review_tier=args.review_tier,
         timeout_s=args.timeout_s,
+        max_concurrency=max(1, args.max_concurrency) if args.max_concurrency else None,
     )
     md = format_markdown(results, workspace_repos=[_repo_label(r) for r in repos], title=args.title)
     if args.out:
