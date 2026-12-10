@@ -14,6 +14,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import resilience
 from .adapters import kill_process_group
 from .mcp_inject import (
     normalize_agile_mcp_config,
@@ -182,6 +183,8 @@ class RouterStore:
             ):
                 if col not in run_cols:
                     self._conn.execute(f"ALTER TABLE runs ADD COLUMN {col} {ddl}")
+            resilience.ensure_resilience_tables(self._conn)
+            self._last_sweep_at = 0.0
 
     def close(self) -> None:
         with self.lock:
@@ -205,7 +208,7 @@ class RouterStore:
                     "UPDATE runs SET state='in_doubt', error='orphan_lease_expired', updated_at=?, finished_at=? WHERE id=?",
                     (now, now, row["id"]),
                 )
-            return len(rows)
+            return len(rows) + resilience.sweep_stale_in_doubt(self._conn, now=now)
 
     @staticmethod
     def validate_call_binding(target_repo, target_branch, story_id) -> None:
@@ -266,7 +269,7 @@ class RouterStore:
 
     def _choose_lane(self, candidates: tuple[dict[str, str], ...], exclude_family: str | None, *, caller: str, writable_workspace: bool, po_call: bool = False) -> LaneSpec:
         policy = self.caller_policies.get(caller) or {}
-        allowed_clients = policy.get("allowed_clients")
+        allowed_clients, backoffs = policy.get("allowed_clients"), resilience.active_lane_backoffs(self._conn)
         matched_disallowed = False
         matched_allowed = False
         for sel in candidates:
@@ -280,6 +283,8 @@ class RouterStore:
                     matched_disallowed = True
                     continue
                 matched_allowed = True
+                if lane.key in backoffs:
+                    continue
                 n = int(self._conn.execute("SELECT count(*) AS n FROM runs WHERE lane_key=? AND state IN ('running', 'cancelling')", (lane.key,)).fetchone()["n"])
                 if n < lane.workers:
                     return lane
@@ -337,10 +342,15 @@ class RouterStore:
 
     def capacity_snapshot(self) -> dict:
         with self.lock:
+            now = time.time()
+            if now - self._last_sweep_at >= 60.0:
+                resilience.sweep_stale_in_doubt(self._conn, now=now)
+                self._last_sweep_at = now
+            daily, backoffs = resilience.daily_lane_counts(self._conn, now=now), resilience.active_lane_backoffs(self._conn, now=now)
             snap = {}
             for lane in self.lanes:
                 n = int(self._conn.execute("SELECT count(*) AS n FROM runs WHERE lane_key=? AND state IN ('running', 'cancelling')", (lane.key,)).fetchone()["n"])
-                snap[lane.key] = {"client": lane.client, "family": lane.family, "model": lane.model, "review_tier": lane.review_tier, "allowed_roles": list(lane.allowed_roles), "workers": lane.workers, "running": n}
+                snap[lane.key] = {"client": lane.client, "family": lane.family, "model": lane.model, "review_tier": lane.review_tier, "allowed_roles": list(lane.allowed_roles), "workers": lane.workers, "running": n, "calls_today": daily.get(lane.key, 0), "paused_until": backoffs.get(lane.key)}
             return {
                 "ok": True,
                 "lanes": snap,
@@ -470,14 +480,17 @@ class RouterStore:
                 def _s_int(val) -> int:
                     return min(val, (1 << 63) - 1) if type(val) is int and val >= 0 else 0
 
+                err_redacted, ans_text = redact_log_text(str(result.get("error") or "")), str(result.get("answer") or "")
                 self._conn.execute(
                     "UPDATE runs SET state=?, answer=?, error=?, session_id=?, input_tokens=?, output_tokens=?, cache_read_tokens=?, tool_calls=?, tool_errors=?, trace_path=COALESCE(?, trace_path), updated_at=?, finished_at=? WHERE id=?",
                     (
-                        state, str(result.get("answer") or ""), redact_log_text(str(result.get("error") or "")), result.get("session_id"),
+                        state, ans_text, err_redacted, result.get("session_id"),
                         _s_int(result.get("input_tokens")), _s_int(result.get("output_tokens")), _s_int(result.get("cache_read_tokens")),
                         _s_int(result.get("tool_calls")), _s_int(result.get("tool_errors")), result.get("trace_path"), now, now, call_id,
                     ),
                 )
+                if state != "done" and (backoff_s := resilience.classify_quota_backoff_s(err_redacted, ans_text)):
+                    resilience.record_lane_backoff(self._conn, lane.key, backoff_s, now=now)
                 if "workspace_patch" in result:
                     self._conn.execute(
                         "INSERT OR REPLACE INTO run_workspace_artifacts (run_id, base_sha, changed_files_json, patch, patch_sha256) VALUES (?, ?, ?, ?, ?)",
