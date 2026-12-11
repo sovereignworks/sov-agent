@@ -50,6 +50,12 @@ class LocalHttpLaneTests(unittest.TestCase):
                     self.send_header("Location", "http://127.0.0.1:9/evil")
                     self.end_headers()
                     return
+                if state["mode"] == "drop":
+                    self.send_response(200)
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    self.wfile.write(b"a\r\n{")
+                    return
                 if state["mode"] == "503":
                     self.send_response(503)
                     self.end_headers()
@@ -91,6 +97,11 @@ class LocalHttpLaneTests(unittest.TestCase):
                 r_redir = execute_vendor_lane(local_lane, "hi")
                 self.assertFalse(r_redir["ok"])
                 self.assertIn("http_302", r_redir["error"])
+
+                state["mode"] = "drop"
+                r_drop = execute_vendor_lane(local_lane, "hi")
+                self.assertFalse(r_drop["ok"])
+                self.assertIn("local_http_error", r_drop["error"])
 
                 state["mode"] = "503"
                 _, r2 = store.submit_call("publishing", "Describe again", select={"alias": "publishing_alt_text"}, attachments=att, wait_s=5.0)

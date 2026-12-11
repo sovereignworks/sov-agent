@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import os
 import signal
@@ -246,7 +247,7 @@ def run_openai_http_adapter(
         if isinstance(exc.reason, TimeoutError):
             return {"ok": False, "state": "in_doubt", "answer": "", "error": "timeout", "timed_out": True}
         return {"ok": False, "state": "failed", "answer": "", "error": redact_log_text(f"local_http_error: {exc.reason}")}
-    except OSError as exc:
+    except (OSError, http.client.HTTPException) as exc:
         return {"ok": False, "state": "failed", "answer": "", "error": redact_log_text(f"local_http_error: {exc}")}
     if len(raw) > max_bytes:
         return {"ok": False, "state": "failed", "answer": "", "error": "output_truncated"}
