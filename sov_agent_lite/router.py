@@ -190,18 +190,8 @@ class RouterStore:
     def reap_orphans(self) -> int:
         now = time.time()
         with self.lock:
-            rows = self._conn.execute(
-                "SELECT id, child_pgid, child_start_ticks FROM runs WHERE state IN ('running', 'cancelling') AND lease_until < ?",
-                (now,),
-            ).fetchall()
-            for row in rows:
-                if row["child_pgid"]:
-                    kill_process_group(row["child_pgid"], grace_s=0.1, expected_ticks=row["child_start_ticks"])
-                self._conn.execute(
-                    "UPDATE runs SET state='in_doubt', error='orphan_lease_expired', updated_at=?, finished_at=? WHERE id=?",
-                    (now, now, row["id"]),
-                )
-            return len(rows) + resilience.sweep_stale_in_doubt(self._conn, now=now)
+            reaped = resilience.reap_expired_running(self._conn, now=now, on_kill=lambda pgid, ticks: kill_process_group(pgid, grace_s=0.1, expected_ticks=ticks))
+            return reaped + resilience.sweep_stale_in_doubt(self._conn, now=now)
 
     @staticmethod
     def validate_call_binding(target_repo, target_branch, story_id) -> None:
@@ -273,6 +263,8 @@ class RouterStore:
                 if lane.key in backoffs:
                     continue
                 n = int(self._conn.execute("SELECT count(*) AS n FROM runs WHERE lane_key=? AND state IN ('running', 'cancelling')", (lane.key,)).fetchone()["n"])
+                if n >= lane.workers and resilience.reap_expired_running(self._conn, on_kill=lambda pgid, ticks: kill_process_group(pgid, grace_s=0.1, expected_ticks=ticks)):
+                    n = int(self._conn.execute("SELECT count(*) AS n FROM runs WHERE lane_key=? AND state IN ('running', 'cancelling')", (lane.key,)).fetchone()["n"])
                 if n < lane.workers:
                     return lane
         if matched_disallowed and not matched_allowed:
@@ -329,7 +321,9 @@ class RouterStore:
 
     def capacity_snapshot(self) -> dict:
         with self.lock:
-            self._last_sweep_at, daily, backoffs, daily_callers = resilience.sweep_and_collect_metrics(self._conn, self._last_sweep_at)
+            self._last_sweep_at, daily, backoffs, daily_callers = resilience.sweep_and_collect_metrics(
+                self._conn, self._last_sweep_at, on_kill=lambda pgid, ticks: kill_process_group(pgid, grace_s=0.1, expected_ticks=ticks)
+            )
             snap = {
                 lane.key: {
                     "client": lane.client, "family": lane.family, "model": lane.model, "review_tier": lane.review_tier,
@@ -379,6 +373,9 @@ class RouterStore:
         resolved_alias = str(select.get("alias") or "").strip() or None if isinstance(select, dict) and select.get("alias") else None
         hash_select = None if not select else (dict(resolved_candidates[0]) if len(resolved_candidates) == 1 else [dict(c) for c in resolved_candidates])
         hash_obj: dict = {"p": prompt, "s": hash_select, "w": writable_workspace, "ws": workspace_spec}
+        for hk, hv in (("ef", exclude_family), ("rs", resume_session_id), ("eff", effort), ("tr", target_repo), ("tb", target_branch), ("sid", story_id)):
+            if hv is not None:
+                hash_obj[hk] = hv
         if validated_att:
             hash_obj["a"] = [[m, hashlib.sha256(b).hexdigest()] for m, b in validated_att]
         req_hash = hashlib.sha256(json.dumps(hash_obj, sort_keys=True).encode()).hexdigest()
@@ -419,9 +416,17 @@ class RouterStore:
 
         def on_spawn(pid: int, pgid: int, ticks: str | None) -> None:
             with self.lock:
+                cur = self._conn.execute("SELECT state FROM runs WHERE id=?", (call_id,)).fetchone()
+                if cur is not None and cur["state"] == "cancelled":
+                    kill_process_group(pgid, grace_s=0.1, expected_ticks=ticks, force_group=True)
+                    return
                 self._conn.execute("UPDATE runs SET child_pid=?, child_pgid=?, child_start_ticks=?, updated_at=? WHERE id=?", (pid, pgid, ticks, time.time(), call_id))
 
         def invoke(ws_path: Path | None, ws_mode: str | None) -> dict:
+            with self.lock:
+                cur = self._conn.execute("SELECT state FROM runs WHERE id=?", (call_id,)).fetchone()
+                if cur is not None and cur["state"] == "cancelled":
+                    return {"ok": False, "state": "cancelled", "answer": "", "error": "cancelled", "session_id": None}
             params = inspect.signature(self.executor).parameters
             has_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
             if writable_workspace and not (has_kw or "writable_workspace" in params):

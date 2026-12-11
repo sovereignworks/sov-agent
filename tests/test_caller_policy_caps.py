@@ -102,6 +102,12 @@ class TestCallerPolicyCaps(unittest.TestCase):
 
                 st_model_no, err_m = self._req(port, "POST", "/v1/calls", "tok_hq_test_123456", {"prompt": "plan", "select": {"client": "codex", "model": "gpt-6-pro-disallowed"}, "wait_s": 1})
                 self.assertEqual((st_model_no, err_m["error"]), (403, "forbidden"))
+                st_tiers_bad, _ = self._req(port, "POST", "/v1/calls", "tok_hq_test_123456", {"prompt": "plan", "input_tiers": {"bad": 1}, "wait_s": 1})
+                self.assertEqual(st_tiers_bad, 400)
+                st_i1, b_i1 = self._req(port, "POST", "/v1/calls", "tok_hq_test_123456", {"prompt": "p", "story_id": "A", "idempotency_key": "k-bind", "wait_s": 2})
+                st_i2, _ = self._req(port, "POST", "/v1/calls", "tok_hq_test_123456", {"prompt": "p", "story_id": "B", "idempotency_key": "k-bind", "wait_s": 2})
+                st_i3, _ = self._req(port, "POST", "/v1/calls", "tok_hq_test_123456", {"prompt": "p", "story_id": "A", "exclude_family": "openai", "idempotency_key": "k-bind", "wait_s": 2})
+                self.assertEqual((st_i1, b_i1["state"], st_i2, st_i3), (200, "done", 409, 409))
             finally:
                 srv.shutdown()
                 srv.server_close()

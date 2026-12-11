@@ -64,7 +64,9 @@ def _submit(store: RouterStore, caller: str, data: dict) -> tuple[int, dict]:
     if isinstance(wait_s, bool) or not isinstance(wait_s, (int, float)) or not math.isfinite(wait_s) or not 0 <= wait_s <= 60.0:
         raise ValueError("invalid_timeout")
     body = dict(data)
-    body.pop("input_tiers", None)
+    tiers = body.pop("input_tiers", None)
+    if tiers is not None and (not isinstance(tiers, list) or len(tiers) > 16 or any(not isinstance(t, str) or not t.strip() for t in tiers)):
+        raise ValueError("invalid_input_tiers")
     return store.submit_call(caller, **body)
 
 
