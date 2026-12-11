@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import json
 import struct
+import sys
 import threading
 import unittest
 import urllib.error
@@ -11,11 +12,12 @@ import urllib.request
 import zlib
 from contextlib import ExitStack
 from pathlib import Path
+from unittest.mock import patch
 
 from sov_agent_lite.privacy import materialize_attachments, validate_attachments
 from sov_agent_lite.router import LaneSpec, RouterStore
 from sov_agent_lite.server import create_server
-from sov_agent_lite.vendor_adapters import build_vendor_argv
+from sov_agent_lite.vendor_adapters import build_vendor_argv, execute_vendor_lane
 
 
 def _tiny_png(rgb: tuple[int, int, int] = (220, 20, 20)) -> bytes:
@@ -58,9 +60,34 @@ class VisionAttachmentsTests(unittest.TestCase):
         self.assertEqual(codex_argv[-1], "-")
 
         pjson = json.dumps([{"type": "text", "text": "hi"}, {"type": "resource_link", "uri": "file:///tmp/a/img_0.png", "name": "img_0.png", "mimeType": "image/png"}])
-        grok_argv = build_vendor_argv("grok", "grok-4.7", prompt_json=pjson, prompt_file="/tmp/ignored.txt")
+        grok_argv = build_vendor_argv("grok", "grok-4.7", workspace="/tmp/a", workspace_mode="none", prompt_json=pjson, prompt_file="/tmp/ignored.txt")
         self.assertIn("--prompt-json", grok_argv)
         self.assertNotIn("--prompt-file", grok_argv)
+        self.assertIn("--cwd", grok_argv)
+        self.assertEqual(grok_argv[grok_argv.index("--cwd") + 1], "/tmp/a")
+        self.assertNotIn("Read,", grok_argv[grok_argv.index("--disallowed-tools") + 1])
+
+    def test_execute_vendor_lane_grok_attachments_binds_att_dir_as_cwd(self) -> None:
+        captured: dict = {}
+
+        def fake_run(argv, prompt, **kw):
+            captured["argv"] = list(argv)
+            captured["cwd"] = kw.get("cwd")
+            captured["img_exists"] = Path(str(kw.get("cwd")), "img_0.png").is_file()
+            return {"ok": True, "state": "done", "answer": '{"type":"text","data":"red and blue"}', "error": "", "returncode": 0}
+
+        lane = LaneSpec(client="grok", service="xai-sub", model="grok-4.7")
+        with patch("sov_agent_lite.vendor_sandbox.shutil.which", return_value=sys.executable), patch("sov_agent_lite.vendor_adapters.run_subprocess_adapter", side_effect=fake_run):
+            res = execute_vendor_lane(lane, "describe", attachments=(("image/png", _tiny_png()),))
+        self.assertTrue(res["ok"])
+        att_dir = str(captured["cwd"])
+        self.assertTrue(captured["img_exists"])
+        self.assertIn("sov-att-", att_dir)
+        argv = captured["argv"]
+        self.assertEqual(argv[argv.index("--chdir") + 1], att_dir)
+        self.assertEqual(argv[argv.index("--cwd") + 1], att_dir)
+        pjson = json.loads(argv[argv.index("--prompt-json") + 1])
+        self.assertEqual(pjson[1]["uri"], f"file://{att_dir}/img_0.png")
 
     def test_http_routing_vision_cross_family_and_idempotency(self) -> None:
         seen: list[tuple[str, int]] = []

@@ -117,7 +117,7 @@ def build_vendor_argv(
             argv.extend(["--session-id", resume_session_id])
     elif name in ("grok", "grok-build"):
         argv = [bin_name, "--output-format", "streaming-json", *model_args]
-        if workspace and workspace_mode != "none":
+        if workspace and (workspace_mode != "none" or prompt_json):
             argv.extend(["--cwd", os.fspath(workspace)])
         if workspace_mode == "writable":
             argv.extend(["--permission-mode", "bypassPermissions", "--always-approve"])
@@ -126,7 +126,8 @@ def build_vendor_argv(
         elif mcp_enabled:
             argv.extend(["--permission-mode", "bypassPermissions", "--always-approve", "--disallowed-tools", "Read,Glob,Grep,Edit,Write,NotebookEdit,Bash"])
         elif workspace_mode == "none":
-            argv.extend(["--permission-mode", "dontAsk", "--disallowed-tools", "Read,Glob,Grep,Edit,Write,NotebookEdit,Bash", "--no-memory", "--no-subagents"])
+            dis = "Glob,Grep,Edit,Write,NotebookEdit,Bash" if prompt_json else "Read,Glob,Grep,Edit,Write,NotebookEdit,Bash"
+            argv.extend(["--permission-mode", "dontAsk", "--disallowed-tools", dis, "--no-memory", "--no-subagents"])
         if prompt_json:
             argv.extend(["--prompt-json", prompt_json])
         elif prompt_file:
@@ -348,11 +349,14 @@ def execute_vendor_lane(
         if resume_session_id is not None:
             validate_session_id(resume_session_id)
         run_cwd = os.path.abspath(os.fspath(cwd)) if cwd is not None else resources.enter_context(tempfile.TemporaryDirectory(prefix="sov-agent-work-"))
+        effective_mode = workspace_mode if workspace_mode is not None else ("writable" if writable_workspace else "none")
         att_dir, image_files = materialize_attachments(attachments, resources) if attachments else (None, [])
         if image_files and client not in VISION_CLIENTS:
             raise ValueError(f"attachments_unsupported_for_client:{client}")
         prompt_file = prompt_json = None
         if client in ("grok", "grok-build") and image_files:
+            if effective_mode == "none" and att_dir:
+                run_cwd = att_dir
             blocks = [{"type": "text", "text": prompt}, *[{"type": "resource_link", "uri": f"file://{p}", "name": os.path.basename(p), "mimeType": m} for p, m in image_files]]
             prompt_json = json.dumps(blocks, ensure_ascii=False, separators=(",", ":"))
             if len(prompt_json.encode("utf-8")) > 100_000:
@@ -360,15 +364,10 @@ def execute_vendor_lane(
         elif client in ("muse", "grok", "grok-build"):
             folder = resources.enter_context(tempfile.TemporaryDirectory(prefix="provider-prompt-"))
             prompt_file = os.path.join(folder, "prompt.txt")
-            fd = os.open(prompt_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            with os.fdopen(os.open(prompt_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as fh:
                 fh.write(prompt)
-        effective_mode = workspace_mode if workspace_mode is not None else ("writable" if writable_workspace else "none")
         mcp_prep = prepare_cli_mcp(client, agile_mcp, resources)
-        mcp_secret_vals = tuple(
-            v for k, v in mcp_prep["extra_env"].items()
-            if any(tok in k.upper() for tok in ("TOKEN", "SECRET", "KEY", "PASS", "AUTH"))
-        )
+        mcp_secret_vals = tuple(v for k, v in mcp_prep["extra_env"].items() if any(tok in k.upper() for tok in ("TOKEN", "SECRET", "KEY", "PASS", "AUTH")))
         cred_secrets = (*lane_env.values(), *mcp_secret_vals)
         lane_env.update(mcp_prep["extra_env"])
         meta = dict(trace_meta or {})
