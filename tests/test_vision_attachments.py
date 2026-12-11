@@ -58,9 +58,12 @@ class VisionAttachmentsTests(unittest.TestCase):
         self.assertEqual(codex_argv[-1], "-")
 
         pjson = json.dumps([{"type": "text", "text": "hi"}, {"type": "resource_link", "uri": "file:///tmp/a/img_0.png", "name": "img_0.png", "mimeType": "image/png"}])
-        grok_argv = build_vendor_argv("grok", "grok-4.7", prompt_json=pjson, prompt_file="/tmp/ignored.txt")
+        grok_argv = build_vendor_argv("grok", "grok-4.7", workspace="/tmp/a", workspace_mode="none", prompt_json=pjson, prompt_file="/tmp/ignored.txt")
         self.assertIn("--prompt-json", grok_argv)
         self.assertNotIn("--prompt-file", grok_argv)
+        self.assertIn("--cwd", grok_argv)
+        self.assertEqual(grok_argv[grok_argv.index("--cwd") + 1], "/tmp/a")
+        self.assertNotIn("Read,", grok_argv[grok_argv.index("--disallowed-tools") + 1])
 
     def test_http_routing_vision_cross_family_and_idempotency(self) -> None:
         seen: list[tuple[str, int]] = []
