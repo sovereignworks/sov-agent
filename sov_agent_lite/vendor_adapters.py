@@ -7,7 +7,7 @@ import re
 import tempfile
 from contextlib import ExitStack
 
-from .adapters import run_subprocess_adapter
+from .adapters import run_openai_http_adapter, run_subprocess_adapter
 from .mcp_inject import prepare_cli_mcp
 from .privacy import materialize_attachments, read_secret_file, redact_log_text
 from .trace import TraceRecorder
@@ -17,8 +17,8 @@ SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{7,127}$")
 _SESSION_KEYS = ("session_id", "thread_id", "conversation_id", "sessionId", "sessionID", "threadId", "conversationId")
 _ANSWER_KEYS = ("answer", "response", "result", "text", "content")
 _MAX_DEPTH = 16
-VISION_CLIENTS = frozenset({"codex", "grok", "grok-build"})
-CLIENT_FAMILY: dict[str, str] = {"codex": "openai", "claude": "anthropic", "agy": "google", "grok": "xai", "grok-build": "xai", "muse": "meta"}
+VISION_CLIENTS = frozenset({"codex", "grok", "grok-build", "local"})
+CLIENT_FAMILY: dict[str, str] = {"codex": "openai", "claude": "anthropic", "agy": "google", "grok": "xai", "grok-build": "xai", "muse": "meta", "local": "local"}
 VENDOR_SPECS: dict[str, dict[str, str]] = {k: {"binary": k, "family": v} for k, v in CLIENT_FAMILY.items()}
 
 
@@ -43,6 +43,8 @@ def build_vendor_argv(
     image_files: list[tuple[str, str]] | None = None, prompt_json: str | None = None,
 ) -> list[str]:
     name = str(client or "").strip().lower()
+    if name == "local":
+        raise ValueError("local_lane_uses_http_adapter")
     spec = VENDOR_SPECS.get(name)
     if spec is None:
         raise ValueError(f"unknown_vendor_client:{name}")
@@ -350,6 +352,20 @@ def execute_vendor_lane(
             validate_session_id(resume_session_id)
         run_cwd = os.path.abspath(os.fspath(cwd)) if cwd is not None else resources.enter_context(tempfile.TemporaryDirectory(prefix="sov-agent-work-"))
         effective_mode = workspace_mode if workspace_mode is not None else ("writable" if writable_workspace else "none")
+        if client == "local":
+            if writable_workspace or effective_mode != "none" or resume_session_id or agile_mcp:
+                raise ValueError("local_lane_stateless_only")
+            endpoint = str(getattr(lane, "endpoint", "") or "").strip()
+            if not endpoint:
+                raise ValueError("missing_local_endpoint")
+            api_key = lane_env.get("LOCAL_API_KEY") or lane_env.get("OPENAI_API_KEY") or ""
+            meta = {**dict(trace_meta or {}), "prompt": prompt, "writable_workspace": False}
+            recorder = TraceRecorder(trace_path, call_id=str(meta.get("call_id") or ""), client=client, meta=meta, extra_secrets=(api_key,) if api_key else ())
+            res = run_openai_http_adapter(endpoint, model, prompt, timeout_s=timeout_s, attachments=attachments, api_key=api_key)
+            raw_err = str(res.get("error") or "")
+            err = redact_log_text(raw_err.replace(api_key, "[REDACTED]") if api_key else raw_err)
+            telemetry = recorder.finish(state=str(res.get("state") or "failed"), ok=bool(res.get("ok")), error=err)
+            return {**telemetry, "ok": bool(res.get("ok")), "state": str(res.get("state") or "failed"), "answer": str(res.get("answer") or ""), "error": err, "session_id": None, "input_tokens": int(res.get("input_tokens") or 0), "output_tokens": int(res.get("output_tokens") or 0)}
         att_dir, image_files = materialize_attachments(attachments, resources) if attachments else (None, [])
         if image_files and client not in VISION_CLIENTS:
             raise ValueError(f"attachments_unsupported_for_client:{client}")

@@ -13,28 +13,16 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlparse
 
-from . import resilience
+from . import mcp_inject, resilience, workspaces
 from .adapters import kill_process_group
-from .mcp_inject import (
-    normalize_agile_mcp_config,
-    normalize_ro_bind_paths,
-    resolve_call_agile_mcp,
-    validate_caller_agile_policy,
-)
 from .privacy import redact_log_text, validate_attachments
 from .vendor_adapters import (
     CLIENT_FAMILY,
     VISION_CLIENTS,
     canonical_family,
     execute_vendor_lane,
-)
-from .workspaces import (
-    capture_workspace_changes,
-    create_author_workspace,
-    normalize_workspace_spec,
-    populate_workspace,
-    resolve_deadline_s,
 )
 
 VALID_REVIEW_TIERS = frozenset({"top", "standard", "smoke_only"})
@@ -68,6 +56,7 @@ class LaneSpec:
     family: str = ""
     workers: int = 1
     binary: str = ""
+    endpoint: str = ""
     review_tier: str = "standard"
     capabilities: tuple[str, ...] = ()
     allowed_roles: tuple[str, ...] = ()
@@ -85,14 +74,21 @@ class LaneSpec:
             raise ValueError("invalid_review_tier")
         if self.review_tier == "smoke_only" and "review" in self.allowed_roles:
             raise ValueError("smoke_only_cannot_review")
-        if isinstance(self.capabilities, list):
-            object.__setattr__(self, "capabilities", tuple(self.capabilities))
-        if isinstance(self.allowed_roles, list):
-            object.__setattr__(self, "allowed_roles", tuple(self.allowed_roles))
+        for attr in ("capabilities", "allowed_roles"):
+            if isinstance(getattr(self, attr), list):
+                object.__setattr__(self, attr, tuple(getattr(self, attr)))
         if isinstance(self.credential_env, dict):
             object.__setattr__(self, "credential_env", tuple((str(k), str(v)) for k, v in self.credential_env.items()))
         if not isinstance(self.workers, int) or self.workers < 1:
             raise ValueError("invalid_workers")
+        ep = str(self.endpoint or "").strip()
+        object.__setattr__(self, "endpoint", ep)
+        if client == "local":
+            p = urlparse(ep)
+            if p.scheme not in ("http", "https") or not p.hostname or p.username or p.password:
+                raise ValueError("invalid_local_endpoint")
+        elif ep:
+            raise ValueError("endpoint_only_for_local_client")
 
     @property
     def key(self) -> str:
@@ -150,9 +146,9 @@ class RouterStore:
         self.mirror_root = Path(mirror_root) if mirror_root else None
         self.caller_policies = dict(caller_policies or {})
         for pol in self.caller_policies.values():
-            validate_caller_agile_policy(pol if isinstance(pol, dict) else None)
-        self.agile_mcp = normalize_agile_mcp_config(agile_mcp)
-        self.ro_bind_paths = normalize_ro_bind_paths(ro_binds)
+            mcp_inject.validate_caller_agile_policy(pol if isinstance(pol, dict) else None)
+        self.agile_mcp = mcp_inject.normalize_agile_mcp_config(agile_mcp)
+        self.ro_bind_paths = mcp_inject.normalize_ro_bind_paths(ro_binds)
         self.aliases = _normalize_aliases(aliases)
         self.lock = threading.RLock()
         self._events: dict[str, threading.Event] = {}
@@ -247,6 +243,8 @@ class RouterStore:
         *, writable_workspace: bool, po_call: bool, has_attachments: bool = False,
     ) -> bool:
         if has_attachments and lane.client not in VISION_CLIENTS:
+            return False
+        if lane.client == "local" and (writable_workspace or po_call):
             return False
         if po_call and "po" not in lane.allowed_roles:
             return False
@@ -364,7 +362,7 @@ class RouterStore:
         if type(writable_workspace) is not bool:
             raise ValueError("invalid_writable_workspace")
         policy = self.caller_policies.get(caller)
-        workspace_spec = normalize_workspace_spec(
+        workspace_spec = workspaces.normalize_workspace_spec(
             workspace_repo=workspace_repo, workspace_ref=workspace_ref,
             workspace_repos=workspace_repos, workspace_patch=workspace_patch, writable_workspace=writable_workspace,
         )
@@ -374,14 +372,9 @@ class RouterStore:
             raise PermissionError("writable_workspace_forbidden")
         if workspace_spec is not None and (self.workspace_root is None or self.mirror_root is None):
             raise PermissionError("workspace_not_configured")
-        timeout_s = resolve_deadline_s(timeout_s, caller_policy=policy if isinstance(policy, dict) else None)
-        call_agile_mcp = resolve_call_agile_mcp(self.agile_mcp, policy=policy, writable_workspace=writable_workspace, workspace_spec=workspace_spec)
-        po_call = bool(
-            isinstance(policy, dict)
-            and policy.get("agile_mcp_role") == "po"
-            and policy.get("allow_po_mcp") is True
-            and not (workspace_spec and workspace_spec.get("mode") == "multi")
-        )
+        timeout_s = workspaces.resolve_deadline_s(timeout_s, caller_policy=policy if isinstance(policy, dict) else None)
+        call_agile_mcp = mcp_inject.resolve_call_agile_mcp(self.agile_mcp, policy=policy, writable_workspace=writable_workspace, workspace_spec=workspace_spec)
+        po_call = bool(isinstance(policy, dict) and policy.get("agile_mcp_role") == "po" and policy.get("allow_po_mcp") is True and not (workspace_spec and workspace_spec.get("mode") == "multi"))
         resolved_candidates = self.resolve_select_candidates(select)
         resolved_alias = str(select.get("alias") or "").strip() or None if isinstance(select, dict) and select.get("alias") else None
         hash_select = None if not select else (dict(resolved_candidates[0]) if len(resolved_candidates) == 1 else [dict(c) for c in resolved_candidates])
@@ -444,18 +437,18 @@ class RouterStore:
         result: dict = {"ok": False, "state": "failed", "answer": "", "error": "uninitialized", "session_id": None}
         try:
             if self.workspace_root is not None:
-                with create_author_workspace(self.workspace_root, call_id, caller_policy=policy, writable=writable_workspace) as ws_path:
+                with workspaces.create_author_workspace(self.workspace_root, call_id, caller_policy=policy, writable=writable_workspace) as ws_path:
                     ws_meta = None
                     if workspace_spec is not None:
                         if self.mirror_root is None:
                             raise RuntimeError("mirror_root_not_configured")
-                        ws_meta = populate_workspace(ws_path, workspace_spec, mirror_root=self.mirror_root, writable=writable_workspace)
+                        ws_meta = workspaces.populate_workspace(ws_path, workspace_spec, mirror_root=self.mirror_root, writable=writable_workspace)
                     ws_mode = ("writable" if writable_workspace else "read_only") if (workspace_spec is not None or writable_workspace) else None
                     result = invoke(ws_path, ws_mode)
                     if not isinstance(result, dict):
                         result = {"ok": True, "state": "done", "answer": str(result)}
                     if writable_workspace and ws_meta and ws_meta.get("base_sha") and result.get("state", "done" if result.get("ok") else "failed") == "done":
-                        cap = capture_workspace_changes(ws_path, base_sha=ws_meta["base_sha"])
+                        cap = workspaces.capture_workspace_changes(ws_path, base_sha=ws_meta["base_sha"])
                         result = {**result, "workspace_base_sha": cap["base_sha"], "changed_files": cap["changed_files"], "workspace_patch": cap["patch"], "workspace_patch_sha256": cap["patch_sha256"]}
             else:
                 result = invoke(None, None)

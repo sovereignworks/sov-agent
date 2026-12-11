@@ -17,9 +17,11 @@ _QUOTA_RE = re.compile(
     r"(\b429\b|rate[\s_-]*limit|quota[\s_-]*exceeded|too\s+many\s+requests|usage\s+limit|credit\s+balance|exhausted\s+your\s+capacity|hit\s+your\s+limit)",
     re.IGNORECASE,
 )
+_LOCAL_UNAVAIL_RE = re.compile(r"\b(local_http_error|http_502|http_503)\b", re.IGNORECASE)
 DEFAULT_STALE_GRACE_S = 300.0
 QUOTA_BACKOFF_S = 600.0
 BAN_BACKOFF_S = 3600.0
+LOCAL_UNAVAIL_BACKOFF_S = 60.0
 
 
 class DailyCapExceeded(RuntimeError):
@@ -35,9 +37,13 @@ def ensure_resilience_tables(conn: sqlite3.Connection) -> None:
 
 
 def classify_quota_backoff_s(error: str, answer: str = "") -> float | None:
-    """Return reactive pause duration (seconds) on real quota/ban errors, or None. Never probes."""
+    """Return reactive pause duration (seconds) on real quota/ban/local-unavail errors, or None. Never probes."""
     blob = f"{error}\n{answer[:500]}"
-    return BAN_BACKOFF_S if _BAN_RE.search(blob) else (QUOTA_BACKOFF_S if _QUOTA_RE.search(blob) else None)
+    if _BAN_RE.search(blob):
+        return BAN_BACKOFF_S
+    if _QUOTA_RE.search(blob):
+        return QUOTA_BACKOFF_S
+    return LOCAL_UNAVAIL_BACKOFF_S if _LOCAL_UNAVAIL_RE.search(error or "") else None
 
 
 def record_lane_backoff(conn: sqlite3.Connection, lane_key: str, duration_s: float, *, now: float | None = None) -> float:
