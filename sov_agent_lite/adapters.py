@@ -1,12 +1,16 @@
 """Subprocess execution adapter with bounded output capture and process-group cleanup."""
 from __future__ import annotations
 
+import base64
+import json
 import os
 import signal
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 from .privacy import redact_log_text, scrubbed_env
@@ -190,3 +194,74 @@ def run_subprocess_adapter(
                         pipe.close()
                     except OSError:
                         pass
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _extract_choice_text(data: dict) -> str:
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return ""
+    msg = choices[0].get("message")
+    content = msg.get("content") if isinstance(msg, dict) else None
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        return "".join(str(p.get("text") or "") for p in content if isinstance(p, dict) and p.get("type") == "text").strip()
+    return ""
+
+
+def run_openai_http_adapter(
+    endpoint: str, model: str, prompt: str, *, timeout_s: float = 60.0,
+    attachments: tuple[tuple[str, bytes], ...] = (), api_key: str = "", max_bytes: int = 2 * 1024 * 1024,
+) -> dict:
+    if timeout_s <= 0 or max_bytes <= 0:
+        raise ValueError("invalid_adapter_limits")
+    url = endpoint.rstrip("/")
+    if not url.endswith("/chat/completions"):
+        url = f"{url}/chat/completions"
+    content: str | list[dict] = (
+        [{"type": "text", "text": prompt}, *[{"type": "image_url", "image_url": {"url": f"data:{m};base64,{base64.b64encode(b).decode('ascii')}"}} for m, b in attachments]]
+        if attachments else prompt
+    )
+    body = json.dumps({"model": model, "messages": [{"role": "user", "content": content}]}, ensure_ascii=False).encode("utf-8")
+    headers = {"Content-Type": "application/json", **({"Authorization": f"Bearer {api_key}"} if api_key else {})}
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    try:
+        with opener.open(urllib.request.Request(url, data=body, headers=headers, method="POST"), timeout=timeout_s) as resp:
+            raw = resp.read(max_bytes + 1)
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read(1024).decode("utf-8", "replace").strip()
+        except OSError:
+            pass
+        return {"ok": False, "state": "failed", "answer": "", "error": redact_log_text(f"http_{exc.code}: {detail}" if detail else f"http_{exc.code}")}
+    except TimeoutError:
+        return {"ok": False, "state": "in_doubt", "answer": "", "error": "timeout", "timed_out": True}
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, TimeoutError):
+            return {"ok": False, "state": "in_doubt", "answer": "", "error": "timeout", "timed_out": True}
+        return {"ok": False, "state": "failed", "answer": "", "error": redact_log_text(f"local_http_error: {exc.reason}")}
+    except OSError as exc:
+        return {"ok": False, "state": "failed", "answer": "", "error": redact_log_text(f"local_http_error: {exc}")}
+    if len(raw) > max_bytes:
+        return {"ok": False, "state": "failed", "answer": "", "error": "output_truncated"}
+    try:
+        parsed = json.loads(raw.decode("utf-8", "replace"))
+    except ValueError:
+        return {"ok": False, "state": "failed", "answer": "", "error": "local_http_invalid_json"}
+    if not isinstance(parsed, dict):
+        return {"ok": False, "state": "failed", "answer": "", "error": "local_http_invalid_json"}
+    answer = _extract_choice_text(parsed)
+    if not answer:
+        return {"ok": False, "state": "failed", "answer": "", "error": "local_http_empty_answer"}
+    usage = parsed.get("usage") if isinstance(parsed.get("usage"), dict) else {}
+    return {
+        "ok": True, "state": "done", "answer": answer, "error": "",
+        "input_tokens": usage.get("prompt_tokens") if type(usage.get("prompt_tokens")) is int else 0,
+        "output_tokens": usage.get("completion_tokens") if type(usage.get("completion_tokens")) is int else 0,
+    }
