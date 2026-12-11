@@ -62,14 +62,11 @@ def _parse_tokens(raw: str) -> dict[str, str]:
 def _store(db: str, config: str | None = None, *, workspace_root: str | None = None, mirror_root: str | None = None) -> RouterStore:
     lanes, aliases, data = _load_config(config)
     return RouterStore(
-        db,
-        lanes,
+        db, lanes,
         workspace_root=workspace_root if workspace_root is not None else data.get("workspace_root"),
         mirror_root=mirror_root if mirror_root is not None else data.get("mirror_root"),
-        caller_policies=data.get("caller_policies"),
-        agile_mcp=data.get("agile_mcp"),
-        ro_binds=data.get("ro_bind_paths") or data.get("ro_binds"),
-        aliases=aliases,
+        caller_policies=data.get("caller_policies"), agile_mcp=data.get("agile_mcp"),
+        ro_binds=data.get("ro_bind_paths") or data.get("ro_binds"), aliases=aliases,
     )
 
 
@@ -83,14 +80,8 @@ def _serve(args: argparse.Namespace) -> int:
     store = _store(args.db, args.config)
     store.reap_orphans()
     srv = create_server(store, tokens, args.host, args.port)
-    stop = threading.Event()
-
-    def _on_signal(_sig, _frame) -> None:
-        stop.set()
-        threading.Thread(target=srv.shutdown, daemon=True).start()
-
     for sig in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(sig, _on_signal)
+        signal.signal(sig, lambda _s, _f: threading.Thread(target=srv.shutdown, daemon=True).start())
     try:
         srv.serve_forever(poll_interval=0.2)
     finally:
@@ -109,9 +100,7 @@ def main(argv: list[str] | None = None) -> int:
     serve.add_argument("--config", required=True)
     serve.add_argument("--tokens-file", required=True)
     args = parser.parse_args(argv)
-    if args.command == "serve":
-        return _serve(args)
-    return 2
+    return _serve(args)
 
 
 if __name__ == "__main__":

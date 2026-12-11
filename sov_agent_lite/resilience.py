@@ -22,54 +22,74 @@ QUOTA_BACKOFF_S = 600.0
 BAN_BACKOFF_S = 3600.0
 
 
+class DailyCapExceeded(RuntimeError):
+    """Raised when a caller reaches its configured UTC daily_call_cap."""
+
+
+def _utc_midnight(ts: float) -> float:
+    return datetime.fromtimestamp(ts, tz=UTC).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+
+
 def ensure_resilience_tables(conn: sqlite3.Connection) -> None:
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS service_backoffs ("
-        "service TEXT PRIMARY KEY, backoff_until REAL NOT NULL, updated_at REAL NOT NULL)"
-    )
+    conn.execute("CREATE TABLE IF NOT EXISTS service_backoffs (service TEXT PRIMARY KEY, backoff_until REAL NOT NULL, updated_at REAL NOT NULL)")
 
 
 def classify_quota_backoff_s(error: str, answer: str = "") -> float | None:
     """Return reactive pause duration (seconds) on real quota/ban errors, or None. Never probes."""
     blob = f"{error}\n{answer[:500]}"
-    if _BAN_RE.search(blob):
-        return BAN_BACKOFF_S
-    return QUOTA_BACKOFF_S if _QUOTA_RE.search(blob) else None
+    return BAN_BACKOFF_S if _BAN_RE.search(blob) else (QUOTA_BACKOFF_S if _QUOTA_RE.search(blob) else None)
 
 
-def record_lane_backoff(
-    conn: sqlite3.Connection, lane_key: str, duration_s: float, *, now: float | None = None
-) -> float:
+def record_lane_backoff(conn: sqlite3.Connection, lane_key: str, duration_s: float, *, now: float | None = None) -> float:
     ts = time.time() if now is None else float(now)
     until = ts + max(1.0, float(duration_s))
-    conn.execute(
-        "INSERT OR REPLACE INTO service_backoffs (service, backoff_until, updated_at) VALUES (?, ?, ?)",
-        (lane_key, until, ts),
-    )
+    conn.execute("INSERT OR REPLACE INTO service_backoffs (service, backoff_until, updated_at) VALUES (?, ?, ?)", (lane_key, until, ts))
     return until
 
 
 def active_lane_backoffs(conn: sqlite3.Connection, *, now: float | None = None) -> dict[str, float]:
     ts = time.time() if now is None else float(now)
-    rows = conn.execute("SELECT service, backoff_until FROM service_backoffs WHERE backoff_until > ?", (ts,)).fetchall()
-    return {str(r[0]): float(r[1]) for r in rows}
+    return {str(r[0]): float(r[1]) for r in conn.execute("SELECT service, backoff_until FROM service_backoffs WHERE backoff_until > ?", (ts,)).fetchall()}
 
 
 def daily_lane_counts(conn: sqlite3.Connection, *, now: float | None = None) -> dict[str, int]:
-    ts = time.time() if now is None else float(now)
-    midnight = datetime.fromtimestamp(ts, tz=UTC).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-    rows = conn.execute("SELECT lane_key, COUNT(*) FROM runs WHERE created_at >= ? GROUP BY lane_key", (midnight,)).fetchall()
-    return {str(r[0]): int(r[1]) for r in rows}
+    midnight = _utc_midnight(time.time() if now is None else float(now))
+    return {str(r[0]): int(r[1]) for r in conn.execute("SELECT lane_key, COUNT(*) FROM runs WHERE created_at >= ? GROUP BY lane_key", (midnight,)).fetchall()}
+
+
+def daily_caller_counts(conn: sqlite3.Connection, *, now: float | None = None) -> dict[str, int]:
+    midnight = _utc_midnight(time.time() if now is None else float(now))
+    return {str(r[0]): int(r[1]) for r in conn.execute("SELECT caller, COUNT(*) FROM runs WHERE created_at >= ? GROUP BY caller", (midnight,)).fetchall()}
+
+
+def enforce_caller_daily_cap(conn: sqlite3.Connection, caller: str, policy: dict | None, *, now: float | None = None) -> None:
+    if not isinstance(policy, dict) or "daily_call_cap" not in policy:
+        return
+    cap = policy.get("daily_call_cap")
+    if type(cap) is not int or cap < 0:
+        raise ValueError("invalid_daily_call_cap")
+    midnight = _utc_midnight(time.time() if now is None else float(now))
+    used = int(conn.execute("SELECT COUNT(*) FROM runs WHERE caller=? AND created_at >= ?", (caller, midnight)).fetchone()[0])
+    if used >= cap:
+        raise DailyCapExceeded("daily_call_cap_exceeded")
+
+
+def caller_usage_snapshot(caller_policies: dict, daily_callers: dict[str, int]) -> dict[str, dict[str, int]]:
+    out: dict[str, dict[str, int]] = {}
+    for caller, pol in caller_policies.items():
+        if isinstance(pol, dict) and type(pol.get("daily_call_cap")) is int:
+            out[str(caller)] = {"calls_today": daily_callers.get(str(caller), 0), "daily_call_cap": int(pol["daily_call_cap"])}
+    return out
 
 
 def sweep_and_collect_metrics(
     conn: sqlite3.Connection, last_sweep_at: float, *, now: float | None = None
-) -> tuple[float, dict[str, int], dict[str, float]]:
+) -> tuple[float, dict[str, int], dict[str, float], dict[str, int]]:
     ts = time.time() if now is None else float(now)
     if ts - last_sweep_at >= 60.0:
         sweep_stale_in_doubt(conn, now=ts)
         last_sweep_at = ts
-    return last_sweep_at, daily_lane_counts(conn, now=ts), active_lane_backoffs(conn, now=ts)
+    return last_sweep_at, daily_lane_counts(conn, now=ts), active_lane_backoffs(conn, now=ts), daily_caller_counts(conn, now=ts)
 
 
 def sweep_stale_in_doubt(
