@@ -17,6 +17,7 @@ _ALLOWED_SUBMIT_KEYS = frozenset({
     "wait_s", "timeout_s", "deadline_s", "resume_session_id", "effort",
     "writable_workspace", "target_repo", "target_branch", "story_id",
     "workspace_repo", "workspace_ref", "workspace_repos", "workspace_patch",
+    "attachments",
 })
 
 
@@ -74,7 +75,7 @@ def create_server(
     port: int = 0,
     *,
     allow_non_loopback: bool = False,
-    max_body_bytes: int = 2 * 1024 * 1024,
+    max_body_bytes: int = 8 * 1024 * 1024,
 ) -> ThreadingHTTPServer:
     if host not in ("127.0.0.1", "localhost", "::1") and not (allow_non_loopback and bool(tokens)):
         raise ValueError("non_loopback_bind_refused")

@@ -6,22 +6,13 @@ import shutil
 import tempfile
 from pathlib import Path
 
-# Bind login paths directly; never copy credentials into the throwaway home.
-# Preserve writable session/OAuth storage, including supported alternate paths.
 VENDOR_LOGIN_DIRS = {
-    # RW for authentication refresh and session/history writes.
     "codex": ((".codex", True),),
-    # Both paths remain RW for OAuth refresh and session/config persistence.
     "agy": ((".gemini", True), (".config/agy", True)),
-    # Both paths remain RW for authentication refresh and session/log writes.
     "muse": ((".muse", True), (".config/muse", True)),
-    # Both paths remain RW for authentication refresh and session persistence.
     "grok": ((".grok", True), (".config/grok", True)),
     "grok-build": ((".grok", True), (".config/grok", True)),
-    # Config, auth, state and cache paths remain RW for provider CLI updates.
     "opencode": ((".config/opencode", True), (".local/share/opencode", True), (".local/state/opencode", True), (".cache/opencode", True), (".opencode", True)),
-    # .claude is RW for OAuth refresh and session logs; .claude.json is also
-    # mutable CLI state/configuration, so retain RW access for CLI updates.
     "claude": ((".claude", True), (".claude.json", True)),
 }
 
@@ -76,14 +67,10 @@ def _mount_vendor_isolated(host_path: Path, target: Path, wrapped: list[str]) ->
             wrapped.extend(["--ro-bind", str(src), str(dst)])
 
 
-def _coerce_env(source):
+def _coerce_env(source) -> dict[str, str]:
     if not source:
         return {}
-    items = source.items() if isinstance(source, dict) else source
-    coerced = {}
-    for key, value in items:
-        coerced[str(key)] = str(value)
-    return coerced
+    return {str(k): str(v) for k, v in (source.items() if isinstance(source, dict) else source)}
 
 
 def _sandbox_argv(argv, client, resources, run_cwd, prompt_file, *, writable_cwd: bool = False, lane_env=None, extra_env=None, credential_env=None, ro_bind_paths=(), extra_ro_binds=(), home_ro_binds=()):
@@ -127,17 +114,9 @@ def _sandbox_argv(argv, client, resources, run_cwd, prompt_file, *, writable_cwd
     wrapped.extend(["--bind", home, home])
     base_env = {key: os.environ[key] for key in ALLOWED_BASE_ENV_VARS if key in os.environ}
     base_env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
-    base_env["NO_PROXY"] = "127.0.0.1,localhost,::1"
-    base_env["PYTHONDONTWRITEBYTECODE"] = "1"
-    subprocess_env = {}
-    subprocess_env.update(base_env)
-    subprocess_env.update(_coerce_env(credential_env))
-    subprocess_env.update(_coerce_env(lane_env))
-    subprocess_env.update(_coerce_env(extra_env))
-    subprocess_env.update(sandbox_env)
-    setenv_env = {}
-    setenv_env.update({key: value for key, value in _coerce_env(extra_env).items() if key in ALLOWED_GUARD_ENV_VARS})
-    setenv_env.update(sandbox_env)
+    base_env.update({"NO_PROXY": "127.0.0.1,localhost,::1", "PYTHONDONTWRITEBYTECODE": "1"})
+    subprocess_env = {**base_env, **_coerce_env(credential_env), **_coerce_env(lane_env), **_coerce_env(extra_env), **sandbox_env}
+    setenv_env = {**{k: v for k, v in _coerce_env(extra_env).items() if k in ALLOWED_GUARD_ENV_VARS}, **sandbox_env}
     for key, value in setenv_env.items():
         wrapped.extend(["--setenv", key, value])
     wrapped.extend(["--bind" if writable_cwd else "--ro-bind", run_cwd, run_cwd, "--chdir", run_cwd])

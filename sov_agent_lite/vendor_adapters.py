@@ -9,7 +9,7 @@ from contextlib import ExitStack
 
 from .adapters import run_subprocess_adapter
 from .mcp_inject import prepare_cli_mcp
-from .privacy import read_secret_file, redact_log_text
+from .privacy import materialize_attachments, read_secret_file, redact_log_text
 from .trace import TraceRecorder
 from .vendor_sandbox import _sandbox_argv
 
@@ -17,24 +17,9 @@ SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{7,127}$")
 _SESSION_KEYS = ("session_id", "thread_id", "conversation_id", "sessionId", "sessionID", "threadId", "conversationId")
 _ANSWER_KEYS = ("answer", "response", "result", "text", "content")
 _MAX_DEPTH = 16
-
-CLIENT_FAMILY: dict[str, str] = {
-    "codex": "openai",
-    "claude": "anthropic",
-    "agy": "google",
-    "grok": "xai",
-    "grok-build": "xai",
-    "muse": "meta",
-}
-
-VENDOR_SPECS: dict[str, dict[str, str]] = {
-    "codex": {"binary": "codex", "family": "openai"},
-    "claude": {"binary": "claude", "family": "anthropic"},
-    "agy": {"binary": "agy", "family": "google"},
-    "grok": {"binary": "grok", "family": "xai"},
-    "grok-build": {"binary": "grok-build", "family": "xai"},
-    "muse": {"binary": "muse", "family": "meta"},
-}
+VISION_CLIENTS = frozenset({"codex", "grok", "grok-build"})
+CLIENT_FAMILY: dict[str, str] = {"codex": "openai", "claude": "anthropic", "agy": "google", "grok": "xai", "grok-build": "xai", "muse": "meta"}
+VENDOR_SPECS: dict[str, dict[str, str]] = {k: {"binary": k, "family": v} for k, v in CLIENT_FAMILY.items()}
 
 
 def canonical_family(client: str) -> str:
@@ -51,19 +36,11 @@ def validate_session_id(session_id: str) -> str:
 
 
 def build_vendor_argv(
-    client: str,
-    model: str,
-    *,
-    binary: str = "",
-    resume_session_id: str | None = None,
-    effort: str = "medium",
-    prompt_file: str | None = None,
-    workspace: str | None = None,
-    timeout_s: float | None = None,
-    workspace_mode: str = "none",
-    mcp_url: str | None = None,
-    mcp_config_path: str | None = None,
-    mcp_enabled: bool = False,
+    client: str, model: str, *, binary: str = "", resume_session_id: str | None = None,
+    effort: str = "medium", prompt_file: str | None = None, workspace: str | None = None,
+    timeout_s: float | None = None, workspace_mode: str = "none", mcp_url: str | None = None,
+    mcp_config_path: str | None = None, mcp_enabled: bool = False,
+    image_files: list[tuple[str, str]] | None = None, prompt_json: str | None = None,
 ) -> list[str]:
     name = str(client or "").strip().lower()
     spec = VENDOR_SPECS.get(name)
@@ -96,10 +73,11 @@ def build_vendor_argv(
             if mcp_url
             else []
         )
+        img_args = [x for p, _ in (image_files or ()) for x in ("-i", os.fspath(p))]
         if resume_session_id:
-            argv = [bin_name, "exec", "resume", "--json", "--skip-git-repo-check", *ws_args, *sandbox_args, *effort_args, *mcp_args, *model_args, resume_session_id, "-"]
+            argv = [bin_name, "exec", "resume", "--json", "--skip-git-repo-check", *ws_args, *sandbox_args, *effort_args, *mcp_args, *model_args, *img_args, resume_session_id, "-"]
         else:
-            argv = [bin_name, "exec", "--json", "--color", "never", "--skip-git-repo-check", *ws_args, *sandbox_args, *effort_args, *mcp_args, *model_args, "-"]
+            argv = [bin_name, "exec", "--json", "--color", "never", "--skip-git-repo-check", *ws_args, *sandbox_args, *effort_args, *mcp_args, *model_args, *img_args, "-"]
     elif name == "agy":
         ws_val = os.fspath(workspace) if workspace else "."
         if workspace_mode == "writable":
@@ -122,7 +100,9 @@ def build_vendor_argv(
             argv.extend(["--settings", json.dumps({"permissions": {"allow": allow_rules, "deny": ["write_file(*)", "edit_file(*)"]}}, separators=(",", ":"))])
     elif name == "muse":
         argv = [bin_name, "exec", "--json", *model_args]
-        if prompt_file:
+        if prompt_json:
+            argv.extend(["--prompt-json", prompt_json])
+        elif prompt_file:
             argv.extend(["--prompt-file", os.fspath(prompt_file)])
         if workspace:
             argv.extend(["--workspace", os.fspath(workspace)])
@@ -147,7 +127,9 @@ def build_vendor_argv(
             argv.extend(["--permission-mode", "bypassPermissions", "--always-approve", "--disallowed-tools", "Read,Glob,Grep,Edit,Write,NotebookEdit,Bash"])
         elif workspace_mode == "none":
             argv.extend(["--permission-mode", "dontAsk", "--disallowed-tools", "Read,Glob,Grep,Edit,Write,NotebookEdit,Bash", "--no-memory", "--no-subagents"])
-        if prompt_file:
+        if prompt_json:
+            argv.extend(["--prompt-json", prompt_json])
+        elif prompt_file:
             argv.extend(["--prompt-file", os.fspath(prompt_file)])
         if resume_session_id:
             argv.extend(["--resume", resume_session_id])
@@ -198,22 +180,16 @@ def _walk(value, depth: int = 0, *, answers_only: bool = True):
 
 
 def _valid_session(val) -> str | None:
-    if isinstance(val, str) and SESSION_ID_RE.fullmatch(val.strip()):
-        return val.strip()
-    return None
+    return val.strip() if isinstance(val, str) and SESSION_ID_RE.fullmatch(val.strip()) else None
 
 
 def _session_value(node: dict) -> str | None:
     for key in _SESSION_KEYS:
-        found = _valid_session(node.get(key))
-        if found:
+        if found := _valid_session(node.get(key)):
             return found
     for key in ("session", "thread", "conversation"):
-        val = node.get(key)
-        if isinstance(val, dict):
-            found = _valid_session(val.get("id"))
-            if found:
-                return found
+        if isinstance(val := node.get(key), dict) and (found := _valid_session(val.get("id"))):
+            return found
     return None
 
 
@@ -234,22 +210,19 @@ def _response_text(value, depth: int = 0) -> str:
 
 def _parse_objects(text: str) -> list:
     try:
-        parsed = json.loads(text)
+        if isinstance(parsed := json.loads(text), (dict, list)):
+            return [parsed]
     except (ValueError, TypeError, RecursionError):
-        parsed = None
-    if isinstance(parsed, (dict, list)):
-        return [parsed]
+        pass
     objects = []
     for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped:
+        if not (stripped := line.strip()):
             continue
         try:
-            item = json.loads(stripped)
+            if isinstance(item := json.loads(stripped), (dict, list)):
+                objects.append(item)
         except (ValueError, TypeError, RecursionError):
             continue
-        if isinstance(item, (dict, list)):
-            objects.append(item)
     return objects
 
 
@@ -353,20 +326,11 @@ def extract_session_and_answer(client: str, stdout: str) -> tuple[str | None, st
 
 
 def execute_vendor_lane(
-    lane,
-    prompt: str,
-    *,
-    timeout_s: float = 60.0,
-    resume_session_id: str | None = None,
-    on_spawn=None,
-    cwd=None,
-    effort: str | None = None,
-    writable_workspace: bool = False,
-    workspace_mode: str | None = None,
-    agile_mcp: dict | None = None,
-    ro_bind_paths: tuple[str, ...] = (),
-    trace_path: str | None = None,
-    trace_meta: dict | None = None,
+    lane, prompt: str, *, timeout_s: float = 60.0, resume_session_id: str | None = None,
+    on_spawn=None, cwd=None, effort: str | None = None, writable_workspace: bool = False,
+    workspace_mode: str | None = None, agile_mcp: dict | None = None,
+    ro_bind_paths: tuple[str, ...] = (), trace_path: str | None = None, trace_meta: dict | None = None,
+    attachments: tuple[tuple[str, bytes], ...] = (),
 ) -> dict:
     client = str(getattr(lane, "client", "")).strip().lower()
     model = str(getattr(lane, "model", "") or "")
@@ -384,8 +348,16 @@ def execute_vendor_lane(
         if resume_session_id is not None:
             validate_session_id(resume_session_id)
         run_cwd = os.path.abspath(os.fspath(cwd)) if cwd is not None else resources.enter_context(tempfile.TemporaryDirectory(prefix="sov-agent-work-"))
-        prompt_file = None
-        if client in ("muse", "grok", "grok-build"):
+        att_dir, image_files = materialize_attachments(attachments, resources) if attachments else (None, [])
+        if image_files and client not in VISION_CLIENTS:
+            raise ValueError(f"attachments_unsupported_for_client:{client}")
+        prompt_file = prompt_json = None
+        if client in ("grok", "grok-build") and image_files:
+            blocks = [{"type": "text", "text": prompt}, *[{"type": "resource_link", "uri": f"file://{p}", "name": os.path.basename(p), "mimeType": m} for p, m in image_files]]
+            prompt_json = json.dumps(blocks, ensure_ascii=False, separators=(",", ":"))
+            if len(prompt_json.encode("utf-8")) > 100_000:
+                raise ValueError("prompt_too_large_for_grok_attachments")
+        elif client in ("muse", "grok", "grok-build"):
             folder = resources.enter_context(tempfile.TemporaryDirectory(prefix="provider-prompt-"))
             prompt_file = os.path.join(folder, "prompt.txt")
             fd = os.open(prompt_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -404,34 +376,20 @@ def execute_vendor_lane(
         meta.setdefault("writable_workspace", writable_workspace)
         recorder = TraceRecorder(trace_path, call_id=str(meta.get("call_id") or ""), client=client, meta=meta, extra_secrets=cred_secrets)
         argv = build_vendor_argv(
-            client,
-            model,
-            binary=binary,
-            resume_session_id=resume_session_id,
-            effort=effort or "medium",
-            prompt_file=prompt_file,
-            workspace=run_cwd,
-            timeout_s=timeout_s,
-            workspace_mode=effective_mode,
-            mcp_url=mcp_prep["mcp_url"],
-            mcp_config_path=mcp_prep["mcp_config_path"],
-            mcp_enabled=mcp_prep["mcp_enabled"],
+            client, model, binary=binary, resume_session_id=resume_session_id,
+            effort=effort or "medium", prompt_file=prompt_file, workspace=run_cwd,
+            timeout_s=timeout_s, workspace_mode=effective_mode, mcp_url=mcp_prep["mcp_url"],
+            mcp_config_path=mcp_prep["mcp_config_path"], mcp_enabled=mcp_prep["mcp_enabled"],
+            image_files=image_files, prompt_json=prompt_json,
         )
         guard_env = {"GIT_TERMINAL_PROMPT": "0"} if not writable_workspace and client in ("grok", "grok-build") else {}
         if effective_mode == "none" and not writable_workspace and client in ("grok", "grok-build"):
             guard_env["GROK_SANDBOX"] = "read-only"
+        extra_binds = (*mcp_prep["extra_ro_binds"], *([(att_dir, att_dir)] if att_dir else []))
         argv, sub_env = _sandbox_argv(
-            argv,
-            client,
-            resources,
-            run_cwd,
-            prompt_file,
-            writable_cwd=writable_workspace,
-            extra_env=guard_env,
-            credential_env=lane_env,
-            ro_bind_paths=ro_bind_paths,
-            extra_ro_binds=mcp_prep["extra_ro_binds"],
-            home_ro_binds=mcp_prep["home_ro_binds"],
+            argv, client, resources, run_cwd, prompt_file, writable_cwd=writable_workspace,
+            extra_env=guard_env, credential_env=lane_env, ro_bind_paths=ro_bind_paths,
+            extra_ro_binds=extra_binds, home_ro_binds=mcp_prep["home_ro_binds"],
         )
         if client == "agy":
             stdin_prompt = json.dumps({"event": "user", "message": {"role": "user", "content": [{"type": "text", "text": prompt}]}}, ensure_ascii=False) + "\n"
