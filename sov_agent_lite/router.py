@@ -187,10 +187,10 @@ class RouterStore:
         with self.lock:
             self._conn.close()
 
-    def reap_orphans(self) -> int:
+    def reap_orphans(self, *, force_all: bool = False) -> int:
         now = time.time()
         with self.lock:
-            reaped = resilience.reap_expired_running(self._conn, now=now, on_kill=lambda pgid, ticks: kill_process_group(pgid, grace_s=0.1, expected_ticks=ticks))
+            reaped = resilience.reap_expired_running(self._conn, now=now, on_kill=lambda pgid, ticks: kill_process_group(pgid, grace_s=0.1, expected_ticks=ticks), force_all=force_all)
             return reaped + resilience.sweep_stale_in_doubt(self._conn, now=now)
 
     @staticmethod
@@ -468,7 +468,7 @@ class RouterStore:
         state = str(result.get("state") or ("done" if result.get("ok") else "failed"))
         with self.lock:
             cur = self._conn.execute("SELECT state FROM runs WHERE id=?", (call_id,)).fetchone()
-            if cur is not None and cur["state"] != "cancelled":
+            if cur is not None and cur["state"] == "running":
                 def _s_int(val) -> int:
                     return min(val, (1 << 63) - 1) if type(val) is int and val >= 0 else 0
 

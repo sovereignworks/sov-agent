@@ -88,19 +88,18 @@ def caller_usage_snapshot(caller_policies: dict, daily_callers: dict[str, int]) 
     return out
 
 
-def reap_expired_running(conn: sqlite3.Connection, *, now: float | None = None, on_kill=None) -> int:
+def reap_expired_running(conn: sqlite3.Connection, *, now: float | None = None, on_kill=None, force_all: bool = False) -> int:
     ts = time.time() if now is None else float(now)
-    rows = conn.execute(
-        "SELECT id, child_pgid, child_start_ticks FROM runs WHERE state IN ('running', 'cancelling') AND lease_until < ?",
-        (ts,),
-    ).fetchall()
+    if force_all:
+        rows = conn.execute("SELECT id, child_pgid, child_start_ticks FROM runs WHERE state IN ('running', 'cancelling')").fetchall()
+        err = "startup_orphan_reaped"
+    else:
+        rows = conn.execute("SELECT id, child_pgid, child_start_ticks FROM runs WHERE state IN ('running', 'cancelling') AND lease_until < ?", (ts,)).fetchall()
+        err = "orphan_lease_expired"
     for row in rows:
         if on_kill is not None and row[1]:
             on_kill(row[1], row[2])
-        conn.execute(
-            "UPDATE runs SET state='in_doubt', error='orphan_lease_expired', updated_at=?, finished_at=? WHERE id=?",
-            (ts, ts, str(row[0])),
-        )
+        conn.execute("UPDATE runs SET state='in_doubt', error=?, updated_at=?, finished_at=? WHERE id=?", (err, ts, ts, str(row[0])))
     return len(rows)
 
 

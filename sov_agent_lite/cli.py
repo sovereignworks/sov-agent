@@ -78,7 +78,7 @@ def _serve(args: argparse.Namespace) -> int:
         raise ValueError("empty_tokens_file")
     register_process_secrets(*tokens.keys())
     store = _store(args.db, args.config)
-    store.reap_orphans()
+    store.reap_orphans(force_all=True)
     srv = create_server(store, tokens, args.host, args.port)
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda _s, _f: threading.Thread(target=srv.shutdown, daemon=True).start())
