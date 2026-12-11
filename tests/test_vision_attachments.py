@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import json
 import struct
+import sys
 import threading
 import unittest
 import urllib.error
@@ -76,7 +77,7 @@ class VisionAttachmentsTests(unittest.TestCase):
             return {"ok": True, "state": "done", "answer": '{"type":"text","data":"red and blue"}', "error": "", "returncode": 0}
 
         lane = LaneSpec(client="grok", service="xai-sub", model="grok-4.7")
-        with patch("sov_agent_lite.vendor_adapters.run_subprocess_adapter", side_effect=fake_run):
+        with patch("sov_agent_lite.vendor_sandbox.shutil.which", return_value=sys.executable), patch("sov_agent_lite.vendor_adapters.run_subprocess_adapter", side_effect=fake_run):
             res = execute_vendor_lane(lane, "describe", attachments=(("image/png", _tiny_png()),))
         self.assertTrue(res["ok"])
         att_dir = str(captured["cwd"])
