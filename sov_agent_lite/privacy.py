@@ -1,11 +1,14 @@
 """Loopback validation, secret-file loading, and known-secret log redaction (no prompt blocking)."""
 from __future__ import annotations
 
+import base64
+import binascii
 import ipaddress
 import os
 import re
 import socket
 import stat
+import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -78,3 +81,54 @@ def scrubbed_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
         for k, v in extra_env.items():
             env[str(k)] = str(v)
     return env
+
+
+_ATT_EXT = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif"}
+_MAX_ATT_COUNT, _MAX_ATT_BYTES = 4, 4 * 1024 * 1024
+
+
+def _mime_matches_magic(mime: str, data: bytes) -> bool:
+    if mime == "image/png":
+        return data.startswith(b"\x89PNG\r\n\x1a\n")
+    if mime == "image/jpeg":
+        return data.startswith(b"\xff\xd8\xff")
+    if mime == "image/webp":
+        return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    return mime == "image/gif" and data[:6] in (b"GIF87a", b"GIF89a")
+
+
+def validate_attachments(raw) -> tuple[tuple[str, bytes], ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list) or len(raw) > _MAX_ATT_COUNT:
+        raise ValueError("invalid_attachments")
+    out: list[tuple[str, bytes]] = []
+    total = 0
+    for item in raw:
+        if not isinstance(item, dict) or (set(item) - {"mime", "data_b64"}):
+            raise ValueError("invalid_attachments")
+        mime, b64 = item.get("mime"), item.get("data_b64")
+        if not isinstance(mime, str) or mime not in _ATT_EXT or not isinstance(b64, str) or not b64.strip():
+            raise ValueError("invalid_attachments")
+        try:
+            data = base64.b64decode(b64.strip().encode("ascii"), validate=True)
+        except (ValueError, UnicodeError, binascii.Error):
+            raise ValueError("invalid_attachments") from None
+        total += len(data)
+        if not data or total > _MAX_ATT_BYTES or not _mime_matches_magic(mime, data):
+            raise ValueError("invalid_attachments")
+        out.append((mime, data))
+    return tuple(out)
+
+
+def materialize_attachments(attachments: tuple[tuple[str, bytes], ...], resources) -> tuple[str, list[tuple[str, str]]]:
+    folder = resources.enter_context(tempfile.TemporaryDirectory(prefix="sov-att-"))
+    os.chmod(folder, 0o700)
+    files: list[tuple[str, str]] = []
+    for idx, (mime, data) in enumerate(attachments):
+        path = os.path.join(folder, f"img_{idx}{_ATT_EXT[mime]}")
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        files.append((path, mime))
+    return folder, files
