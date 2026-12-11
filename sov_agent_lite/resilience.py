@@ -88,11 +88,28 @@ def caller_usage_snapshot(caller_policies: dict, daily_callers: dict[str, int]) 
     return out
 
 
+def reap_expired_running(conn: sqlite3.Connection, *, now: float | None = None, on_kill=None) -> int:
+    ts = time.time() if now is None else float(now)
+    rows = conn.execute(
+        "SELECT id, child_pgid, child_start_ticks FROM runs WHERE state IN ('running', 'cancelling') AND lease_until < ?",
+        (ts,),
+    ).fetchall()
+    for row in rows:
+        if on_kill is not None and row[1]:
+            on_kill(row[1], row[2])
+        conn.execute(
+            "UPDATE runs SET state='in_doubt', error='orphan_lease_expired', updated_at=?, finished_at=? WHERE id=?",
+            (ts, ts, str(row[0])),
+        )
+    return len(rows)
+
+
 def sweep_and_collect_metrics(
-    conn: sqlite3.Connection, last_sweep_at: float, *, now: float | None = None
+    conn: sqlite3.Connection, last_sweep_at: float, *, now: float | None = None, on_kill=None
 ) -> tuple[float, dict[str, int], dict[str, float], dict[str, int]]:
     ts = time.time() if now is None else float(now)
     if ts - last_sweep_at >= 60.0:
+        reap_expired_running(conn, now=ts, on_kill=on_kill)
         sweep_stale_in_doubt(conn, now=ts)
         last_sweep_at = ts
     return last_sweep_at, daily_lane_counts(conn, now=ts), active_lane_backoffs(conn, now=ts), daily_caller_counts(conn, now=ts)

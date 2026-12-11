@@ -456,6 +456,8 @@ def execute_vendor_lane(
     if ok and state == "done":
         telemetry = recorder.finish(state="done", ok=True) if recorder is not None else {}
         return {"ok": True, "state": "done", "answer": answer, "error": "", "session_id": session_id, **telemetry}
+    if structured_err and (not error.strip() or error.lstrip().startswith("WARNING:")):
+        error = structured_err
     if not error.strip():
         fallback = structured_err or ("" if client == "claude" else (answer.strip() or raw_output.strip()))
         error = fallback[:2000] or f"cli_failed_rc_{result.get('returncode')}"

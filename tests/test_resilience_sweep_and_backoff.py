@@ -85,42 +85,29 @@ class ResilienceSweepAndBackoffTest(unittest.TestCase):
             return {"ok": True, "state": "done", "answer": f"ok:{lane.key}"}
 
         lanes = [
-            LaneSpec(
-                client="claude",
-                service="sub",
-                model="opus",
-                family="anthropic",
-                workers=1,
-                review_tier="top",
-                allowed_roles=("review",),
-            ),
-            LaneSpec(
-                client="codex",
-                service="sub",
-                model="sol",
-                family="openai",
-                workers=1,
-                review_tier="top",
-                allowed_roles=("review",),
-            ),
+            LaneSpec(client="claude", service="sub", model="opus", family="anthropic", workers=1, review_tier="top", allowed_roles=("review",)),
+            LaneSpec(client="codex", service="sub", model="sol", family="openai", workers=1, review_tier="top", allowed_roles=("review",)),
         ]
         aliases = {"review_standard": [{"family": "anthropic"}, {"family": "openai"}]}
         store = RouterStore(":memory:", lanes, aliases=aliases, executor=fake_exec)
         try:
             code1, run1 = store.submit_call("neon", "first", select={"alias": "review_standard"}, wait_s=5.0)
-            self.assertEqual(code1, 200)
-            self.assertEqual(run1["state"], "failed")
-            self.assertEqual(run1["lane_key"], "claude/sub/opus")
-
+            self.assertEqual((code1, run1["state"], run1["lane_key"]), (200, "failed", "claude/sub/opus"))
             cap = store.capacity_snapshot()
             self.assertEqual(cap["lanes"]["claude/sub/opus"]["calls_today"], 1)
             self.assertIsNotNone(cap["lanes"]["claude/sub/opus"]["paused_until"])
 
-            # Second call on same alias automatically fails over to OpenAI lane because Anthropic is paused!
+            # Expired running orphan on full lane is auto-reaped during admission instead of stranding capacity
+            past = time.time() - 120
+            with store.lock:
+                store._conn.execute(
+                    "INSERT INTO runs (id, caller, request_hash, lane_key, family, review_tier, state, attempt_id, lease_until, created_at, updated_at) "
+                    "VALUES ('stranded','neon','hx','codex/sub/sol','openai','top','running','ax',?,?,?)",
+                    (past, past - 60, past),
+                )
             code2, run2 = store.submit_call("neon", "second", select={"alias": "review_standard"}, wait_s=5.0)
-            self.assertEqual(code2, 200)
-            self.assertEqual(run2["state"], "done")
-            self.assertEqual(run2["lane_key"], "codex/sub/sol")
+            self.assertEqual((code2, run2["state"], run2["lane_key"]), (200, "done", "codex/sub/sol"))
+            self.assertEqual(store.get_run("stranded")["state"], "in_doubt")
             self.assertEqual(calls, ["claude/sub/opus", "codex/sub/sol"])
         finally:
             store.close()
