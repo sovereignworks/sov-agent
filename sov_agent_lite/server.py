@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 from . import __version__
+from .resilience import DailyCapExceeded
 from .router import RouterStore
 
 _ALLOWED_SUBMIT_KEYS = frozenset({
@@ -139,6 +140,8 @@ def create_server(
                 status, error = 500, "internal_error"
                 if isinstance(exc, _HTTPError):
                     status, error = exc.status, exc.error
+                elif isinstance(exc, DailyCapExceeded):
+                    status, error = 429, "daily_call_cap_exceeded"
                 elif isinstance(exc, PermissionError):
                     status, error = 403, "forbidden"
                 elif isinstance(exc, LookupError):

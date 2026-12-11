@@ -413,7 +413,7 @@ class AuthorWorkspace:
             if fd != -1:
                 os.close(fd)
 
-    def __exit__(self, exc_type, exc_value, traceback) -> bool:
+    def __exit__(self, _exc_type, _exc_value, _traceback) -> bool:
         fd = self._root_fd
         if fd is None:
             return False
@@ -431,13 +431,5 @@ class AuthorWorkspace:
         return False
 
 
-def create_author_workspace(
-    base_root: Path,
-    call_id: str,
-    *,
-    caller_policy: dict | None = None,
-    writable: bool = False,
-) -> AuthorWorkspace:
-    return AuthorWorkspace(
-        base_root, call_id, caller_policy=caller_policy, writable=writable
-    )
+def create_author_workspace(base_root: Path, call_id: str, *, caller_policy: dict | None = None, writable: bool = False) -> AuthorWorkspace:
+    return AuthorWorkspace(base_root, call_id, caller_policy=caller_policy, writable=writable)

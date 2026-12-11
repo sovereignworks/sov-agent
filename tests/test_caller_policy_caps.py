@@ -1,0 +1,112 @@
+"""Tests for per-caller daily_call_cap, allowed_models, and allow_workspace=false (Phase A)."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+
+from sov_agent_lite.router import LaneSpec, RouterStore
+from sov_agent_lite.server import create_server
+
+
+def _ok_exec(lane, prompt, timeout_s, on_spawn, **kw):
+    _ = (timeout_s, on_spawn, kw)
+    return {"ok": True, "state": "done", "answer": f"ok:{lane.model}:{prompt}"}
+
+
+class TestCallerPolicyCaps(unittest.TestCase):
+    def _start_server(self, *, ws_root: str | None = None, mirror_root: str | None = None):
+        lanes = [
+            LaneSpec(client="codex", service="openai-sub", model="gpt-6.2-sol", family="openai", workers=2, review_tier="top", allowed_roles=("author", "review")),
+            LaneSpec(client="codex", service="openai-sub", model="gpt-6-luna", family="openai", workers=2, review_tier="standard", allowed_roles=("author",)),
+            LaneSpec(client="codex", service="openai-sub", model="gpt-6-pro-disallowed", family="openai", workers=2, review_tier="top", allowed_roles=("author",)),
+            LaneSpec(client="grok", service="xai-sub", model="grok-4.7", family="xai", workers=2, review_tier="top", allowed_roles=("author", "review")),
+            LaneSpec(client="claude", service="anthropic-sub", model="claude-opus-5-5", family="anthropic", workers=2, review_tier="top", allowed_roles=("review",)),
+            LaneSpec(client="agy", service="google-sub", model="gemini-4-neon-high", family="google", workers=2, review_tier="top", allowed_roles=("review",)),
+        ]
+        policies = {
+            "publishing": {"allowed_clients": ["codex", "grok"], "allow_workspace": False, "allow_writable_workspace": True, "daily_call_cap": 2},
+            "hq-director": {"allowed_clients": ["codex"], "allowed_models": ["gpt-6.2-sol", "gpt-6-luna"], "allow_workspace": False, "daily_call_cap": 2},
+        }
+        store = RouterStore(":memory:", lanes, executor=_ok_exec, workspace_root=ws_root, mirror_root=mirror_root, caller_policies=policies)
+        tokens = {"tok_pub_test_123456": "publishing", "tok_hq_test_123456": "hq-director"}
+        srv = create_server(store, tokens, "127.0.0.1", 0)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t.start()
+        return store, srv, port
+
+    def _req(self, port: int, method: str, path: str, token: str, body: dict | None = None) -> tuple[int, dict]:
+        data = None if body is None else json.dumps(body).encode("utf-8")
+        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as err:
+            return err.code, json.loads(err.read().decode("utf-8"))
+
+    def test_daily_call_cap_returns_429_and_allows_idempotent_replay(self) -> None:
+        store, srv, port = self._start_server()
+        try:
+            st_me, me = self._req(port, "GET", "/v1/me", "tok_pub_test_123456")
+            self.assertEqual((st_me, me["caller"]), (200, "publishing"))
+
+            st1, r1 = self._req(port, "POST", "/v1/calls", "tok_pub_test_123456", {"prompt": "one", "select": {"client": "grok"}, "idempotency_key": "k1", "wait_s": 2})
+            st2, _r2 = self._req(port, "POST", "/v1/calls", "tok_pub_test_123456", {"prompt": "two", "select": {"client": "codex"}, "idempotency_key": "k2", "wait_s": 2})
+            self.assertEqual((st1, st2), (200, 200))
+
+            # Third distinct call exceeds daily_call_cap=2 -> 429
+            st3, r3 = self._req(port, "POST", "/v1/calls", "tok_pub_test_123456", {"prompt": "three", "select": {"client": "grok"}, "idempotency_key": "k3", "wait_s": 2})
+            self.assertEqual((st3, r3["error"]), (429, "daily_call_cap_exceeded"))
+
+            # Idempotent replay of k1 still succeeds at cap
+            st_rep, rep = self._req(port, "POST", "/v1/calls", "tok_pub_test_123456", {"prompt": "one", "select": {"client": "grok"}, "idempotency_key": "k1", "wait_s": 2})
+            self.assertEqual((st_rep, rep["id"]), (200, r1["id"]))
+
+            # /v1/capacity reports caller_usage with zero tokens
+            st_cap, cap = self._req(port, "GET", "/v1/capacity", "tok_pub_test_123456")
+            self.assertEqual(st_cap, 200)
+            self.assertEqual(cap["caller_usage"]["publishing"], {"calls_today": 2, "daily_call_cap": 2})
+            self.assertNotIn("tok_pub_test_123456", json.dumps(cap))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            store.close()
+
+    def test_allowed_models_clients_and_workspace_forbidden(self) -> None:
+        with tempfile.TemporaryDirectory() as ws_root, tempfile.TemporaryDirectory() as mirror_root:
+            store, srv, port = self._start_server(ws_root=ws_root, mirror_root=mirror_root)
+            try:
+                # Publishing denied Claude and Gemini (agy)
+                for client in ("claude", "agy"):
+                    st, err = self._req(port, "POST", "/v1/calls", "tok_pub_test_123456", {"prompt": "hi", "select": {"client": client}, "wait_s": 1})
+                    self.assertEqual((st, err["error"]), (403, "forbidden"))
+
+                # allow_workspace=False blocks read-only & writable workspaces even when roots & allow_writable_workspace are set
+                with self.assertRaisesRegex(PermissionError, "workspace_forbidden_for_caller"):
+                    store.submit_call("publishing", "hi", select={"client": "codex"}, workspace_repo="sovereignworks/sov-agent", workspace_ref="main")
+                with self.assertRaisesRegex(PermissionError, "workspace_forbidden_for_caller"):
+                    store.submit_call("publishing", "hi", select={"client": "codex"}, writable_workspace=True)
+                st_ws, _ = self._req(port, "POST", "/v1/calls", "tok_pub_test_123456", {"prompt": "hi", "select": {"client": "codex"}, "workspace_repo": "sovereignworks/sov-agent", "workspace_ref": "main"})
+                st_wr, _ = self._req(port, "POST", "/v1/calls", "tok_pub_test_123456", {"prompt": "hi", "select": {"client": "codex"}, "writable_workspace": True})
+                self.assertEqual((st_ws, st_wr), (403, 403))
+
+                # hq-director allowed gpt-6-luna, but denied gpt-6-pro-disallowed (same allowed client 'codex', disallowed model!)
+                st_ok, ok_body = self._req(port, "POST", "/v1/calls", "tok_hq_test_123456", {"prompt": "plan", "select": {"client": "codex", "model": "gpt-6-luna"}, "wait_s": 2})
+                self.assertEqual((st_ok, ok_body["answer"]), (200, "ok:gpt-6-luna:plan"))
+
+                st_model_no, err_m = self._req(port, "POST", "/v1/calls", "tok_hq_test_123456", {"prompt": "plan", "select": {"client": "codex", "model": "gpt-6-pro-disallowed"}, "wait_s": 1})
+                self.assertEqual((st_model_no, err_m["error"]), (403, "forbidden"))
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                store.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

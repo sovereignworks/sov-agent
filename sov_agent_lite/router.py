@@ -107,11 +107,7 @@ _SELECTOR_KEYS = frozenset({"client", "service", "model", "family", "review_tier
 
 
 def _validate_selector_dict(raw: object) -> dict[str, str]:
-    if not isinstance(raw, dict):
-        raise ValueError("invalid_selector")  # noqa: TRY004
-    if set(raw) - _SELECTOR_KEYS:
-        raise ValueError("invalid_selector")
-    if any(not isinstance(k, str) or not isinstance(v, str) or not v.strip() for k, v in raw.items()):
+    if not isinstance(raw, dict) or (set(raw) - _SELECTOR_KEYS) or any(not isinstance(k, str) or not isinstance(v, str) or not v.strip() for k, v in raw.items()):
         raise ValueError("invalid_selector")
     return {str(k): str(v).strip() for k, v in raw.items()}
 
@@ -123,19 +119,15 @@ def _normalize_aliases(raw: object) -> dict[str, tuple[dict[str, str], ...]]:
         raise ValueError("invalid_alias_config")  # noqa: TRY004
     normalized: dict[str, tuple[dict[str, str], ...]] = {}
     for name, spec in raw.items():
-        if not isinstance(name, str) or not name.strip():
-            raise ValueError("invalid_alias_config")
-        key = name.strip()
-        if key in normalized:
+        if not isinstance(name, str) or not name.strip() or name.strip() in normalized:
             raise ValueError("invalid_alias_config")
         items = [spec] if isinstance(spec, dict) else list(spec) if isinstance(spec, (list, tuple)) else []
         if not items:
             raise ValueError("invalid_alias_config")
         try:
-            chain = tuple(_validate_selector_dict(item) for item in items)
+            normalized[name.strip()] = tuple(_validate_selector_dict(item) for item in items)
         except ValueError as exc:
             raise ValueError("invalid_alias_config") from exc
-        normalized[key] = chain
     return normalized
 
 
@@ -244,12 +236,6 @@ class RouterStore:
                 out.append(merged)
         return tuple(out)
 
-    def resolve_select(self, select: dict | None) -> dict | None:
-        """Backward-compatible helper returning the top-ranked selector candidate."""
-        if not select:
-            return None
-        return dict(self.resolve_select_candidates(select)[0])
-
     @staticmethod
     def _lane_matches_selector(
         lane: LaneSpec,
@@ -269,17 +255,17 @@ class RouterStore:
 
     def _choose_lane(self, candidates: tuple[dict[str, str], ...], exclude_family: str | None, *, caller: str, writable_workspace: bool, po_call: bool = False) -> LaneSpec:
         policy = self.caller_policies.get(caller) or {}
-        allowed_clients, backoffs = policy.get("allowed_clients"), resilience.active_lane_backoffs(self._conn)
-        matched_disallowed = False
-        matched_allowed = False
+        allowed_clients, allowed_models = policy.get("allowed_clients"), policy.get("allowed_models")
+        backoffs = resilience.active_lane_backoffs(self._conn)
+        matched_disallowed = matched_allowed = False
         for sel in candidates:
-            if allowed_clients is not None and sel.get("client") and sel["client"] not in allowed_clients:
+            if (allowed_clients is not None and sel.get("client") and sel["client"] not in allowed_clients) or (allowed_models is not None and sel.get("model") and sel["model"] not in allowed_models):
                 matched_disallowed = True
                 continue
             for lane in self.lanes:
                 if not self._lane_matches_selector(lane, sel, exclude_family, writable_workspace=writable_workspace, po_call=po_call):
                     continue
-                if allowed_clients is not None and lane.client not in allowed_clients:
+                if (allowed_clients is not None and lane.client not in allowed_clients) or (allowed_models is not None and lane.model not in allowed_models):
                     matched_disallowed = True
                     continue
                 matched_allowed = True
@@ -342,7 +328,7 @@ class RouterStore:
 
     def capacity_snapshot(self) -> dict:
         with self.lock:
-            self._last_sweep_at, daily, backoffs = resilience.sweep_and_collect_metrics(self._conn, self._last_sweep_at)
+            self._last_sweep_at, daily, backoffs, daily_callers = resilience.sweep_and_collect_metrics(self._conn, self._last_sweep_at)
             snap = {
                 lane.key: {
                     "client": lane.client, "family": lane.family, "model": lane.model, "review_tier": lane.review_tier,
@@ -352,7 +338,11 @@ class RouterStore:
                 }
                 for lane in self.lanes
             }
-            return {"ok": True, "lanes": snap, "aliases": {n: [dict(c) for c in ch] for n, ch in self.aliases.items()}, "canonical_families": dict(CLIENT_FAMILY)}
+            return {
+                "ok": True, "lanes": snap, "aliases": {n: [dict(c) for c in ch] for n, ch in self.aliases.items()},
+                "canonical_families": dict(CLIENT_FAMILY),
+                "caller_usage": resilience.caller_usage_snapshot(self.caller_policies, daily_callers),
+            }
 
     def submit_call(
         self, caller: str, prompt: str, *, select: dict | None = None, exclude_family: str | None = None,
@@ -374,6 +364,8 @@ class RouterStore:
             workspace_repo=workspace_repo, workspace_ref=workspace_ref,
             workspace_repos=workspace_repos, workspace_patch=workspace_patch, writable_workspace=writable_workspace,
         )
+        if isinstance(policy, dict) and policy.get("allow_workspace") is False and (writable_workspace or workspace_spec is not None):
+            raise PermissionError("workspace_forbidden_for_caller")
         if writable_workspace and not (isinstance(policy, dict) and policy.get("allow_writable_workspace") is True and self.workspace_root is not None):
             raise PermissionError("writable_workspace_forbidden")
         if workspace_spec is not None and (self.workspace_root is None or self.mirror_root is None):
@@ -401,6 +393,7 @@ class RouterStore:
                     row_dict = self._row_to_dict(existing)
                     assert row_dict is not None
                     return 200, row_dict
+            resilience.enforce_caller_daily_cap(self._conn, caller, policy if isinstance(policy, dict) else None, now=now)
             lane = self._choose_lane(resolved_candidates, exclude_family, caller=caller, writable_workspace=writable_workspace, po_call=po_call)
             call_id, attempt_id = uuid.uuid4().hex, uuid.uuid4().hex
             is_mem = self.db_path == ":memory:" or "mode=memory" in self.db_path or self.db_path.startswith("file::memory:")
