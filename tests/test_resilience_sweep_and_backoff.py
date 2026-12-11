@@ -72,6 +72,10 @@ class ResilienceSweepAndBackoffTest(unittest.TestCase):
                 self.assertEqual(r_orphan["error"], "orphan_lease_expired")
                 lines = [json.loads(ln) for ln in trace.read_text(encoding="utf-8").splitlines()]
                 self.assertEqual(lines[-1]["event"], "settled_stale_in_doubt")
+                with store.lock:
+                    store._conn.execute("INSERT INTO runs (id, caller, request_hash, lane_key, family, review_tier, state, attempt_id, lease_until, created_at, updated_at) VALUES ('live_at_crash','neon','h4','claude/sub/opus','anthropic','top','running','a4',?,?,?)", (now + 3600, now, now))
+                self.assertEqual(store.reap_orphans(force_all=True), 1)
+                self.assertEqual(store.get_run("live_at_crash")["error"], "startup_orphan_reaped")
             finally:
                 store.close()
 
@@ -109,6 +113,14 @@ class ResilienceSweepAndBackoffTest(unittest.TestCase):
             self.assertEqual((code2, run2["state"], run2["lane_key"]), (200, "done", "codex/sub/sol"))
             self.assertEqual(store.get_run("stranded")["state"], "in_doubt")
             self.assertEqual(calls, ["claude/sub/opus", "codex/sub/sol"])
+            # Late worker completion must NOT overwrite a run already reaped to in_doubt
+            def late_exec(lane, prompt, timeout_s, on_spawn, **kw):
+                with store.lock:
+                    store._conn.execute("UPDATE runs SET state='in_doubt', error='orphan_lease_expired' WHERE state='running'")
+                return {"ok": True, "state": "done", "answer": "too late"}
+            store.executor = late_exec
+            _, late_run = store.submit_call("neon", "fenced", select={"client": "codex", "model": "sol"}, wait_s=5.0)
+            self.assertEqual(late_run["state"], "in_doubt")
         finally:
             store.close()
 

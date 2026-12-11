@@ -197,16 +197,16 @@ class TestSandboxAndMcp(unittest.TestCase):
                         "etc_hidden = (not os.path.isdir('/etc/sovworks')) or (len(os.listdir('/etc/sovworks')) == 0); "
                         "print(json.dumps({'auth_ok': auth_ok, 'ro_blocked': ro_blocked, 'sqlite_skipped': sqlite_skipped, 'cache_skipped': cache_skipped, 'cfg_skipped': cfg_skipped, 'etc_hidden': etc_hidden}))"
                     )
-                    argv, env = _sandbox_argv([sys.executable, "-c", script], "codex", stack, str(ws), None, writable_cwd=True)
-                    res = run_subprocess_adapter(argv, "", timeout_s=15.0, cwd=str(ws), extra_env=env, exact_env=True)
+                    for is_rw in (True, False):
+                        argv, env = _sandbox_argv([sys.executable, "-c", script], "codex", stack, str(ws), None, writable_cwd=is_rw)
+                        res = run_subprocess_adapter(argv, "", timeout_s=15.0, cwd=str(ws), extra_env=env, exact_env=True)
+                        self.assertTrue(res["ok"], res)
+                        self.assertEqual(json.loads(res["answer"].strip()), {"auth_ok": True, "ro_blocked": True, "sqlite_skipped": True, "cache_skipped": True, "cfg_skipped": True, "etc_hidden": True})
             finally:
                 if old_home is None:
                     os.environ.pop("HOME", None)
                 else:
                     os.environ["HOME"] = old_home
-            self.assertTrue(res["ok"], res)
-            info = json.loads(res["answer"].strip())
-            self.assertEqual(info, {"auth_ok": True, "ro_blocked": True, "sqlite_skipped": True, "cache_skipped": True, "cfg_skipped": True, "etc_hidden": True})
 
     def test_council_repo_ref_parsing_and_markdown_formatting(self):
         entries = _parse_repo_entries("sov-qa@feat/x, sov-agent")

@@ -183,6 +183,7 @@ def _git_env_with_safe_dir(gitconfig_path: Path) -> dict[str, str]:
         "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
         "LANG": "C.UTF-8",
         "GIT_TERMINAL_PROMPT": "0",
+        "GIT_PAGER": "cat",
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": str(gitconfig_path),
     }
@@ -319,6 +320,13 @@ def capture_workspace_changes(
     max_patch_bytes: int = MAX_WORKSPACE_PATCH_BYTES,
 ) -> dict:
     root = ws_path.resolve(strict=True)
+    git_dir = root / ".git"
+    if git_dir.is_symlink() or not git_dir.is_dir():
+        raise PermissionError("workspace_git_dir_tampered")
+    git_cfg = git_dir / "config"
+    if git_cfg.is_symlink():
+        raise PermissionError("workspace_git_config_symlink")
+    git_cfg.write_text("[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tfsmonitor = false\n\thooksPath = /dev/null\n", encoding="utf-8")
     with tempfile.TemporaryDirectory(prefix="sov-gitcfg-") as cfg_dir:
         env = _git_env_with_safe_dir(Path(cfg_dir) / "gitconfig")
         untracked_raw = _run_git(["ls-files", "--others", "--exclude-standard", "-z"], cwd=root, env=env)
@@ -342,7 +350,7 @@ def capture_workspace_changes(
             changed.append(rel)
         if not changed:
             return {"base_sha": base_sha, "changed_files": [], "patch": "", "patch_sha256": hashlib.sha256(b"").hexdigest()}
-        patch = _run_git(["diff", "--no-ext-diff", base_sha, "--", *changed], cwd=root, env=env)
+        patch = _run_git(["diff", "--no-ext-diff", "--no-textconv", base_sha, "--", *changed], cwd=root, env=env)
         patch_bytes = patch.encode("utf-8")
         if len(patch_bytes) > max_patch_bytes:
             raise ValueError("workspace_patch_too_large")

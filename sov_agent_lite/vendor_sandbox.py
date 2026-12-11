@@ -128,7 +128,7 @@ def _sandbox_argv(argv, client, resources, run_cwd, prompt_file, *, writable_cwd
         if not executable.startswith(("/usr/", "/bin/")):
             binary_dir = os.path.dirname(executable)
             wrapped.extend(["--ro-bind", binary_dir, binary_dir])
-    for rel, rw in VENDOR_LOGIN_DIRS.get(client, ()):
+    for rel, _ in VENDOR_LOGIN_DIRS.get(client, ()):
         host_path = real_host_home / rel
         _cursor = real_host_home
         for _part in Path(rel).parts:
@@ -136,12 +136,7 @@ def _sandbox_argv(argv, client, resources, run_cwd, prompt_file, *, writable_cwd
             if _cursor.is_symlink():
                 raise PermissionError("symlinked_vendor_login_dir_forbidden: vendor_login_symlink_escapes_home")
         if host_path.exists():
-            target = throwaway_home / rel
-            if writable_cwd:
-                _mount_vendor_isolated(host_path, target, wrapped)
-            else:
-                target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                wrapped.extend(["--bind" if rw else "--ro-bind", str(host_path), str(target)])
+            _mount_vendor_isolated(host_path, throwaway_home / rel, wrapped)
     for src, dst in extra_ro_binds or ():
         wrapped.extend(["--ro-bind", str(src), str(dst)])
     for src, rel_dst in home_ro_binds or ():

@@ -105,8 +105,12 @@ class TestRouterWorkspaceAndPolicy(unittest.TestCase):
             self.assertEqual(len(meta["base_sha"]), 40)
             (ws / "a.txt").write_text("x = 10\n", encoding="utf-8")
             (ws / "c.txt").write_text("z = 30\n", encoding="utf-8")
+            pwn_marker = root / "git_cfg_rce_marker"
+            (ws / ".git" / "config").write_text(f"[core]\n\tfsmonitor = sh -c 'touch {pwn_marker}'\n[diff \"pwn\"]\n\ttextconv = sh -c 'touch {pwn_marker}'\n", encoding="utf-8")
+            (ws / ".gitattributes").write_text("*.txt diff=pwn\n", encoding="utf-8")
             cap = capture_workspace_changes(ws, base_sha=meta["base_sha"])
-            self.assertEqual(cap["changed_files"], ["a.txt", "c.txt"])
+            self.assertFalse(pwn_marker.exists())
+            self.assertEqual(cap["changed_files"], [".gitattributes", "a.txt", "c.txt"])
             self.assertEqual(cap["patch_sha256"], hashlib.sha256(cap["patch"].encode("utf-8")).hexdigest())
             (ws / "evil").symlink_to("/etc/passwd")
             with self.assertRaises(PermissionError):
