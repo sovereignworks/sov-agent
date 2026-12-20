@@ -18,8 +18,12 @@ path = "sov_agent_lite.council"
 depends_on = []
 
 [[modules]]
+path = "sov_agent_lite.mcp_proxy"
+depends_on = []
+
+[[modules]]
 path = "sov_agent_lite.mcp_inject"
-depends_on = ["sov_agent_lite.privacy"]
+depends_on = ["sov_agent_lite.mcp_proxy", "sov_agent_lite.privacy"]
 
 [[modules]]
 path = "sov_agent_lite.adapters"
