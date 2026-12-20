@@ -40,6 +40,8 @@ def build_vendor_argv(
     effort: str = "medium", prompt_file: str | None = None, workspace: str | None = None,
     timeout_s: float | None = None, workspace_mode: str = "none", mcp_url: str | None = None,
     mcp_config_path: str | None = None, mcp_enabled: bool = False,
+    named_mcp_urls: tuple[tuple[str, str, str], ...] = (),
+    mcp_server_names: tuple[str, ...] = (),
     image_files: list[tuple[str, str]] | None = None, prompt_json: str | None = None,
 ) -> list[str]:
     name = str(client or "").strip().lower()
@@ -57,6 +59,7 @@ def build_vendor_argv(
 
     bin_name = binary or spec["binary"]
     model_args = ["--model", model] if model else []
+    eff_mcp_names = mcp_server_names or (("sov-agile",) if (mcp_enabled or mcp_config_path) else ())
 
     if name == "codex":
         effort_args = []
@@ -75,6 +78,8 @@ def build_vendor_argv(
             if mcp_url
             else []
         )
+        for m_name, m_url, m_var in named_mcp_urls:
+            mcp_args.extend(["-c", f'mcp_servers.{m_name}.url="{m_url}"', "-c", f'mcp_servers.{m_name}.bearer_token_env_var="{m_var}"'])
         img_args = [x for p, _ in (image_files or ()) for x in ("-i", os.fspath(p))]
         if resume_session_id:
             argv = [bin_name, "exec", "resume", "--json", "--skip-git-repo-check", *ws_args, *sandbox_args, *effort_args, *mcp_args, *model_args, *img_args, resume_session_id, "-"]
@@ -91,14 +96,10 @@ def build_vendor_argv(
         if resume_session_id:
             argv.extend(["--conversation", resume_session_id])
         if workspace_mode == "none":
-            allow_rules = ["search_web(*)", "read_url_content(*)"]
-            if mcp_enabled:
-                allow_rules.append("mcp(sov-agile/*)")
+            allow_rules = ["search_web(*)", "read_url_content(*)", *[f"mcp({s}/*)" for s in eff_mcp_names]]
             argv.extend(["--settings", json.dumps({"permissions": {"allow": allow_rules, "deny": ["write_file(*)", "edit_file(*)", "command(*)"]}}, separators=(",", ":"))])
         elif workspace_mode == "read_only":
-            allow_rules = ["read_file(*)", "list_dir(*)", "grep_search(*)", "find_by_name(*)", "command(*)", "search_web(*)", "read_url_content(*)"]
-            if mcp_enabled:
-                allow_rules.append("mcp(sov-agile/*)")
+            allow_rules = ["read_file(*)", "list_dir(*)", "grep_search(*)", "find_by_name(*)", "command(*)", "search_web(*)", "read_url_content(*)", *[f"mcp({s}/*)" for s in eff_mcp_names]]
             argv.extend(["--settings", json.dumps({"permissions": {"allow": allow_rules, "deny": ["write_file(*)", "edit_file(*)"]}}, separators=(",", ":"))])
     elif name == "muse":
         argv = [bin_name, "exec", "--json", *model_args]
@@ -140,15 +141,15 @@ def build_vendor_argv(
         argv = [bin_name, "-p", "--output-format", "stream-json", "--verbose"]
         if workspace and workspace_mode != "none":
             argv.extend(["--add-dir", os.fspath(workspace)])
-        has_mcp = bool(mcp_enabled or mcp_config_path)
+        mcp_tools = ",".join(f"mcp__{s}__*" for s in eff_mcp_names)
         if workspace_mode == "writable":
-            tools = "Read,Edit,Write,Glob,Grep,Bash,WebSearch,WebFetch,mcp__sov-agile__*" if has_mcp else "Read,Edit,Write,Glob,Grep,Bash,WebSearch,WebFetch"
+            tools = f"Read,Edit,Write,Glob,Grep,Bash,WebSearch,WebFetch,{mcp_tools}" if mcp_tools else "Read,Edit,Write,Glob,Grep,Bash,WebSearch,WebFetch"
             argv.extend(["--permission-mode", "bypassPermissions", "--allowedTools", tools])
         elif workspace_mode == "read_only":
-            tools = "Read,Glob,Grep,Bash,WebSearch,WebFetch,mcp__sov-agile__*" if has_mcp else "Read,Glob,Grep,Bash,WebSearch,WebFetch"
+            tools = f"Read,Glob,Grep,Bash,WebSearch,WebFetch,{mcp_tools}" if mcp_tools else "Read,Glob,Grep,Bash,WebSearch,WebFetch"
             argv.extend(["--permission-mode", "dontAsk", "--allowedTools", tools])
         else:
-            tools = "WebSearch,WebFetch,mcp__sov-agile__*" if has_mcp else "WebSearch,WebFetch"
+            tools = f"WebSearch,WebFetch,{mcp_tools}" if mcp_tools else "WebSearch,WebFetch"
             argv.extend(["--permission-mode", "dontAsk", "--allowedTools", tools])
         if mcp_config_path:
             argv.extend(["--mcp-config", mcp_config_path, "--strict-mcp-config"])
@@ -331,7 +332,7 @@ def extract_session_and_answer(client: str, stdout: str) -> tuple[str | None, st
 def execute_vendor_lane(
     lane, prompt: str, *, timeout_s: float = 60.0, resume_session_id: str | None = None,
     on_spawn=None, cwd=None, effort: str | None = None, writable_workspace: bool = False,
-    workspace_mode: str | None = None, agile_mcp: dict | None = None,
+    workspace_mode: str | None = None, agile_mcp: dict | None = None, named_mcps: tuple[dict, ...] = (),
     ro_bind_paths: tuple[str, ...] = (), trace_path: str | None = None, trace_meta: dict | None = None,
     attachments: tuple[tuple[str, bytes], ...] = (),
 ) -> dict:
@@ -353,7 +354,7 @@ def execute_vendor_lane(
         run_cwd = os.path.abspath(os.fspath(cwd)) if cwd is not None else resources.enter_context(tempfile.TemporaryDirectory(prefix="sov-agent-work-"))
         effective_mode = workspace_mode if workspace_mode is not None else ("writable" if writable_workspace else "none")
         if client == "local":
-            if writable_workspace or effective_mode != "none" or resume_session_id or agile_mcp:
+            if writable_workspace or effective_mode != "none" or resume_session_id or agile_mcp or named_mcps:
                 raise ValueError("local_lane_stateless_only")
             endpoint = str(getattr(lane, "endpoint", "") or "").strip()
             if not endpoint:
@@ -382,7 +383,7 @@ def execute_vendor_lane(
             prompt_file = os.path.join(folder, "prompt.txt")
             with os.fdopen(os.open(prompt_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as fh:
                 fh.write(prompt)
-        mcp_prep = prepare_cli_mcp(client, agile_mcp, resources)
+        mcp_prep = prepare_cli_mcp(client, agile_mcp, resources, named_mcps=named_mcps)
         mcp_secret_vals = tuple(v for k, v in mcp_prep["extra_env"].items() if any(tok in k.upper() for tok in ("TOKEN", "SECRET", "KEY", "PASS", "AUTH")))
         cred_secrets = (*lane_env.values(), *mcp_secret_vals)
         lane_env.update(mcp_prep["extra_env"])
@@ -395,6 +396,7 @@ def execute_vendor_lane(
             effort=effort or "medium", prompt_file=prompt_file, workspace=run_cwd,
             timeout_s=timeout_s, workspace_mode=effective_mode, mcp_url=mcp_prep["mcp_url"],
             mcp_config_path=mcp_prep["mcp_config_path"], mcp_enabled=mcp_prep["mcp_enabled"],
+            named_mcp_urls=mcp_prep.get("named_mcp_urls", ()), mcp_server_names=mcp_prep.get("mcp_server_names", ()),
             image_files=image_files, prompt_json=prompt_json,
         )
         guard_env = {"GIT_TERMINAL_PROMPT": "0"} if not writable_workspace and client in ("grok", "grok-build") else {}

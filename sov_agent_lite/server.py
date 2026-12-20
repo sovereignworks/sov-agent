@@ -17,7 +17,7 @@ _ALLOWED_SUBMIT_KEYS = frozenset({
     "wait_s", "timeout_s", "deadline_s", "resume_session_id", "effort",
     "writable_workspace", "target_repo", "target_branch", "story_id",
     "workspace_repo", "workspace_ref", "workspace_repos", "workspace_patch",
-    "attachments",
+    "attachments", "mcp_servers", "mcp_scope",
 })
 
 
