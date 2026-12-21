@@ -18,6 +18,15 @@ _SESSION_KEYS = ("session_id", "thread_id", "conversation_id", "sessionId", "ses
 _ANSWER_KEYS = ("answer", "response", "result", "text", "content")
 _MAX_DEPTH = 16
 VISION_CLIENTS = frozenset({"codex", "grok", "grok-build", "local"})
+PLAIN_TEXT_CLIENTS = frozenset({"local", "codex"})
+_CODEX_NO_TOOLS_ARGS = (
+    "--ephemeral", "--ignore-user-config", "--ignore-rules",
+    "--disable", "shell_tool", "--disable", "view_image", "--disable", "apps",
+    "--disable", "browser_use", "--disable", "computer_use", "--disable", "hooks",
+    "--disable", "shell_snapshot", "--disable", "in_app_browser",
+    "--disable", "code_mode_host", "--disable", "incremental_tools",
+    "-c", 'web_search="disabled"',
+)
 CLIENT_FAMILY: dict[str, str] = {"codex": "openai", "claude": "anthropic", "agy": "google", "grok": "xai", "grok-build": "xai", "muse": "meta", "local": "local"}
 VENDOR_SPECS: dict[str, dict[str, str]] = {k: {"binary": k, "family": v} for k, v in CLIENT_FAMILY.items()}
 
@@ -41,6 +50,7 @@ def build_vendor_argv(
     timeout_s: float | None = None, workspace_mode: str = "none", mcp_url: str | None = None,
     mcp_config_path: str | None = None, mcp_enabled: bool = False,
     image_files: list[tuple[str, str]] | None = None, prompt_json: str | None = None,
+    plain_text: bool = False,
 ) -> list[str]:
     name = str(client or "").strip().lower()
     if name == "local":
@@ -54,6 +64,8 @@ def build_vendor_argv(
         raise ValueError("forbidden_flag")
     if workspace_mode not in ("none", "read_only", "writable"):
         raise ValueError("invalid_workspace_mode")
+    if plain_text and (name not in PLAIN_TEXT_CLIENTS or workspace_mode != "none" or resume_session_id or mcp_url or mcp_config_path or mcp_enabled or image_files):
+        raise ValueError("plain_text_conflict")
 
     bin_name = binary or spec["binary"]
     model_args = ["--model", model] if model else []
@@ -76,7 +88,9 @@ def build_vendor_argv(
             else []
         )
         img_args = [x for p, _ in (image_files or ()) for x in ("-i", os.fspath(p))]
-        if resume_session_id:
+        if plain_text:
+            argv = [bin_name, "exec", "--json", "--color", "never", "--skip-git-repo-check", *_CODEX_NO_TOOLS_ARGS, "--sandbox", "read-only", *effort_args, *model_args, "-"]
+        elif resume_session_id:
             argv = [bin_name, "exec", "resume", "--json", "--skip-git-repo-check", *ws_args, *sandbox_args, *effort_args, *mcp_args, *model_args, *img_args, resume_session_id, "-"]
         else:
             argv = [bin_name, "exec", "--json", "--color", "never", "--skip-git-repo-check", *ws_args, *sandbox_args, *effort_args, *mcp_args, *model_args, *img_args, "-"]
@@ -333,7 +347,7 @@ def execute_vendor_lane(
     on_spawn=None, cwd=None, effort: str | None = None, writable_workspace: bool = False,
     workspace_mode: str | None = None, agile_mcp: dict | None = None,
     ro_bind_paths: tuple[str, ...] = (), trace_path: str | None = None, trace_meta: dict | None = None,
-    attachments: tuple[tuple[str, bytes], ...] = (),
+    attachments: tuple[tuple[str, bytes], ...] = (), plain_text: bool = False,
 ) -> dict:
     client = str(getattr(lane, "client", "")).strip().lower()
     model = str(getattr(lane, "model", "") or "")
@@ -346,12 +360,14 @@ def execute_vendor_lane(
         for env_name, file_path in credential_env:
             lane_env[env_name] = read_secret_file(file_path)
         ro_gh_tok = "/etc/sovworks/github_token_council_ro"
-        if not writable_workspace and os.path.isfile(ro_gh_tok) and os.access(ro_gh_tok, os.R_OK):
+        if not writable_workspace and not plain_text and os.path.isfile(ro_gh_tok) and os.access(ro_gh_tok, os.R_OK):
             lane_env["GH_TOKEN"] = read_secret_file(ro_gh_tok)
         if resume_session_id is not None:
             validate_session_id(resume_session_id)
         run_cwd = os.path.abspath(os.fspath(cwd)) if cwd is not None else resources.enter_context(tempfile.TemporaryDirectory(prefix="sov-agent-work-"))
         effective_mode = workspace_mode if workspace_mode is not None else ("writable" if writable_workspace else "none")
+        if plain_text and (client not in PLAIN_TEXT_CLIENTS or writable_workspace or effective_mode != "none" or resume_session_id or agile_mcp or attachments):
+            raise ValueError("plain_text_conflict")
         if client == "local":
             if writable_workspace or effective_mode != "none" or resume_session_id or agile_mcp:
                 raise ValueError("local_lane_stateless_only")
@@ -382,7 +398,7 @@ def execute_vendor_lane(
             prompt_file = os.path.join(folder, "prompt.txt")
             with os.fdopen(os.open(prompt_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as fh:
                 fh.write(prompt)
-        mcp_prep = prepare_cli_mcp(client, agile_mcp, resources)
+        mcp_prep = prepare_cli_mcp(client, None if plain_text else agile_mcp, resources)
         mcp_secret_vals = tuple(v for k, v in mcp_prep["extra_env"].items() if any(tok in k.upper() for tok in ("TOKEN", "SECRET", "KEY", "PASS", "AUTH")))
         cred_secrets = (*lane_env.values(), *mcp_secret_vals)
         lane_env.update(mcp_prep["extra_env"])
@@ -395,7 +411,7 @@ def execute_vendor_lane(
             effort=effort or "medium", prompt_file=prompt_file, workspace=run_cwd,
             timeout_s=timeout_s, workspace_mode=effective_mode, mcp_url=mcp_prep["mcp_url"],
             mcp_config_path=mcp_prep["mcp_config_path"], mcp_enabled=mcp_prep["mcp_enabled"],
-            image_files=image_files, prompt_json=prompt_json,
+            image_files=image_files, prompt_json=prompt_json, plain_text=plain_text,
         )
         guard_env = {"GIT_TERMINAL_PROMPT": "0"} if not writable_workspace and client in ("grok", "grok-build") else {}
         if effective_mode == "none" and not writable_workspace and client in ("grok", "grok-build"):
