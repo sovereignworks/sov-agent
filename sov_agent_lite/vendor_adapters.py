@@ -17,15 +17,22 @@ SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{7,127}$")
 _SESSION_KEYS = ("session_id", "thread_id", "conversation_id", "sessionId", "sessionID", "threadId", "conversationId")
 _ANSWER_KEYS = ("answer", "response", "result", "text", "content")
 _MAX_DEPTH = 16
+PINNED_CURSOR_BINARY = "/opt/cursor-agent/versions/2026.12.15-99da7c2/cursor-agent"
+_CURSOR_LIMIT_MARKERS = ("included limit", "usage limit", "on-demand", "quota exceeded", "billing", "upgrade your plan")
+_CURSOR_AUTH_MARKERS = ("not logged in", "please log in", "authentication failed", "authentication required", "invalid token", "token expired", "session expired", "auth expired", "unauthorized", "http 401", "re-authenticate")
+_GROK_RW_TOOLS = "write_file,search_replace,Edit,Write,NotebookEdit"
+_GROK_ALL_LOCAL_TOOLS = "read_file,list_dir,grep_search,write_file,search_replace,run_terminal_cmd,run_terminal_command"
 VISION_CLIENTS = frozenset({"codex", "grok", "grok-build", "local"})
-CLIENT_FAMILY: dict[str, str] = {"codex": "openai", "claude": "anthropic", "agy": "google", "grok": "xai", "grok-build": "xai", "muse": "meta", "local": "local"}
-VENDOR_SPECS: dict[str, dict[str, str]] = {k: {"binary": k, "family": v} for k, v in CLIENT_FAMILY.items()}
+CLIENT_FAMILY: dict[str, str] = {"codex": "openai", "claude": "anthropic", "agy": "google", "grok": "xai", "grok-build": "xai", "cursor": "cursor", "muse": "meta", "local": "local"}
+VENDOR_SPECS: dict[str, dict[str, str]] = {k: {"binary": PINNED_CURSOR_BINARY if k == "cursor" else k, "family": v} for k, v in CLIENT_FAMILY.items()}
 
 
-def canonical_family(client: str) -> str:
+def canonical_family(client: str, model: str = "") -> str:
     name = str(client or "").strip().lower()
     if name not in CLIENT_FAMILY:
         raise ValueError(f"unknown_vendor_client:{name}")
+    if name == "cursor" and str(model or "").strip().lower().startswith("grok-"):
+        return "xai"
     return CLIENT_FAMILY[name]
 
 
@@ -117,6 +124,13 @@ def build_vendor_argv(
             argv.extend([*common, "--disable-write", "--disable-shell"])
         if resume_session_id:
             argv.extend(["--session-id", resume_session_id])
+    elif name == "cursor":
+        argv = [bin_name, "-p", "--output-format", "json", "--trust", "--sandbox", "enabled", *model_args]
+        if workspace:
+            argv.extend(["--workspace", os.fspath(workspace)])
+        argv.extend(["--force"] if workspace_mode == "writable" else ["--mode", "plan" if workspace_mode == "read_only" else "ask"])
+        if resume_session_id:
+            argv.extend(["--resume", resume_session_id])
     elif name in ("grok", "grok-build"):
         argv = [bin_name, "--output-format", "streaming-json", *model_args]
         if workspace and (workspace_mode != "none" or prompt_json):
@@ -124,11 +138,11 @@ def build_vendor_argv(
         if workspace_mode == "writable":
             argv.extend(["--permission-mode", "bypassPermissions", "--always-approve"])
         elif workspace_mode == "read_only":
-            argv.extend(["--permission-mode", "bypassPermissions", "--always-approve", "--disallowed-tools", "Edit,Write,NotebookEdit"])
+            argv.extend(["--permission-mode", "bypassPermissions", "--always-approve", "--disallowed-tools", _GROK_RW_TOOLS])
         elif mcp_enabled:
-            argv.extend(["--permission-mode", "bypassPermissions", "--always-approve", "--disallowed-tools", "Read,Glob,Grep,Edit,Write,NotebookEdit,Bash"])
+            argv.extend(["--permission-mode", "bypassPermissions", "--always-approve", "--disallowed-tools", f"{_GROK_ALL_LOCAL_TOOLS},Read,Glob,Grep,Edit,Write,NotebookEdit,Bash"])
         elif workspace_mode == "none":
-            dis = "Glob,Grep,Edit,Write,NotebookEdit,Bash" if prompt_json else "Read,Glob,Grep,Edit,Write,NotebookEdit,Bash"
+            dis = "list_dir,grep_search,write_file,search_replace,run_terminal_cmd,run_terminal_command" if prompt_json else _GROK_ALL_LOCAL_TOOLS
             argv.extend(["--permission-mode", "dontAsk", "--disallowed-tools", dis, "--no-memory", "--no-subagents"])
         if prompt_json:
             argv.extend(["--prompt-json", prompt_json])
@@ -408,7 +422,7 @@ def execute_vendor_lane(
         )
         if client == "agy":
             stdin_prompt = json.dumps({"event": "user", "message": {"role": "user", "content": [{"type": "text", "text": prompt}]}}, ensure_ascii=False) + "\n"
-        elif client in ("codex", "claude"):
+        elif client in ("codex", "claude", "cursor"):
             stdin_prompt = prompt
         else:
             stdin_prompt = ""
@@ -427,20 +441,36 @@ def execute_vendor_lane(
     if client == "agy" and any("[agy] print timeout after" in str(result.get(k) or "") for k in ("answer", "stderr", "error")):
         telemetry = recorder.finish(state="failed", ok=False, error="agy_print_timeout") if recorder is not None else {}
         return {"ok": False, "state": "failed", "answer": "", "error": "agy_print_timeout", "session_id": None, **telemetry}
-    term = recorder.terminal_result if (client == "claude" and recorder is not None) else None
+    term = recorder.terminal_result if (client in ("claude", "cursor") and recorder is not None) else None
     if term is not None:
         session_id = _valid_session(term.get("session_id"))
         answer = str(term.get("result") or "").encode("utf-8", "replace").decode("utf-8").strip()
         subtype = str(term.get("subtype") or "")
         bad_sub = bool(subtype and subtype != "success")
-        if term.get("is_error") or bad_sub or not answer:
-            structured_err = _extract_error(raw_output) or answer or (f"claude_{subtype}" if bad_sub else "claude_empty_result")
+        err_txt = _extract_error(raw_output)
+        low_ans = (answer + " " + err_txt).lower()
+        cursor_bad = client == "cursor" and (term.get("is_error") or bad_sub)
+        if cursor_bad and any(m in low_ans for m in _CURSOR_LIMIT_MARKERS):
+            structured_err = f"cursor_limit_exhausted: {(answer or err_txt)[:200]}"
+        elif cursor_bad and any(m in low_ans for m in _CURSOR_AUTH_MARKERS):
+            structured_err = f"cursor_login_expired: {(answer or err_txt)[:200]}"
+        elif term.get("is_error") or bad_sub or not answer:
+            structured_err = err_txt or answer or (f"{client}_{subtype}" if bad_sub else f"{client}_empty_result")
         else:
             structured_err = ""
     else:
         session_id, answer = extract_session_and_answer(client, raw_output)
         answer = answer.encode("utf-8", "replace").decode("utf-8")
         structured_err = _extract_error(raw_output) if not answer.strip() else ""
+        if not structured_err and client in ("grok", "grok-build") and recorder is not None and recorder.grok_refused_tools:
+            structured_err = "grok_tool_refused:" + ",".join(dict.fromkeys(recorder.grok_refused_tools))
+        if not structured_err and client == "cursor" and not result.get("ok"):
+            raw_err = (str(result.get("error") or "") + " " + raw_output).strip()
+            low_raw = raw_err.lower()
+            if any(m in low_raw for m in _CURSOR_LIMIT_MARKERS):
+                structured_err = f"cursor_limit_exhausted: {raw_err[:200]}"
+            elif any(m in low_raw for m in _CURSOR_AUTH_MARKERS):
+                structured_err = f"cursor_login_expired: {raw_err[:200]}"
     ok = bool(result.get("ok"))
     state = str(result.get("state") or ("done" if ok else "failed"))
     error = str(result.get("error") or "").encode("utf-8", "replace").decode("utf-8")
@@ -449,7 +479,7 @@ def execute_vendor_lane(
             ok, state, error = True, "done", ""
         elif structured_err:
             ok, state, answer, error = False, "failed", "", structured_err
-        elif client == "claude" and term is None:
+        elif client in ("claude", "cursor") and term is None:
             ok, state, answer, error = False, "failed", "", "stdout_truncated_no_result"
     if ok and structured_err:
         ok, state, answer, error = False, "failed", "", structured_err
@@ -459,7 +489,7 @@ def execute_vendor_lane(
     if structured_err and (not error.strip() or error.lstrip().startswith("WARNING:")):
         error = structured_err
     if not error.strip():
-        fallback = structured_err or ("" if client == "claude" else (answer.strip() or raw_output.strip()))
+        fallback = structured_err or ("" if client in ("claude", "cursor") else (answer.strip() or raw_output.strip()))
         error = fallback[:2000] or f"cli_failed_rc_{result.get('returncode')}"
     redacted_err = redact_log_text(error)
     telemetry = recorder.finish(state=state, ok=False, error=redacted_err) if recorder is not None else {}
