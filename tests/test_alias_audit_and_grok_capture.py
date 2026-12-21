@@ -63,6 +63,11 @@ class TestAliasAuditAndGrokCapture(unittest.TestCase):
             with mock.patch("sov_agent_lite.vendor_adapters.run_subprocess_adapter", side_effect=fake_run), mock.patch("sov_agent_lite.vendor_adapters._sandbox_argv", side_effect=lambda argv, *a, **kw: (argv, {})):
                 res = va.execute_vendor_lane(lane, "hi", cwd=td, trace_path=str(Path(td) / "t2.jsonl"))
             self.assertEqual((res["ok"], res["error"]), (False, "grok_tool_refused:run_terminal_command"))
+            shell_lines = [json.dumps(x) for x in ({"type": "tool_call", "toolCallId": "tc2", "toolName": "run_terminal_command"}, {"type": "tool_call_update", "toolCallId": "tc2", "status": "failed", "content": [{"text": "cat: x: Permission denied; operation not allowed"}]}, {"type": "text", "data": "Recovered answer."}, {"type": "end", "sessionId": "grk_okperm1"})]
+            fake_ok = lambda argv, stdin_prompt, **kw: ([kw["on_stdout_line"](ln) for ln in shell_lines], {"ok": True, "state": "done", "answer": "\n".join(shell_lines), "returncode": 0, "error": ""})[1]
+            with mock.patch("sov_agent_lite.vendor_adapters.run_subprocess_adapter", side_effect=fake_ok), mock.patch("sov_agent_lite.vendor_adapters._sandbox_argv", side_effect=lambda argv, *a, **kw: (argv, {})):
+                ok_res = va.execute_vendor_lane(lane, "hi", cwd=td, trace_path=str(Path(td) / "t3.jsonl"))
+            self.assertEqual((ok_res["ok"], ok_res["answer"]), (True, "Recovered answer."))
 
     def test_cursor_family_argv_usage_limit_and_sandbox(self) -> None:
         self.assertEqual((va.canonical_family("cursor", "grok-4.7-low"), va.canonical_family("cursor", "composer-2.5")), ("xai", "cursor"))
@@ -77,18 +82,19 @@ class TestAliasAuditAndGrokCapture(unittest.TestCase):
             for p in (home / "cursor-lane-home/.config/cursor/auth.json", home / "cursor-lane-home/.cursor/cli-config.json", home / "cursor-lane-home/.cursor/grok-switch-background.json", home / ".grok/secret.json"):
                 p.write_text("{}")
             with mock.patch("os.path.expanduser", return_value=str(home)), ExitStack() as st:
-                wargv, env = _sandbox_argv(wr, "cursor", st, str(ws), None, writable_cwd=True)
+                wargv, env = _sandbox_argv(wr, "cursor", st, str(ws), None, writable_cwd=True, lane_env={"CURSOR_API_KEY": "nope", "GROK_BUILD_API_KEY": "nope"})
                 joined = " ".join(wargv)
-                self.assertTrue(env["CURSOR_CLI_DISABLE_AUTO_UPDATE"] == "1" and "auth.json" in joined and "grok-switch-background.json" not in joined and "secret.json" not in joined and f"--ro-bind {home / 'cursor-lane-home/.cursor/cli-config.json'}" not in joined and (Path(env["HOME"]) / ".cursor/cli-config.json").is_file())
+                self.assertTrue(env["CURSOR_CLI_DISABLE_AUTO_UPDATE"] == "1" and "CURSOR_API_KEY" not in env and "GROK_BUILD_API_KEY" not in env and "auth.json" in joined and "grok-switch-background.json" not in joined and "secret.json" not in joined and f"--ro-bind {home / 'cursor-lane-home/.cursor/cli-config.json'}" not in joined and (Path(env["HOME"]) / ".cursor/cli-config.json").is_file())
             lane = LaneSpec(client="cursor", service="cursor-ultra", model="composer-2.5", family="cursor")
             ok_line = json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "OK", "session_id": "51d3ff40-e9cf-4461-8ba6-ea0aa1696cb7", "usage": {"inputTokens": 7479, "outputTokens": 35, "cacheReadTokens": 4608}})
             err_line = json.dumps({"type": "result", "subtype": "error", "is_error": True, "result": "Included limit reached; enable on-demand usage"})
-            for raw, want_ok in ((ok_line, True), (err_line, False)):
+            auth_line = json.dumps({"type": "result", "subtype": "error", "is_error": True, "result": "Token expired, please log in again"})
+            for raw, want_ok, pfx in ((ok_line, True, ""), (err_line, False, "cursor_limit_exhausted:"), (auth_line, False, "cursor_login_expired:")):
                 fake_run = lambda argv, stdin_prompt, *, _raw=raw, **kw: (kw["on_stdout_line"](_raw), {"ok": True, "state": "done", "answer": _raw, "returncode": 0, "error": ""})[1]
                 with mock.patch("sov_agent_lite.vendor_adapters.run_subprocess_adapter", side_effect=fake_run), mock.patch("sov_agent_lite.vendor_adapters._sandbox_argv", side_effect=lambda argv, *a, **kw: (argv, {})):
                     res = va.execute_vendor_lane(lane, "hi", cwd=str(ws), trace_path=str(Path(td) / "c.jsonl"))
                 self.assertEqual(res["ok"], want_ok)
-                self.assertEqual((res["answer"], res["input_tokens"], res["output_tokens"], res["cache_read_tokens"]), ("OK", 7479, 35, 4608)) if want_ok else self.assertTrue(res["error"].startswith("cursor_limit_exhausted:"))
+                self.assertEqual((res["answer"], res["input_tokens"], res["output_tokens"], res["cache_read_tokens"]), ("OK", 7479, 35, 4608)) if want_ok else self.assertTrue(res["error"].startswith(pfx))
 
 
 if __name__ == "__main__":

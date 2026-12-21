@@ -118,6 +118,9 @@ def _sandbox_argv(argv, client, resources, run_cwd, prompt_file, *, writable_cwd
     base_env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
     base_env.update({"NO_PROXY": "127.0.0.1,localhost,::1", "PYTHONDONTWRITEBYTECODE": "1"})
     subprocess_env = {**base_env, **_coerce_env(credential_env), **_coerce_env(lane_env), **_coerce_env(extra_env), **sandbox_env}
+    if client == "cursor":
+        for key in ("CURSOR_API_KEY", "CURSOR_API_KEY_FILE", "GROK_BUILD_API_KEY"):
+            subprocess_env.pop(key, None)
     setenv_env = {**{k: v for k, v in _coerce_env(extra_env).items() if k in ALLOWED_GUARD_ENV_VARS}, **sandbox_env}
     for key, value in setenv_env.items():
         wrapped.extend(["--setenv", key, value])

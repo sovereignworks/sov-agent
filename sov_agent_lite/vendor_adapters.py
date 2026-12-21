@@ -19,6 +19,7 @@ _ANSWER_KEYS = ("answer", "response", "result", "text", "content")
 _MAX_DEPTH = 16
 PINNED_CURSOR_BINARY = "/opt/cursor-agent/versions/2026.12.15-99da7c2/cursor-agent"
 _CURSOR_LIMIT_MARKERS = ("included limit", "usage limit", "on-demand", "quota exceeded", "billing", "upgrade your plan")
+_CURSOR_AUTH_MARKERS = ("not logged in", "please log in", "authentication failed", "authentication required", "invalid token", "token expired", "session expired", "auth expired", "unauthorized", "http 401", "re-authenticate")
 _GROK_RW_TOOLS = "write_file,search_replace,Edit,Write,NotebookEdit"
 _GROK_ALL_LOCAL_TOOLS = "read_file,list_dir,grep_search,write_file,search_replace,run_terminal_cmd,run_terminal_command"
 VISION_CLIENTS = frozenset({"codex", "grok", "grok-build", "local"})
@@ -448,9 +449,11 @@ def execute_vendor_lane(
         bad_sub = bool(subtype and subtype != "success")
         err_txt = _extract_error(raw_output)
         low_ans = (answer + " " + err_txt).lower()
-        cursor_limit = client == "cursor" and (term.get("is_error") or bad_sub) and any(m in low_ans for m in _CURSOR_LIMIT_MARKERS)
-        if cursor_limit:
+        cursor_bad = client == "cursor" and (term.get("is_error") or bad_sub)
+        if cursor_bad and any(m in low_ans for m in _CURSOR_LIMIT_MARKERS):
             structured_err = f"cursor_limit_exhausted: {(answer or err_txt)[:200]}"
+        elif cursor_bad and any(m in low_ans for m in _CURSOR_AUTH_MARKERS):
+            structured_err = f"cursor_login_expired: {(answer or err_txt)[:200]}"
         elif term.get("is_error") or bad_sub or not answer:
             structured_err = err_txt or answer or (f"{client}_{subtype}" if bad_sub else f"{client}_empty_result")
         else:
@@ -461,8 +464,13 @@ def execute_vendor_lane(
         structured_err = _extract_error(raw_output) if not answer.strip() else ""
         if not structured_err and client in ("grok", "grok-build") and recorder is not None and recorder.grok_refused_tools:
             structured_err = "grok_tool_refused:" + ",".join(dict.fromkeys(recorder.grok_refused_tools))
-        if not structured_err and client == "cursor" and not result.get("ok") and any(m in (str(result.get("error") or "") + " " + raw_output).lower() for m in _CURSOR_LIMIT_MARKERS):
-            structured_err = f"cursor_limit_exhausted: {(str(result.get('error') or '') or raw_output).strip()[:200]}"
+        if not structured_err and client == "cursor" and not result.get("ok"):
+            raw_err = (str(result.get("error") or "") + " " + raw_output).strip()
+            low_raw = raw_err.lower()
+            if any(m in low_raw for m in _CURSOR_LIMIT_MARKERS):
+                structured_err = f"cursor_limit_exhausted: {raw_err[:200]}"
+            elif any(m in low_raw for m in _CURSOR_AUTH_MARKERS):
+                structured_err = f"cursor_login_expired: {raw_err[:200]}"
     ok = bool(result.get("ok"))
     state = str(result.get("state") or ("done" if ok else "failed"))
     error = str(result.get("error") or "").encode("utf-8", "replace").decode("utf-8")

@@ -263,8 +263,7 @@ class TraceRecorder:
                 tname = self._grok_tools.get(cid) or str(obj.get("toolName") or obj.get("title") or "tool")
                 text = self._grok_text(obj) or str(obj.get("rawOutput") or obj.get("error") or "")
                 self._emit_tool_result(is_error=(status == "failed"), output=text, call_ref=cid or None, name=tname)
-                low = text.lower()
-                if status == "failed" and any(p in low for p in ("user cancelled the execution for tool", "permission denied", "tool denied", "not allowed")):
+                if status == "failed" and "user cancelled the execution for tool" in text.lower():
                     self.grok_refused_tools.append(tname)
         elif "tool_result" in kind:
             self._emit_tool_result(is_error=bool(obj.get("is_error") or obj.get("error")), output=obj.get("output") or obj.get("result") or "")
