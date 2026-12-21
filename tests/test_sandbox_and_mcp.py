@@ -110,7 +110,9 @@ class TestSandboxAndMcp(unittest.TestCase):
         self.assertIn("mcp(sov-agile/*)", " ".join(build_vendor_argv("agy", "gemini-4-neon-high", workspace_mode="none", mcp_enabled=True)))
         self.assertIn("edit_file(*)", " ".join(build_vendor_argv("agy", "gemini-4-neon-high", workspace_mode="none", mcp_enabled=True)))
         self.assertNotIn("mcp(sov-agile/*)", " ".join(build_vendor_argv("agy", "gemini-4-neon-high", workspace_mode="none", mcp_enabled=False)))
-        self.assertIn("Edit,Write,NotebookEdit,Bash", " ".join(build_vendor_argv("grok", "grok-4.7", workspace_mode="none", mcp_enabled=True)))
+        self.assertIn("run_terminal_command", " ".join(build_vendor_argv("grok", "grok-4.7", workspace_mode="none", mcp_enabled=True)))
+        with self.assertRaisesRegex(PermissionError, "forbidden_ro_bind_path"):
+            normalize_ro_bind_paths(["/home/sovagent/cursor-lane-home/.config/cursor"])
         self.assertNotIn("--always-approve", " ".join(build_vendor_argv("grok", "grok-4.7", workspace_mode="none", mcp_enabled=False)))
         self.assertIn("mcp__sov-agile__*", " ".join(build_vendor_argv("claude", "claude-opus-5-5", workspace_mode="none", mcp_enabled=True)))
         self.assertIn("mcp_servers.sov_agile.url", " ".join(build_vendor_argv("codex", "gpt-6.2-sol", workspace_mode="none", mcp_url="http://127.0.0.1:18780/mcp", mcp_enabled=True)))

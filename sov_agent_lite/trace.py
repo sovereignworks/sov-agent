@@ -72,6 +72,8 @@ class TraceRecorder:
         self.tool_calls = self.tool_errors = 0
         self.input_tokens = self.output_tokens = self.cache_read_tokens = 0
         self.terminal_result: dict | None = None
+        self.grok_refused_tools: list[str] = []
+        self._grok_tools: dict[str, str] = {}
         self._open_file()
         prompt = str(meta.get("prompt") or "")
         self._emit({
@@ -140,16 +142,30 @@ class TraceRecorder:
             rec["name"] = name
         self._emit(rec)
 
+    def _usage_tuple(self, usage: dict) -> tuple[int, int, int]:
+        inp = _pos_int(usage.get("input_tokens") if usage.get("input_tokens") is not None else usage.get("inputTokens"))
+        out = _pos_int(usage.get("output_tokens") if usage.get("output_tokens") is not None else usage.get("outputTokens"))
+        cache = _pos_int(usage.get("cache_read_input_tokens") or usage.get("cached_input_tokens") or usage.get("cacheReadTokens"))
+        return inp, out, cache
+
     def _add_usage(self, usage: dict) -> None:
-        inp = _pos_int(usage.get("input_tokens"))
-        out = _pos_int(usage.get("output_tokens"))
-        cache = _pos_int(usage.get("cache_read_input_tokens") or usage.get("cached_input_tokens"))
+        inp, out, cache = self._usage_tuple(usage)
         if not (inp or out or cache):
             return
         self.input_tokens += inp
         self.output_tokens += out
         self.cache_read_tokens += cache
         self._emit({"event": "usage", "input_tokens": inp, "output_tokens": out, "cache_read_tokens": cache})
+
+    def _set_usage(self, usage: dict) -> None:
+        """Replace totals with an authoritative cumulative summary (avoids 2x double-count)."""
+        inp, out, cache = self._usage_tuple(usage)
+        if not (inp or out or cache):
+            return
+        changed = (inp, out, cache) != (self.input_tokens, self.output_tokens, self.cache_read_tokens)
+        self.input_tokens, self.output_tokens, self.cache_read_tokens = inp, out, cache
+        if changed:
+            self._emit({"event": "usage", "input_tokens": inp, "output_tokens": out, "cache_read_tokens": cache, "cumulative": True})
 
     def _record_claude_block(self, blk: dict) -> None:
         btype = blk.get("type")
@@ -197,6 +213,62 @@ class TraceRecorder:
             out = item.get("aggregated_output") or item.get("result") or ""
             self._emit_tool_result(is_error=is_err, output=out, call_ref=item.get("id"), exit_code=rc, name=item_type)
 
+    def _record_cursor(self, obj: dict) -> None:
+        kind = str(obj.get("type") or "").lower()
+        if kind == "result":
+            self.terminal_result = {
+                "result": obj.get("result") if isinstance(obj.get("result"), str) else "",
+                "is_error": bool(obj.get("is_error")),
+                "subtype": str(obj.get("subtype") or "").strip().lower(),
+                "session_id": obj.get("session_id") if isinstance(obj.get("session_id"), str) else None,
+            }
+            if isinstance(obj.get("usage"), dict):
+                self._set_usage(obj["usage"])
+            return
+        if kind == "tool_call":
+            sub = str(obj.get("subtype") or "").lower()
+            if sub == "completed":
+                self._emit_tool_result(is_error=bool(obj.get("is_error") or obj.get("error")), output=obj.get("result") or obj.get("output") or "")
+            else:
+                self._emit_tool_call(str(obj.get("name") or obj.get("tool") or kind), obj.get("tool_call") or obj.get("input") or obj)
+
+    def _grok_text(self, obj: dict) -> str:
+        parts: list[str] = []
+        for item in obj.get("content") or ():
+            if isinstance(item, dict):
+                inner = item.get("content")
+                if isinstance(inner, dict) and isinstance(inner.get("text"), str):
+                    parts.append(inner["text"])
+                elif isinstance(item.get("text"), str):
+                    parts.append(item["text"])
+        return " ".join(parts)
+
+    def _record_grok(self, obj: dict) -> None:
+        kind = str(obj.get("type") or "").lower()
+        if kind in ("end", "result"):
+            if isinstance(obj.get("usage"), dict):
+                self._set_usage(obj["usage"])
+            return
+        if isinstance(obj.get("usage"), dict):
+            self._add_usage(obj["usage"])
+        cid = str(obj.get("toolCallId") or obj.get("id") or "")
+        if kind in ("tool_call", "tool_use"):
+            tname = str(obj.get("toolName") or obj.get("title") or obj.get("name") or kind)
+            if cid:
+                self._grok_tools[cid] = tname
+            self._emit_tool_call(tname, obj.get("rawInput") or obj.get("input") or obj, cid or None)
+        elif kind == "tool_call_update":
+            status = str(obj.get("status") or "").lower()
+            if status in ("completed", "failed"):
+                tname = self._grok_tools.get(cid) or str(obj.get("toolName") or obj.get("title") or "tool")
+                text = self._grok_text(obj) or str(obj.get("rawOutput") or obj.get("error") or "")
+                self._emit_tool_result(is_error=(status == "failed"), output=text, call_ref=cid or None, name=tname)
+                low = text.lower()
+                if status == "failed" and any(p in low for p in ("user cancelled the execution for tool", "permission denied", "tool denied", "not allowed")):
+                    self.grok_refused_tools.append(tname)
+        elif "tool_result" in kind:
+            self._emit_tool_result(is_error=bool(obj.get("is_error") or obj.get("error")), output=obj.get("output") or obj.get("result") or "")
+
     def _record_generic(self, obj: dict) -> None:
         if isinstance(obj.get("usage"), dict):
             self._add_usage(obj["usage"])
@@ -220,6 +292,10 @@ class TraceRecorder:
                     self._record_claude(obj)
                 elif self.client == "codex":
                     self._record_codex(obj)
+                elif self.client == "cursor":
+                    self._record_cursor(obj)
+                elif self.client in ("grok", "grok-build"):
+                    self._record_grok(obj)
                 else:
                     self._record_generic(obj)
             except Exception:  # noqa: BLE001

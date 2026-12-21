@@ -98,6 +98,8 @@ def _sandbox_argv(argv, client, resources, run_cwd, prompt_file, *, writable_cwd
         sandbox_env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "1"
     if client == "muse":
         sandbox_env["MUSE_NO_AUTO_UPDATE"] = "1"
+    if client == "cursor":
+        sandbox_env.update({"CURSOR_CLI_DISABLE_AUTO_UPDATE": "1", "NO_UPDATE_NOTIFIER": "1"})
     # Create .local explicitly so intermediate directories are also private.
     for rel in (".config", ".local", ".local/share", ".local/state", ".cache"):
         directory = throwaway_home / rel
@@ -128,6 +130,27 @@ def _sandbox_argv(argv, client, resources, run_cwd, prompt_file, *, writable_cwd
         if not executable.startswith(("/usr/", "/bin/")):
             binary_dir = os.path.dirname(executable)
             wrapped.extend(["--ro-bind", binary_dir, binary_dir])
+    if client == "cursor":
+        cursor_home = real_host_home / "cursor-lane-home"
+        if cursor_home.is_symlink():
+            raise PermissionError("symlinked_vendor_login_dir_forbidden: cursor_lane_home_symlink")
+        for rel in (".config/cursor", ".cursor/cli-config.json"):
+            cur = cursor_home
+            for part in Path(rel).parts:
+                cur = cur / part
+                if cur.is_symlink():
+                    raise PermissionError("symlinked_vendor_login_dir_forbidden: vendor_login_symlink_escapes_home")
+            src = cursor_home / rel
+            if not src.exists():
+                continue
+            dst = throwaway_home / rel
+            if rel == ".cursor/cli-config.json" and src.is_file():
+                # Cursor atomically renames over cli-config.json; copying avoids EBUSY on a single-file ro-bind.
+                dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                shutil.copyfile(src, dst)
+                os.chmod(dst, 0o600)
+            else:
+                _mount_vendor_isolated(src, dst, wrapped)
     for rel, _ in VENDOR_LOGIN_DIRS.get(client, ()):
         host_path = real_host_home / rel
         _cursor = real_host_home

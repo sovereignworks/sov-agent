@@ -10,7 +10,7 @@ from pathlib import Path
 from .privacy import is_verified_loopback_url, read_secret_file
 
 ALLOWED_BROKER_MCP_ROLES = frozenset({"po", "factory", "reader"})
-_FORBIDDEN_RO_BIND_SEGMENTS = frozenset({".ssh", ".gnupg", ".aws", ".codex", ".claude", ".gemini", ".muse", ".grok"})
+_FORBIDDEN_RO_BIND_SEGMENTS = frozenset({".ssh", ".gnupg", ".aws", ".codex", ".claude", ".gemini", ".muse", ".grok", ".cursor", "cursor-lane-home"})
 _FORBIDDEN_RO_BIND_PREFIXES = ("/etc/sovworks", "/root")
 
 

@@ -65,7 +65,7 @@ class LaneSpec:
     def __post_init__(self) -> None:
         client = str(self.client or "").strip().lower()
         object.__setattr__(self, "client", client)
-        expected_family = canonical_family(client)
+        expected_family = canonical_family(client, self.model)
         declared = str(self.family or "").strip().lower()
         if declared and declared != expected_family:
             raise ValueError(f"lane_family_mismatch:{client}:{declared}!={expected_family}")
