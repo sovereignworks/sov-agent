@@ -20,6 +20,7 @@ from .adapters import kill_process_group
 from .privacy import redact_log_text, validate_attachments
 from .vendor_adapters import (
     CLIENT_FAMILY,
+    PLAIN_TEXT_CLIENTS,
     VISION_CLIENTS,
     canonical_family,
     execute_vendor_lane,
@@ -230,9 +231,9 @@ class RouterStore:
     @staticmethod
     def _lane_matches_selector(
         lane: LaneSpec, sel: dict[str, str], exclude_family: str | None,
-        *, writable_workspace: bool, po_call: bool, has_attachments: bool = False,
+        *, writable_workspace: bool, po_call: bool, has_attachments: bool = False, plain_text: bool = False,
     ) -> bool:
-        if has_attachments and lane.client not in VISION_CLIENTS:
+        if (has_attachments and lane.client not in VISION_CLIENTS) or (plain_text and lane.client not in PLAIN_TEXT_CLIENTS):
             return False
         if lane.client == "local" and (writable_workspace or po_call):
             return False
@@ -244,7 +245,7 @@ class RouterStore:
             return False
         return not any((v not in lane.capabilities if k == "capability" else getattr(lane, k) != v) for k, v in sel.items())
 
-    def _choose_lane(self, candidates: tuple[dict[str, str], ...], exclude_family: str | None, *, caller: str, writable_workspace: bool, po_call: bool = False, has_attachments: bool = False) -> LaneSpec:
+    def _choose_lane(self, candidates: tuple[dict[str, str], ...], exclude_family: str | None, *, caller: str, writable_workspace: bool, po_call: bool = False, has_attachments: bool = False, plain_text: bool = False) -> LaneSpec:
         policy = self.caller_policies.get(caller) or {}
         allowed_clients, allowed_models = policy.get("allowed_clients"), policy.get("allowed_models")
         backoffs = resilience.active_lane_backoffs(self._conn)
@@ -254,7 +255,7 @@ class RouterStore:
                 matched_disallowed = True
                 continue
             for lane in self.lanes:
-                if not self._lane_matches_selector(lane, sel, exclude_family, writable_workspace=writable_workspace, po_call=po_call, has_attachments=has_attachments):
+                if not self._lane_matches_selector(lane, sel, exclude_family, writable_workspace=writable_workspace, po_call=po_call, has_attachments=has_attachments, plain_text=plain_text):
                     continue
                 if (allowed_clients is not None and lane.client not in allowed_clients) or (allowed_models is not None and lane.model not in allowed_models):
                     matched_disallowed = True
@@ -346,9 +347,12 @@ class RouterStore:
         writable_workspace: bool = False, target_repo: str | None = None, target_branch: str | None = None,
         story_id: str | None = None, workspace_repo: str | None = None, workspace_ref: str | None = None,
         workspace_repos: list | None = None, workspace_patch: str | None = None, attachments: list | None = None,
+        plain_text: bool = False,
     ) -> tuple[int, dict]:
         self.validate_call_binding(target_repo, target_branch, story_id)
         validated_att = validate_attachments(attachments)
+        if type(plain_text) is not bool:
+            raise ValueError("invalid_plain_text")
         if deadline_s is not None:
             timeout_s = deadline_s
         if isinstance(wait_s, bool) or not isinstance(wait_s, (int, float)) or not math.isfinite(wait_s) or not 0 <= wait_s <= 60.0:
@@ -356,10 +360,9 @@ class RouterStore:
         if type(writable_workspace) is not bool:
             raise ValueError("invalid_writable_workspace")
         policy = self.caller_policies.get(caller)
-        workspace_spec = workspaces.normalize_workspace_spec(
-            workspace_repo=workspace_repo, workspace_ref=workspace_ref,
-            workspace_repos=workspace_repos, workspace_patch=workspace_patch, writable_workspace=writable_workspace,
-        )
+        workspace_spec = workspaces.normalize_workspace_spec(workspace_repo=workspace_repo, workspace_ref=workspace_ref, workspace_repos=workspace_repos, workspace_patch=workspace_patch, writable_workspace=writable_workspace)
+        if plain_text and (writable_workspace or workspace_spec is not None or validated_att or resume_session_id is not None):
+            raise ValueError("plain_text_conflict")
         if isinstance(policy, dict) and policy.get("allow_workspace") is False and (writable_workspace or workspace_spec is not None):
             raise PermissionError("workspace_forbidden_for_caller")
         if writable_workspace and not (isinstance(policy, dict) and policy.get("allow_writable_workspace") is True and self.workspace_root is not None):
@@ -367,12 +370,14 @@ class RouterStore:
         if workspace_spec is not None and (self.workspace_root is None or self.mirror_root is None):
             raise PermissionError("workspace_not_configured")
         timeout_s = workspaces.resolve_deadline_s(timeout_s, caller_policy=policy if isinstance(policy, dict) else None)
-        call_agile_mcp = mcp_inject.resolve_call_agile_mcp(self.agile_mcp, policy=policy, writable_workspace=writable_workspace, workspace_spec=workspace_spec)
-        po_call = bool(isinstance(policy, dict) and policy.get("agile_mcp_role") == "po" and policy.get("allow_po_mcp") is True and not (workspace_spec and workspace_spec.get("mode") == "multi"))
+        call_agile_mcp = None if plain_text else mcp_inject.resolve_call_agile_mcp(self.agile_mcp, policy=policy, writable_workspace=writable_workspace, workspace_spec=workspace_spec)
+        po_call = False if plain_text else bool(isinstance(policy, dict) and policy.get("agile_mcp_role") == "po" and policy.get("allow_po_mcp") is True and not (workspace_spec and workspace_spec.get("mode") == "multi"))
         resolved_candidates = self.resolve_select_candidates(select)
         resolved_alias = str(select.get("alias") or "").strip() or None if isinstance(select, dict) and select.get("alias") else None
         hash_select = None if not select else (dict(resolved_candidates[0]) if len(resolved_candidates) == 1 else [dict(c) for c in resolved_candidates])
         hash_obj: dict = {"p": prompt, "s": hash_select, "w": writable_workspace, "ws": workspace_spec}
+        if plain_text:
+            hash_obj["pt"] = True
         for hk, hv in (("ef", exclude_family), ("rs", resume_session_id), ("eff", effort), ("tr", target_repo), ("tb", target_branch), ("sid", story_id)):
             if hv is not None:
                 hash_obj[hk] = hv
@@ -391,7 +396,7 @@ class RouterStore:
                     assert row_dict is not None
                     return 200, row_dict
             resilience.enforce_caller_daily_cap(self._conn, caller, policy if isinstance(policy, dict) else None, now=now)
-            lane = self._choose_lane(resolved_candidates, exclude_family, caller=caller, writable_workspace=writable_workspace, po_call=po_call, has_attachments=bool(validated_att))
+            lane = self._choose_lane(resolved_candidates, exclude_family, caller=caller, writable_workspace=writable_workspace, po_call=po_call, has_attachments=bool(validated_att), plain_text=plain_text)
             call_id, attempt_id = uuid.uuid4().hex, uuid.uuid4().hex
             is_mem = self.db_path == ":memory:" or "mode=memory" in self.db_path or self.db_path.startswith("file::memory:")
             trace_path = None if is_mem else str(Path(self.db_path).parent / "traces" / f"{call_id}.jsonl")
@@ -402,7 +407,7 @@ class RouterStore:
             ev = threading.Event()
             self._events[call_id] = ev
             trace_meta = {"call_id": call_id, "caller": caller, "lane_key": lane.key, "resolved_alias": resolved_alias, "story_id": story_id, "target_repo": target_repo, "writable_workspace": writable_workspace, "attachment_count": len(validated_att)}
-            t = threading.Thread(target=self._run_worker, args=(call_id, lane, prompt, timeout_s, resume_session_id, effort, writable_workspace, workspace_spec, policy, call_agile_mcp, trace_path, trace_meta, validated_att), daemon=True)
+            t = threading.Thread(target=self._run_worker, args=(call_id, lane, prompt, timeout_s, resume_session_id, effort, writable_workspace, workspace_spec, policy, call_agile_mcp, trace_path, trace_meta, validated_att, plain_text), daemon=True)
             self._threads.add(t)
             t.start()
 
@@ -412,7 +417,7 @@ class RouterStore:
         assert row is not None
         return (200 if row["state"] != "running" else 202), row
 
-    def _run_worker(self, call_id, lane, prompt, timeout_s, resume_session_id, effort, writable_workspace, workspace_spec, policy, call_agile_mcp, trace_path, trace_meta, attachments=()) -> None:
+    def _run_worker(self, call_id, lane, prompt, timeout_s, resume_session_id, effort, writable_workspace, workspace_spec, policy, call_agile_mcp, trace_path, trace_meta, attachments=(), plain_text=False) -> None:
 
         def on_spawn(pid: int, pgid: int, ticks: str | None) -> None:
             with self.lock:
@@ -435,13 +440,13 @@ class RouterStore:
                 "resume_session_id": resume_session_id, "workspace_dir": ws_path, "effort": effort,
                 "writable_workspace": writable_workspace, "workspace_mode": ws_mode,
                 "agile_mcp": call_agile_mcp, "ro_bind_paths": self.ro_bind_paths,
-                "trace_path": trace_path, "trace_meta": trace_meta, "attachments": attachments,
+                "trace_path": trace_path, "trace_meta": trace_meta, "attachments": attachments, "plain_text": plain_text,
             }
             return self.executor(lane, prompt, timeout_s, on_spawn, **{k: v for k, v in opt.items() if has_kw or k in params})
 
         result: dict = {"ok": False, "state": "failed", "answer": "", "error": "uninitialized", "session_id": None}
         try:
-            if self.workspace_root is not None:
+            if self.workspace_root is not None and not plain_text:
                 with workspaces.create_author_workspace(self.workspace_root, call_id, caller_policy=policy, writable=writable_workspace) as ws_path:
                     ws_meta = None
                     if workspace_spec is not None:
