@@ -339,7 +339,7 @@ def capture_workspace_changes(
                 raise PermissionError(f"workspace_path_escape:{rel}")
         if untracked:
             _run_git(["add", "-N", "--", *untracked], cwd=root, env=env)
-        names_raw = _run_git(["diff", "--name-only", "-z", base_sha], cwd=root, env=env)
+        names_raw = _run_git(["diff", "--no-renames", "--name-only", "-z", base_sha], cwd=root, env=env)
         changed = []
         for rel in names_raw.split("\x00"):
             if not rel or rel.startswith("__pycache__/") or "/__pycache__/" in rel or rel.endswith(".pyc"):
@@ -350,7 +350,7 @@ def capture_workspace_changes(
             changed.append(rel)
         if not changed:
             return {"base_sha": base_sha, "changed_files": [], "patch": "", "patch_sha256": hashlib.sha256(b"").hexdigest()}
-        patch = _run_git(["diff", "--no-ext-diff", "--no-textconv", base_sha, "--", *changed], cwd=root, env=env)
+        patch = _run_git(["diff", "--no-renames", "--no-ext-diff", "--no-textconv", base_sha, "--", *changed], cwd=root, env=env)
         patch_bytes = patch.encode("utf-8")
         if len(patch_bytes) > max_patch_bytes:
             raise ValueError("workspace_patch_too_large")
