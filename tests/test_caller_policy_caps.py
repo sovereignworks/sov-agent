@@ -102,6 +102,14 @@ class TestCallerPolicyCaps(unittest.TestCase):
 
                 st_model_no, err_m = self._req(port, "POST", "/v1/calls", "tok_hq_test_123456", {"prompt": "plan", "select": {"client": "codex", "model": "gpt-6-pro-disallowed"}, "wait_s": 1})
                 self.assertEqual((st_model_no, err_m["error"]), (403, "forbidden"))
+                # Unconfigured (client, model) pair where each half is allowed independently -> 403 forbidden (not 503 outage)
+                st_pair_no, err_pair = self._req(port, "POST", "/v1/calls", "tok_pub_test_123456", {"prompt": "plan", "select": {"client": "codex", "model": "grok-4.7"}, "wait_s": 1})
+                self.assertEqual((st_pair_no, err_pair["error"]), (403, "forbidden"))
+                with self.assertRaisesRegex(PermissionError, "lane_not_configured"):
+                    store.submit_call("publishing", "plan", select={"client": "codex", "model": "grok-4.7"})
+                # Configured pair excluded by exclude_family still returns 503 unavailable (not 403)
+                st_excl, err_excl = self._req(port, "POST", "/v1/calls", "tok_pub_test_123456", {"prompt": "plan", "select": {"client": "codex", "model": "gpt-6-luna"}, "exclude_family": "openai", "wait_s": 1})
+                self.assertEqual((st_excl, err_excl["error"]), (503, "unavailable"))
                 st_tiers_bad, _ = self._req(port, "POST", "/v1/calls", "tok_hq_test_123456", {"prompt": "plan", "input_tiers": {"bad": 1}, "wait_s": 1})
                 self.assertEqual(st_tiers_bad, 400)
                 st_i1, b_i1 = self._req(port, "POST", "/v1/calls", "tok_hq_test_123456", {"prompt": "p", "story_id": "A", "idempotency_key": "k-bind", "wait_s": 2})
@@ -112,6 +120,69 @@ class TestCallerPolicyCaps(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
                 store.close()
+
+    def test_unconfigured_cursor_model_pair_returns_403_with_zero_provider_calls(self) -> None:
+        provider_calls: list[tuple[str, str]] = []
+        started = threading.Event()
+        release = threading.Event()
+
+        def tracked_exec(lane, prompt, timeout_s, on_spawn, **kw):
+            _ = (timeout_s, on_spawn, kw)
+            provider_calls.append((lane.client, lane.model))
+            if prompt == "hold-slot":
+                started.set()
+                release.wait(timeout=5.0)
+            return {"ok": True, "state": "done", "answer": f"ok:{lane.client}:{lane.model}"}
+
+        lanes = [
+            LaneSpec(client="cursor", service="cursor-sub", model="grok-4.7-low", family="xai", workers=1, review_tier="standard", allowed_roles=("author", "review")),
+            LaneSpec(client="claude", service="anthropic-sub", model="claude-opus-5-5", family="anthropic", workers=1, review_tier="top", allowed_roles=("review",)),
+        ]
+        policies = {
+            "hq-director": {
+                "allowed_clients": ["cursor", "claude"],
+                "allowed_models": ["grok-4.7-low", "claude-opus-5-5"],
+                "allow_workspace": False,
+                "daily_call_cap": 2,
+            },
+        }
+        store = RouterStore(":memory:", lanes, executor=tracked_exec, caller_policies=policies)
+        srv = create_server(store, {"tok_hq_cursor": "hq-director"}, "127.0.0.1", 0)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        try:
+            # Unconfigured pair where both client and model are allowed independently -> 403, zero provider calls.
+            st_pair, err_pair = self._req(port, "POST", "/v1/calls", "tok_hq_cursor", {"prompt": "hi", "select": {"client": "cursor", "model": "claude-opus-5-5"}, "wait_s": 1})
+            st_auto, err_auto = self._req(port, "POST", "/v1/calls", "tok_hq_cursor", {"prompt": "hi", "select": {"client": "cursor", "model": "auto"}, "wait_s": 1})
+            self.assertEqual((st_pair, err_pair["error"]), (403, "forbidden"))
+            self.assertEqual((st_auto, err_auto["error"]), (403, "forbidden"))
+            self.assertEqual(provider_calls, [])
+
+            # Genuine temporary unavailability (sole worker busy) still returns 503 unavailable.
+            holder_out: list[tuple[int, dict]] = []
+            t = threading.Thread(
+                target=lambda: holder_out.append(
+                    self._req(port, "POST", "/v1/calls", "tok_hq_cursor", {"prompt": "hold-slot", "select": {"client": "cursor", "model": "grok-4.7-low"}, "wait_s": 5})
+                ),
+            )
+            t.start()
+            self.assertTrue(started.wait(timeout=3.0))
+            st_busy, err_busy = self._req(port, "POST", "/v1/calls", "tok_hq_cursor", {"prompt": "second", "select": {"client": "cursor", "model": "grok-4.7-low"}, "wait_s": 1})
+            self.assertEqual((st_busy, err_busy["error"]), (503, "unavailable"))
+            release.set()
+            t.join(timeout=5.0)
+            self.assertEqual((holder_out[0][0], holder_out[0][1]["state"]), (200, "done"))
+
+            # Daily cap still enforced (rejected 403/503 calls did not consume quota; 2nd real call hits cap on 3rd).
+            st_ok2, ok2 = self._req(port, "POST", "/v1/calls", "tok_hq_cursor", {"prompt": "real2", "select": {"client": "cursor", "model": "grok-4.7-low"}, "wait_s": 2})
+            st_cap, err_cap = self._req(port, "POST", "/v1/calls", "tok_hq_cursor", {"prompt": "real3", "select": {"client": "cursor", "model": "grok-4.7-low"}, "wait_s": 2})
+            self.assertEqual((st_ok2, ok2["state"], st_cap, err_cap["error"]), (200, "done", 429, "daily_call_cap_exceeded"))
+            self.assertEqual(provider_calls, [("cursor", "grok-4.7-low"), ("cursor", "grok-4.7-low")])
+        finally:
+            release.set()
+            srv.shutdown()
+            srv.server_close()
+            store.close()
 
 
 if __name__ == "__main__":
