@@ -248,16 +248,19 @@ class RouterStore:
         policy = self.caller_policies.get(caller) or {}
         allowed_clients, allowed_models = policy.get("allowed_clients"), policy.get("allowed_models")
         backoffs = resilience.active_lane_backoffs(self._conn)
-        matched_disallowed = matched_allowed = False
+        matched_disallowed = matched_allowed = matched_no_vision = False
         for sel in candidates:
             if (allowed_clients is not None and sel.get("client") and sel["client"] not in allowed_clients) or (allowed_models is not None and sel.get("model") and sel["model"] not in allowed_models):
                 matched_disallowed = True
                 continue
             for lane in self.lanes:
-                if not self._lane_matches_selector(lane, sel, exclude_family, writable_workspace=writable_workspace, po_call=po_call, has_attachments=has_attachments):
+                if not self._lane_matches_selector(lane, sel, exclude_family, writable_workspace=writable_workspace, po_call=po_call, has_attachments=False):
                     continue
                 if (allowed_clients is not None and lane.client not in allowed_clients) or (allowed_models is not None and lane.model not in allowed_models):
                     matched_disallowed = True
+                    continue
+                if has_attachments and lane.client not in VISION_CLIENTS:
+                    matched_no_vision = True
                     continue
                 matched_allowed = True
                 if lane.key in backoffs:
@@ -267,6 +270,8 @@ class RouterStore:
                     n = int(self._conn.execute("SELECT count(*) AS n FROM runs WHERE lane_key=? AND state IN ('running', 'cancelling')", (lane.key,)).fetchone()["n"])
                 if n < lane.workers:
                     return lane
+        if matched_no_vision and not matched_allowed:
+            raise ValueError("this lane can't take pictures")
         if matched_disallowed and not matched_allowed:
             raise PermissionError("lane_not_allowed_for_caller")
         raise _NoCapacity("no_capacity")

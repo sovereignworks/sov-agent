@@ -1,6 +1,7 @@
 """Provider CLI adapters with canonical client->family mapping and full agentic workspace modes."""
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -22,7 +23,7 @@ _CURSOR_LIMIT_MARKERS = ("included limit", "usage limit", "on-demand", "quota ex
 _CURSOR_AUTH_MARKERS = ("not logged in", "please log in", "authentication failed", "authentication required", "invalid token", "token expired", "session expired", "auth expired", "unauthorized", "http 401", "re-authenticate")
 _GROK_RW_TOOLS = "write_file,search_replace,Edit,Write,NotebookEdit"
 _GROK_ALL_LOCAL_TOOLS = "read_file,list_dir,grep_search,write_file,search_replace,run_terminal_cmd,run_terminal_command"
-VISION_CLIENTS = frozenset({"codex", "grok", "grok-build", "local"})
+VISION_CLIENTS = frozenset({"codex", "claude", "local"})
 CLIENT_FAMILY: dict[str, str] = {"codex": "openai", "claude": "anthropic", "agy": "google", "grok": "xai", "grok-build": "xai", "cursor": "cursor", "muse": "meta", "local": "local"}
 VENDOR_SPECS: dict[str, dict[str, str]] = {k: {"binary": PINNED_CURSOR_BINARY if k == "cursor" else k, "family": v} for k, v in CLIENT_FAMILY.items()}
 
@@ -152,6 +153,8 @@ def build_vendor_argv(
             argv.extend(["--resume", resume_session_id])
     else:  # claude
         argv = [bin_name, "-p", "--output-format", "stream-json", "--verbose"]
+        if image_files:
+            argv.extend(["--input-format", "stream-json"])
         if workspace and workspace_mode != "none":
             argv.extend(["--add-dir", os.fspath(workspace)])
         has_mcp = bool(mcp_enabled or mcp_config_path)
@@ -380,18 +383,12 @@ def execute_vendor_lane(
             err = redact_log_text(raw_err.replace(api_key, "[REDACTED]") if api_key else raw_err)
             telemetry = recorder.finish(state=str(res.get("state") or "failed"), ok=bool(res.get("ok")), error=err)
             return {**telemetry, "ok": bool(res.get("ok")), "state": str(res.get("state") or "failed"), "answer": str(res.get("answer") or ""), "error": err, "session_id": None, "input_tokens": int(res.get("input_tokens") or 0), "output_tokens": int(res.get("output_tokens") or 0)}
-        att_dir, image_files = materialize_attachments(attachments, resources) if attachments else (None, [])
-        if image_files and client not in VISION_CLIENTS:
-            raise ValueError(f"attachments_unsupported_for_client:{client}")
+        if attachments and client not in VISION_CLIENTS:
+            raise ValueError("this lane can't take pictures")
+        att_dir, image_files = materialize_attachments(attachments, resources) if (attachments and client == "codex") else (None, [])
+        argv_images = image_files or ([("", m) for m, _ in attachments] if (client == "claude" and attachments) else [])
         prompt_file = prompt_json = None
-        if client in ("grok", "grok-build") and image_files:
-            if effective_mode == "none" and att_dir:
-                run_cwd = att_dir
-            blocks = [{"type": "text", "text": prompt}, *[{"type": "resource_link", "uri": f"file://{p}", "name": os.path.basename(p), "mimeType": m} for p, m in image_files]]
-            prompt_json = json.dumps(blocks, ensure_ascii=False, separators=(",", ":"))
-            if len(prompt_json.encode("utf-8")) > 100_000:
-                raise ValueError("prompt_too_large_for_grok_attachments")
-        elif client in ("muse", "grok", "grok-build"):
+        if client in ("muse", "grok", "grok-build"):
             folder = resources.enter_context(tempfile.TemporaryDirectory(prefix="provider-prompt-"))
             prompt_file = os.path.join(folder, "prompt.txt")
             with os.fdopen(os.open(prompt_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as fh:
@@ -409,7 +406,7 @@ def execute_vendor_lane(
             effort=effort or "medium", prompt_file=prompt_file, workspace=run_cwd,
             timeout_s=timeout_s, workspace_mode=effective_mode, mcp_url=mcp_prep["mcp_url"],
             mcp_config_path=mcp_prep["mcp_config_path"], mcp_enabled=mcp_prep["mcp_enabled"],
-            image_files=image_files, prompt_json=prompt_json,
+            image_files=argv_images, prompt_json=prompt_json,
         )
         guard_env = {"GIT_TERMINAL_PROMPT": "0"} if not writable_workspace and client in ("grok", "grok-build") else {}
         if effective_mode == "none" and not writable_workspace and client in ("grok", "grok-build"):
@@ -422,6 +419,9 @@ def execute_vendor_lane(
         )
         if client == "agy":
             stdin_prompt = json.dumps({"event": "user", "message": {"role": "user", "content": [{"type": "text", "text": prompt}]}}, ensure_ascii=False) + "\n"
+        elif client == "claude" and attachments:
+            blocks = [{"type": "text", "text": prompt}, *[{"type": "image", "source": {"type": "base64", "media_type": m, "data": base64.b64encode(d).decode("ascii")}} for m, d in attachments]]
+            stdin_prompt = json.dumps({"type": "user", "message": {"role": "user", "content": blocks}}, ensure_ascii=False) + "\n"
         elif client in ("codex", "claude", "cursor"):
             stdin_prompt = prompt
         else:
