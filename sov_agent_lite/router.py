@@ -260,7 +260,7 @@ class RouterStore:
                     matched_disallowed = True
                     continue
                 matched_allowed = True
-                if lane.key in backoffs:
+                if resilience.lane_paused_until(backoffs, lane.key, lane.client, lane.service) is not None:
                     continue
                 n = int(self._conn.execute("SELECT count(*) AS n FROM runs WHERE lane_key=? AND state IN ('running', 'cancelling')", (lane.key,)).fetchone()["n"])
                 if n >= lane.workers and resilience.reap_expired_running(self._conn, on_kill=lambda pgid, ticks: kill_process_group(pgid, grace_s=0.1, expected_ticks=ticks)):
@@ -329,7 +329,7 @@ class RouterStore:
                     "client": lane.client, "family": lane.family, "model": lane.model, "review_tier": lane.review_tier,
                     "allowed_roles": list(lane.allowed_roles), "workers": lane.workers,
                     "running": int(self._conn.execute("SELECT count(*) AS n FROM runs WHERE lane_key=? AND state IN ('running', 'cancelling')", (lane.key,)).fetchone()["n"]),
-                    "calls_today": daily.get(lane.key, 0), "paused_until": backoffs.get(lane.key),
+                    "calls_today": daily.get(lane.key, 0), "paused_until": resilience.lane_paused_until(backoffs, lane.key, lane.client, lane.service),
                 }
                 for lane in self.lanes
             }
@@ -481,8 +481,10 @@ class RouterStore:
                         _s_int(result.get("tool_calls")), _s_int(result.get("tool_errors")), result.get("trace_path"), now, now, call_id,
                     ),
                 )
-                if state != "done" and (backoff_s := resilience.classify_quota_backoff_s(err_redacted, ans_text)):
-                    resilience.record_lane_backoff(self._conn, lane.key, backoff_s, now=now)
+                if state == "done":
+                    resilience.clear_auth_backoff(self._conn, lane.client, lane.service)
+                elif (hit := resilience.classify_backoff(err_redacted, ans_text)) is not None:
+                    resilience.record_lane_backoff(self._conn, resilience.backoff_target_key(hit[0], lane.key, lane.client, lane.service), hit[1], now=now)
                 if "workspace_patch" in result:
                     self._conn.execute(
                         "INSERT OR REPLACE INTO run_workspace_artifacts (run_id, base_sha, changed_files_json, patch, patch_sha256) VALUES (?, ?, ?, ?, ?)",

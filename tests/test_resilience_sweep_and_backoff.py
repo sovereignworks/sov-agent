@@ -9,9 +9,13 @@ import unittest
 from pathlib import Path
 
 from sov_agent_lite.resilience import (
+    AUTH_REVOKED_BACKOFF_S,
     BAN_BACKOFF_S,
     QUOTA_BACKOFF_S,
+    auth_service_key,
+    classify_backoff,
     classify_quota_backoff_s,
+    record_lane_backoff,
 )
 from sov_agent_lite.router import LaneSpec, RouterStore
 
@@ -22,6 +26,73 @@ class ResilienceSweepAndBackoffTest(unittest.TestCase):
         self.assertEqual(classify_quota_backoff_s("", "You hit your limit for this window"), QUOTA_BACKOFF_S)
         self.assertEqual(classify_quota_backoff_s("account suspended by provider"), BAN_BACKOFF_S)
         self.assertIsNone(classify_quota_backoff_s("syntax error in python file"))
+        revoked = "Failed to authenticate: OAuth token revoked. Please log in again or contact your administrator."
+        self.assertEqual(classify_backoff(revoked), ("auth", AUTH_REVOKED_BACKOFF_S))
+        self.assertIsNone(classify_backoff("", revoked))
+        for msg in ("HTTP 500 Internal Server Error", "timeout waiting for model", "Failed to authenticate: network reset"):
+            self.assertIsNone(classify_backoff(msg))
+        self.assertEqual(classify_backoff("HTTP 429 rate limit exceeded"), ("lane", QUOTA_BACKOFF_S))
+        self.assertEqual(classify_backoff("account suspended by provider"), ("lane", BAN_BACKOFF_S))
+
+    def test_oauth_revoked_pauses_service_siblings_and_clears_only_auth_backoff(self) -> None:
+        revoked = "Failed to authenticate: OAuth token revoked. Please log in again or contact your administrator."
+        calls: list[str] = []
+
+        def fake_exec(lane, prompt, timeout_s, on_spawn, **kw):
+            calls.append(lane.key)
+            if lane.client == "claude":
+                return {"ok": False, "state": "failed", "answer": "", "error": revoked}
+            return {"ok": True, "state": "done", "answer": f"ok:{lane.key}"}
+
+        lanes = [
+            LaneSpec(client="claude", service="anthropic-sub", model="fable", family="anthropic", workers=1, review_tier="top", allowed_roles=("review",)),
+            LaneSpec(client="claude", service="anthropic-sub", model="opus", family="anthropic", workers=1, review_tier="top", allowed_roles=("review",)),
+            LaneSpec(client="codex", service="openai-sub", model="sol", family="openai", workers=1, review_tier="top", allowed_roles=("review",)),
+        ]
+        aliases = {"review_standard": [{"family": "anthropic", "model": "fable"}, {"family": "anthropic", "model": "opus"}, {"family": "openai"}]}
+        store = RouterStore(":memory:", lanes, aliases=aliases, executor=fake_exec)
+        try:
+            _, r1 = store.submit_call("neon", "p1", select={"alias": "review_standard"}, wait_s=5.0)
+            self.assertEqual((r1["state"], r1["lane_key"]), ("failed", "claude/anthropic-sub/fable"))
+            cap = store.capacity_snapshot()["lanes"]
+            self.assertIsNotNone(cap["claude/anthropic-sub/fable"]["paused_until"])
+            self.assertIsNotNone(cap["claude/anthropic-sub/opus"]["paused_until"])
+            self.assertIsNone(cap["codex/openai-sub/sol"]["paused_until"])
+            _, r2 = store.submit_call("neon", "p2", select={"alias": "review_standard"}, wait_s=5.0)
+            self.assertEqual((r2["state"], r2["lane_key"]), ("done", "codex/openai-sub/sol"))
+            self.assertEqual(calls, ["claude/anthropic-sub/fable", "codex/openai-sub/sol"])
+            with store.lock:
+                record_lane_backoff(store._conn, "claude/anthropic-sub/opus", QUOTA_BACKOFF_S)
+                # Expired auth row allows a real call through; concurrent re-recording tests router clear-on-done
+                store._conn.execute("UPDATE service_backoffs SET backoff_until=? WHERE service=?", (time.time() - 1, auth_service_key("claude", "anthropic-sub")))
+
+            def late_in_doubt(lane, prompt, timeout_s, on_spawn, **kw):
+                with store.lock:
+                    record_lane_backoff(store._conn, auth_service_key("claude", "anthropic-sub"), AUTH_REVOKED_BACKOFF_S)
+                    store._conn.execute("UPDATE runs SET state='in_doubt', error='orphan_lease_expired' WHERE state='running'")
+                return {"ok": True, "state": "done", "answer": "stale"}
+
+            store.executor = late_in_doubt
+            _, r_stale = store.submit_call("neon", "p_stale", select={"client": "claude", "model": "fable"}, wait_s=5.0)
+            self.assertEqual(r_stale["state"], "in_doubt")
+            with store.lock:
+                rows_after_stale = {r[0] for r in store._conn.execute("SELECT service FROM service_backoffs").fetchall()}
+                self.assertIn(auth_service_key("claude", "anthropic-sub"), rows_after_stale)
+                store._conn.execute("UPDATE service_backoffs SET backoff_until=? WHERE service=?", (time.time() - 1, auth_service_key("claude", "anthropic-sub")))
+
+            def recover_exec(lane, prompt, timeout_s, on_spawn, **kw):
+                with store.lock:
+                    record_lane_backoff(store._conn, auth_service_key("claude", "anthropic-sub"), AUTH_REVOKED_BACKOFF_S)
+                return {"ok": True, "state": "done", "answer": "recovered"}
+
+            store.executor = recover_exec
+            _, r3 = store.submit_call("neon", "p3", select={"client": "claude", "model": "fable"}, wait_s=5.0)
+            self.assertEqual(r3["state"], "done")
+            with store.lock:
+                rows = {r[0] for r in store._conn.execute("SELECT service FROM service_backoffs").fetchall()}
+            self.assertEqual(rows, {"claude/anthropic-sub/opus"})
+        finally:
+            store.close()
 
     def test_stale_in_doubt_sweep_preserves_trace_and_settles_only_expired(self) -> None:
         with tempfile.TemporaryDirectory() as td:

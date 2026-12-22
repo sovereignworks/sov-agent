@@ -9,6 +9,10 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
+_AUTH_REVOKED_RE = re.compile(
+    r"(oauth\s+token\s+(?:has\s+been\s+)?revoked|token\s+(?:has\s+been\s+)?revoked|failed\s+to\s+authenticate\s*:[^\n]*revoked|invalid_grant[^\n]*revoked)",
+    re.IGNORECASE,
+)
 _BAN_RE = re.compile(
     r"(account\s+suspended|account\s+banned|access\s+revoked|policy\s+violation.*disabled|terms\s+of\s+service.*suspended)",
     re.IGNORECASE,
@@ -19,6 +23,7 @@ _QUOTA_RE = re.compile(
 )
 _LOCAL_UNAVAIL_RE = re.compile(r"\b(local_http_error|http_502|http_503)\b", re.IGNORECASE)
 DEFAULT_STALE_GRACE_S = 300.0
+AUTH_REVOKED_BACKOFF_S = 3600.0
 QUOTA_BACKOFF_S = 600.0
 BAN_BACKOFF_S = 3600.0
 LOCAL_UNAVAIL_BACKOFF_S = 60.0
@@ -36,14 +41,40 @@ def ensure_resilience_tables(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE TABLE IF NOT EXISTS service_backoffs (service TEXT PRIMARY KEY, backoff_until REAL NOT NULL, updated_at REAL NOT NULL)")
 
 
-def classify_quota_backoff_s(error: str, answer: str = "") -> float | None:
-    """Return reactive pause duration (seconds) on real quota/ban/local-unavail errors, or None. Never probes."""
+def auth_service_key(client: str, service: str) -> str:
+    return f"auth:{client}/{service}"
+
+
+def backoff_target_key(scope: str, lane_key: str, client: str, service: str) -> str:
+    return auth_service_key(client, service) if scope == "auth" else lane_key
+
+
+def lane_paused_until(backoffs: dict[str, float], lane_key: str, client: str, service: str) -> float | None:
+    vals = [v for k in (lane_key, auth_service_key(client, service)) if (v := backoffs.get(k)) is not None]
+    return max(vals) if vals else None
+
+
+def classify_backoff(error: str, answer: str = "") -> tuple[str, float] | None:
+    """Classify reactive pause scope ('auth'|'lane') and duration (s); auth matches error text only."""
+    if _AUTH_REVOKED_RE.search(error or ""):
+        return ("auth", AUTH_REVOKED_BACKOFF_S)
     blob = f"{error}\n{answer[:500]}"
     if _BAN_RE.search(blob):
-        return BAN_BACKOFF_S
+        return ("lane", BAN_BACKOFF_S)
     if _QUOTA_RE.search(blob):
-        return QUOTA_BACKOFF_S
-    return LOCAL_UNAVAIL_BACKOFF_S if _LOCAL_UNAVAIL_RE.search(error or "") else None
+        return ("lane", QUOTA_BACKOFF_S)
+    return ("lane", LOCAL_UNAVAIL_BACKOFF_S) if _LOCAL_UNAVAIL_RE.search(error or "") else None
+
+
+def classify_quota_backoff_s(error: str, answer: str = "") -> float | None:
+    """Return reactive pause duration (seconds) on real auth/quota/ban/local-unavail errors, or None. Never probes."""
+    hit = classify_backoff(error, answer)
+    return hit[1] if hit is not None else None
+
+
+def clear_auth_backoff(conn: sqlite3.Connection, client: str, service: str) -> int:
+    """Clear only the shared auth-revocation backoff row on verified recovery; leave lane/quota backoffs intact."""
+    return conn.execute("DELETE FROM service_backoffs WHERE service=?", (auth_service_key(client, service),)).rowcount
 
 
 def record_lane_backoff(conn: sqlite3.Connection, lane_key: str, duration_s: float, *, now: float | None = None) -> float:
