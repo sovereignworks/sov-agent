@@ -67,6 +67,7 @@ def _store(db: str, config: str | None = None, *, workspace_root: str | None = N
         mirror_root=mirror_root if mirror_root is not None else data.get("mirror_root"),
         caller_policies=data.get("caller_policies"), agile_mcp=data.get("agile_mcp"),
         ro_binds=data.get("ro_bind_paths") or data.get("ro_binds"), aliases=aliases,
+        paid_grant_path=data.get("paid_grant_path"),
     )
 
 

@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Mark's named-task grant CLI for OpenRouter on sov-agent (no all-tasks wildcard)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sqlite3
+import sys
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+for _cand in (_SCRIPT_DIR.parent.parent, Path("/opt/sovworks/sov-agent/current")):
+    if (_cand / "sov_agent_lite" / "paid_budget.py").is_file():
+        if str(_cand) not in sys.path:
+            sys.path.insert(0, str(_cand))
+        break
+
+from sov_agent_lite import paid_budget
+
+DEFAULT_DB_PATH = "/var/lib/sovworks/agent/ledger.sqlite"
+
+
+def _fmt_ts(ts: float | None) -> str:
+    if ts is None:
+        return "none"
+    return datetime.fromtimestamp(float(ts), tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _load_existing_grants(grant_file: str) -> list[dict]:
+    p = Path(grant_file)
+    if not p.is_file() or p.is_symlink():
+        return []
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    grants = data.get("grants") if isinstance(data, dict) else None
+    return [g for g in grants if isinstance(g, dict)] if isinstance(grants, list) else []
+
+
+def _status_payload(grant_file: str, db_path: str | None) -> dict:
+    now = time.time()
+    conn = sqlite3.connect(":memory:")
+    try:
+        paid_budget.ensure_paid_budget_tables(conn)
+        if db_path and Path(db_path).is_file():
+            ro_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            try:
+                has_tbl = ro_conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='paid_spend_ledger'"
+                ).fetchone()
+                if has_tbl:
+                    return paid_budget.paid_status_snapshot(ro_conn, grant_path=grant_file, now=now)
+            finally:
+                ro_conn.close()
+        return paid_budget.paid_status_snapshot(conn, grant_path=grant_file, now=now)
+    finally:
+        conn.close()
+
+
+def _cmd_grant(args: argparse.Namespace) -> dict:
+    if args.ttl_hours <= 0:
+        raise SystemExit("error: --ttl-hours must be > 0")
+    if args.budget <= 0:
+        raise SystemExit("error: --budget must be > 0")
+    max_price: dict[str, float] = {
+        "prompt": float(args.max_prompt_price),
+        "completion": float(args.max_completion_price),
+    }
+    if args.max_request_price is not None:
+        max_price["request"] = float(args.max_request_price)
+    entry = {
+        "task_id": args.task,
+        "caller": args.caller,
+        "expires_at": time.time() + float(args.ttl_hours) * 3600.0,
+        "task_budget_usd": float(args.budget),
+        "max_call_usd": args.max_call,
+        "max_day_usd": args.max_day,
+        "max_total_usd": args.max_total,
+        "allowed_data_classes": list(args.data_class),
+        "allowed_providers": list(args.provider),
+        "allowed_models": list(args.model),
+        "max_price": max_price,
+        "max_output_tokens": int(args.max_output_tokens),
+        "note": args.note or "",
+    }
+    kept = [
+        g for g in _load_existing_grants(args.grant_file)
+        if not (g.get("task_id") == args.task and g.get("caller") == args.caller)
+    ]
+    kept.append(entry)
+    return paid_budget.write_paid_grants(args.grant_file, enabled=True, grants=kept)
+
+
+def _cmd_revoke(args: argparse.Namespace) -> dict:
+    kept = [
+        g for g in _load_existing_grants(args.grant_file)
+        if not (g.get("task_id") == args.task and (args.caller is None or g.get("caller") == args.caller))
+    ]
+    return paid_budget.write_paid_grants(args.grant_file, enabled=bool(kept), grants=kept)
+
+
+def _cmd_off(args: argparse.Namespace) -> dict:
+    return paid_budget.write_paid_grants(args.grant_file, enabled=False, grants=())
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="sov-openrouter", description="Fail-closed named-task OpenRouter grant CLI.")
+    p.add_argument("--grant-file", default=paid_budget.DEFAULT_PAID_GRANT_PATH)
+    p.add_argument("--db", default=DEFAULT_DB_PATH)
+    p.add_argument("--json", action="store_true", help="Print raw JSON output.")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("status", help="Show OpenRouter ON/OFF status, active named grants, and spend.")
+
+    p_g = sub.add_parser("grant", help="Authorize one named task bound to caller, host providers, models, data class, budget, and expiry.")
+    p_g.add_argument("--task", required=True, help="Exact story_id / task ID (no wildcards).")
+    p_g.add_argument("--caller", required=True, help="Exact authenticated caller ID.")
+    p_g.add_argument("--model", action="append", required=True, help="Approved OpenRouter model (repeatable).")
+    p_g.add_argument("--provider", action="append", required=True, help="Approved hosting company for provider.only (repeatable).")
+    p_g.add_argument("--data-class", action="append", required=True, help="Permitted data class (code, book, synthetic_test, public_docs, external_ok).")
+    p_g.add_argument("--budget", type=float, required=True, help="Cumulative USD budget for this named task (<= $20).")
+    p_g.add_argument("--ttl-hours", type=float, required=True, help="Required expiry duration in hours.")
+    p_g.add_argument("--max-call", type=float, default=None, help="Optional tighter per-call cap (<= $0.50).")
+    p_g.add_argument("--max-day", type=float, default=None, help="Optional tighter daily cap (<= $5.00).")
+    p_g.add_argument("--max-total", type=float, default=None, help="Optional tighter total cap (<= $20.00).")
+    p_g.add_argument("--max-prompt-price", type=float, required=True, help="Required OpenRouter max_price.prompt ($/1M tokens).")
+    p_g.add_argument("--max-completion-price", type=float, required=True, help="Required OpenRouter max_price.completion ($/1M tokens).")
+    p_g.add_argument("--max-request-price", type=float, default=None, help="Optional per-request fee ($/request).")
+    p_g.add_argument("--max-output-tokens", type=int, default=paid_budget.DEFAULT_MAX_OUTPUT_TOKENS, help="Hard max_tokens sent per request.")
+    p_g.add_argument("--note", default="", help="Optional audit note.")
+
+    p_r = sub.add_parser("revoke", help="Revoke a named task grant immediately (no restart).")
+    p_r.add_argument("--task", required=True, help="Task ID to revoke.")
+    p_r.add_argument("--caller", default=None, help="Optional caller filter.")
+
+    sub.add_parser("off", help="Immediately turn OpenRouter globally OFF and clear active grants.")
+    return p
+
+
+def _print_human(snap: dict, grant_file: str) -> None:
+    state = "ON" if snap["active"] else "OFF"
+    caps = snap["caps"]
+    print(f"OpenRouter: {state}  (grant_file={grant_file})")
+    print(f"  Spend:  today=${snap['day_used_usd']:.4f} / ${caps['max_day_usd']:.2f}, total=${snap['total_used_usd']:.4f} / ${caps['max_total_usd']:.2f} (max/call=${caps['max_call_usd']:.2f})")
+    if not snap["grants"]:
+        print("  Grants: (none)")
+        return
+    for g in snap["grants"]:
+        print(
+            f"  Grant:  task={g['task_id']} caller={g['caller']} budget=${g['task_budget_usd']:.2f} "
+            f"expires={_fmt_ts(g['expires_at'])} providers={','.join(g['allowed_providers'])} "
+            f"models={','.join(g['allowed_models'])} data={','.join(g['allowed_data_classes'])}"
+        )
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    if args.cmd == "grant":
+        _cmd_grant(args)
+    elif args.cmd == "revoke":
+        _cmd_revoke(args)
+    elif args.cmd == "off":
+        _cmd_off(args)
+    snap = _status_payload(args.grant_file, args.db)
+    if args.json:
+        print(json.dumps(snap, indent=2, sort_keys=True))
+    else:
+        _print_human(snap, args.grant_file)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

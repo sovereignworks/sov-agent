@@ -218,6 +218,7 @@ def _extract_choice_text(data: dict) -> str:
 def run_openai_http_adapter(
     endpoint: str, model: str, prompt: str, *, timeout_s: float = 60.0,
     attachments: tuple[tuple[str, bytes], ...] = (), api_key: str = "", max_bytes: int = 2 * 1024 * 1024,
+    extra_body: dict | None = None,
 ) -> dict:
     if timeout_s <= 0 or max_bytes <= 0:
         raise ValueError("invalid_adapter_limits")
@@ -228,7 +229,10 @@ def run_openai_http_adapter(
         [{"type": "text", "text": prompt}, *[{"type": "image_url", "image_url": {"url": f"data:{m};base64,{base64.b64encode(b).decode('ascii')}"}} for m, b in attachments]]
         if attachments else prompt
     )
-    body = json.dumps({"model": model, "messages": [{"role": "user", "content": content}]}, ensure_ascii=False).encode("utf-8")
+    req_body: dict = {"model": model, "messages": [{"role": "user", "content": content}]}
+    if extra_body:
+        req_body.update(extra_body)
+    body = json.dumps(req_body, ensure_ascii=False).encode("utf-8")
     headers = {"Content-Type": "application/json", **({"Authorization": f"Bearer {api_key}"} if api_key else {})}
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
     try:
@@ -261,8 +265,19 @@ def run_openai_http_adapter(
     if not answer:
         return {"ok": False, "state": "failed", "answer": "", "error": "local_http_empty_answer"}
     usage = parsed.get("usage") if isinstance(parsed.get("usage"), dict) else {}
-    return {
+    raw_cost = usage.get("cost")
+    cost_usd = float(raw_cost) if not isinstance(raw_cost, bool) and isinstance(raw_cost, (int, float)) and raw_cost >= 0 else None
+    reported_model = parsed.get("model") if isinstance(parsed.get("model"), str) and parsed["model"].strip() else None
+    reported_provider = parsed.get("provider") if isinstance(parsed.get("provider"), str) and parsed["provider"].strip() else None
+    out: dict = {
         "ok": True, "state": "done", "answer": answer, "error": "",
         "input_tokens": usage.get("prompt_tokens") if type(usage.get("prompt_tokens")) is int else 0,
         "output_tokens": usage.get("completion_tokens") if type(usage.get("completion_tokens")) is int else 0,
     }
+    if reported_model is not None:
+        out["model"] = reported_model
+    if reported_provider is not None:
+        out["provider"] = reported_provider
+    if cost_usd is not None:
+        out["cost_usd"] = cost_usd
+    return out

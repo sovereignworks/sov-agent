@@ -18,6 +18,18 @@ path = "sov_agent_lite.council"
 depends_on = []
 
 [[modules]]
+path = "sov_agent_lite.paid_grants"
+depends_on = []
+
+[[modules]]
+path = "sov_agent_lite.paid_budget"
+depends_on = ["sov_agent_lite.paid_grants"]
+
+[[modules]]
+path = "sov_agent_lite.resilience"
+depends_on = []
+
+[[modules]]
 path = "sov_agent_lite.mcp_inject"
 depends_on = ["sov_agent_lite.privacy"]
 
@@ -30,9 +42,14 @@ path = "sov_agent_lite.trace"
 depends_on = ["sov_agent_lite.privacy"]
 
 [[modules]]
+path = "sov_agent_lite.http_lane"
+depends_on = ["sov_agent_lite.adapters", "sov_agent_lite.privacy", "sov_agent_lite.trace"]
+
+[[modules]]
 path = "sov_agent_lite.vendor_adapters"
 depends_on = [
   "sov_agent_lite.adapters",
+  "sov_agent_lite.http_lane",
   "sov_agent_lite.mcp_inject",
   "sov_agent_lite.privacy",
   "sov_agent_lite.trace",
@@ -44,14 +61,22 @@ path = "sov_agent_lite.router"
 depends_on = [
   "sov_agent_lite.adapters",
   "sov_agent_lite.mcp_inject",
+  "sov_agent_lite.paid_budget",
   "sov_agent_lite.privacy",
+  "sov_agent_lite.resilience",
   "sov_agent_lite.vendor_adapters",
   "sov_agent_lite.workspaces",
 ]
 
 [[modules]]
 path = "sov_agent_lite.server"
-depends_on = ["sov_agent_lite.privacy", "sov_agent_lite.router", "sov_agent_lite.workspaces"]
+depends_on = [
+  "sov_agent_lite.paid_budget",
+  "sov_agent_lite.privacy",
+  "sov_agent_lite.resilience",
+  "sov_agent_lite.router",
+  "sov_agent_lite.workspaces",
+]
 
 [[modules]]
 path = "sov_agent_lite.cli"

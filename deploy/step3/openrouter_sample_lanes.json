@@ -1,0 +1,86 @@
+{
+  "_comment": "STAGED SAMPLE ONLY — NOT LIVE. OpenRouter stays OFF until Architect approves the PR, Mark installs /etc/sovworks/openrouter_api_key (0600 sovagent:sovagent), and Mark issues a named-task grant via sov-openrouter grant (binding caller, task, expiry, budget, data class, US hosting provider.only, and model).",
+  "paid_grant_path": "/etc/sovworks/openrouter_grant.json",
+  "openrouter_sample_lanes": [
+    {
+      "client": "openrouter",
+      "service": "openrouter",
+      "model": "deepseek/deepseek-r1",
+      "family": "deepseek",
+      "endpoint": "https://openrouter.ai/api/v1/chat/completions",
+      "workers": 1,
+      "review_tier": "standard",
+      "allowed_roles": ["council", "review"],
+      "paid": true,
+      "explicit_only": true,
+      "max_call_usd": 0.50,
+      "credential_env": {
+        "OPENROUTER_API_KEY": "/etc/sovworks/openrouter_api_key"
+      }
+    },
+    {
+      "client": "openrouter",
+      "service": "openrouter",
+      "model": "qwen/qwen3-coder",
+      "family": "qwen",
+      "endpoint": "https://openrouter.ai/api/v1/chat/completions",
+      "workers": 1,
+      "review_tier": "standard",
+      "allowed_roles": ["council", "review"],
+      "paid": true,
+      "explicit_only": true,
+      "max_call_usd": 0.50,
+      "credential_env": {
+        "OPENROUTER_API_KEY": "/etc/sovworks/openrouter_api_key"
+      }
+    },
+    {
+      "client": "openrouter",
+      "service": "openrouter",
+      "model": "moonshotai/kimi-k2",
+      "family": "moonshot",
+      "endpoint": "https://openrouter.ai/api/v1/chat/completions",
+      "workers": 1,
+      "review_tier": "standard",
+      "allowed_roles": ["council", "review"],
+      "paid": true,
+      "explicit_only": true,
+      "max_call_usd": 0.50,
+      "credential_env": {
+        "OPENROUTER_API_KEY": "/etc/sovworks/openrouter_api_key"
+      }
+    },
+    {
+      "client": "openrouter",
+      "service": "openrouter",
+      "model": "z-ai/glm-4.5",
+      "family": "zhipu",
+      "endpoint": "https://openrouter.ai/api/v1/chat/completions",
+      "workers": 1,
+      "review_tier": "standard",
+      "allowed_roles": ["council", "review"],
+      "paid": true,
+      "explicit_only": true,
+      "max_call_usd": 0.50,
+      "credential_env": {
+        "OPENROUTER_API_KEY": "/etc/sovworks/openrouter_api_key"
+      }
+    },
+    {
+      "client": "openrouter",
+      "service": "openrouter",
+      "model": "minimax/minimax-m1",
+      "family": "minimax",
+      "endpoint": "https://openrouter.ai/api/v1/chat/completions",
+      "workers": 1,
+      "review_tier": "standard",
+      "allowed_roles": ["council", "review"],
+      "paid": true,
+      "explicit_only": true,
+      "max_call_usd": 0.50,
+      "credential_env": {
+        "OPENROUTER_API_KEY": "/etc/sovworks/openrouter_api_key"
+      }
+    }
+  ]
+}

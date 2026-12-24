@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 from . import __version__
+from .paid_budget import PaidBudgetExceeded, PaidPolicyDenied
 from .resilience import DailyCapExceeded
 from .router import RouterStore
 
@@ -25,6 +26,26 @@ class _HTTPError(Exception):
     def __init__(self, status: int, error: str) -> None:
         self.status = status
         self.error = error
+
+
+def _map_error(exc: Exception) -> tuple[int, str]:
+    if isinstance(exc, _HTTPError):
+        return exc.status, exc.error
+    if isinstance(exc, DailyCapExceeded):
+        return 429, "daily_call_cap_exceeded"
+    if isinstance(exc, PaidBudgetExceeded):
+        return 429, str(exc) or "paid_budget_exceeded"
+    if isinstance(exc, PaidPolicyDenied):
+        return 403, str(exc) or "forbidden"
+    if isinstance(exc, PermissionError):
+        return 403, "forbidden"
+    if isinstance(exc, LookupError):
+        return 503, "unavailable"
+    if isinstance(exc, ValueError):
+        return 400, str(exc) or "invalid_request"
+    if isinstance(exc, RuntimeError) and str(exc) == "idempotency_conflict":
+        return 409, "idempotency_conflict"
+    return 500, "internal_error"
 
 
 def _read_body(handler: BaseHTTPRequestHandler, limit: int) -> dict:
@@ -67,7 +88,7 @@ def _submit(store: RouterStore, caller: str, data: dict) -> tuple[int, dict]:
     tiers = body.pop("input_tiers", None)
     if tiers is not None and (not isinstance(tiers, list) or len(tiers) > 16 or any(not isinstance(t, str) or not t.strip() for t in tiers)):
         raise ValueError("invalid_input_tiers")
-    return store.submit_call(caller, **body)
+    return store.submit_call(caller, input_tiers=tiers, **body)
 
 
 def create_server(
@@ -140,19 +161,7 @@ def create_server(
                 status, result = self._route()
                 payload = json.dumps(result).encode("utf-8")
             except Exception as exc:  # noqa: BLE001
-                status, error = 500, "internal_error"
-                if isinstance(exc, _HTTPError):
-                    status, error = exc.status, exc.error
-                elif isinstance(exc, DailyCapExceeded):
-                    status, error = 429, "daily_call_cap_exceeded"
-                elif isinstance(exc, PermissionError):
-                    status, error = 403, "forbidden"
-                elif isinstance(exc, LookupError):
-                    status, error = 503, "unavailable"
-                elif isinstance(exc, ValueError):
-                    status, error = 400, str(exc) or "invalid_request"
-                elif isinstance(exc, RuntimeError) and str(exc) == "idempotency_conflict":
-                    status, error = 409, "idempotency_conflict"
+                status, error = _map_error(exc)
                 payload = json.dumps({"ok": False, "error": error}).encode("utf-8")
             try:
                 self.send_response(status)
