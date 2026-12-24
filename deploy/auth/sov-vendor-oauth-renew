@@ -1,0 +1,303 @@
+#!/usr/bin/env python3
+"""Template for locked, host-side vendor OAuth renewal in the real login HOME (outside bwrap).
+
+Mirrors /usr/local/sbin/sov-claude-oauth-renew:
+- Runs under fcntl lock as sovagent directly in real HOME (no throwaway home, no file copies).
+- Strips metered/API-key env vars so subscription logins never silently bill metered APIs.
+- Refuses to run any unverified or billable probe. Only explicitly non-billable commands are allowed.
+
+NOTE: Review and verify each CLI's non-billable refresh behavior before enabling its timer.
+  - claude: Keep existing deployed /usr/local/sbin/sov-claude-oauth-renew (already healthy).
+  - codex : `codex login status` does not guarantee triggering the ~8-day refresh; verify before enabling.
+  - cursor: `cursor-agent status --format json` does not guarantee token refresh; verify before enabling.
+  - grok  : No non-billable refresh subcommand documented (`grok usage` needs daemon); disabled by default.
+  - agy   : No headless refresh subcommand documented; disabled by default (rely on auth_gate + alarm).
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import sqlite3
+import subprocess
+import tempfile
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+
+LOCK_DIR = Path("/var/lib/sovworks/agent")
+LEDGER_PATH = LOCK_DIR / "ledger.sqlite"
+CODEX_REFRESH_MAX_AGE_S = 7.95 * 86400.0
+CODEX_RENEW_READY_AGE_S = 8.0 * 86400.0 + 120.0
+FORBIDDEN_METERED_ENV = (
+    "OPENAI_API_KEY",
+    "CODEX_ACCESS_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CURSOR_API_KEY",
+    "CURSOR_API_KEY_FILE",
+    "GROK_BUILD_API_KEY",
+    "XAI_API_KEY",
+)
+
+# Only explicitly vetted, non-billable, non-copying probe specs may be added here.
+# Entries marked enabled=False fail closed so no timer can accidentally run an unverified probe.
+VENDOR_PROBES: dict[str, dict[str, object]] = {
+    "codex": {
+        "enabled": False,
+        "home": "/home/sovagent",
+        "argv": ["/usr/bin/codex", "login", "status"],
+        "auth_file": "/home/sovagent/.codex/auth.json",
+        "note": "Verify non-billable refresh behavior against last_refresh mtime before setting enabled=True.",
+    },
+    "cursor": {
+        "enabled": False,
+        "home": "/home/sovagent/cursor-lane-home",
+        "argv": ["/opt/cursor-agent/versions/2026.12.15-99da7c2/cursor-agent", "status", "--format", "json"],
+        "auth_file": "/home/sovagent/cursor-lane-home/.config/cursor/auth.json",
+        "note": "Verify non-billable refresh behavior before setting enabled=True.",
+    },
+    "grok": {
+        "enabled": False,
+        "home": "/home/sovagent",
+        "argv": [],
+        "auth_file": "/home/sovagent/.grok/auth.json",
+        "note": "No documented standalone non-billable refresh command; keep disabled until vendor supports one.",
+    },
+    "agy": {
+        "enabled": False,
+        "home": "/home/sovagent",
+        "argv": [],
+        "auth_file": "/home/sovagent/.gemini/antigravity-cli/antigravity-oauth-token",
+        "note": "No documented headless refresh command; rely on consecutive auth-failure hold + alarm.",
+    },
+}
+
+
+def _sanitized_env(real_home: str) -> dict[str, str]:
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in FORBIDDEN_METERED_ENV
+    }
+    env["HOME"] = real_home
+    env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
+    return env
+
+
+def _active_calls_for_login(vendor: str, ledger_path: Path = LEDGER_PATH) -> int:
+    """Count running/cancelling calls across ALL models sharing this vendor login. Fails closed (-1)."""
+    if not ledger_path.is_file():
+        return -1
+    prefixes = ("grok/", "grok-build/") if vendor == "grok" else (f"{vendor}/",)
+    try:
+        conn = sqlite3.connect(f"file:{ledger_path}?mode=ro", uri=True)
+        try:
+            clauses = " OR ".join("lane_key LIKE ?" for _ in prefixes)
+            params = [f"{p}%" for p in prefixes]
+            row = conn.execute(
+                f"SELECT COUNT(*) FROM runs WHERE state IN ('running', 'cancelling') AND ({clauses})",
+                params,
+            ).fetchone()
+            return int(row[0]) if row else 0
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return -1
+
+
+def _parse_iso(value: object) -> float | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.timestamp()
+
+
+def _verify_codex_renewed(before_ts: float | None, auth_file: Path, *, now: float | None = None) -> tuple[bool, str]:
+    """Require strictly advancing parsed UTC last_refresh AND usable post-renewal auth state."""
+    import base64
+
+    if not auth_file.is_file() or auth_file.is_symlink():
+        return False, "auth_missing"
+    try:
+        data = json.loads(auth_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False, "auth_invalid_json"
+    if not isinstance(data, dict):
+        return False, "auth_invalid_shape"
+    if isinstance(data.get("OPENAI_API_KEY"), str) and data["OPENAI_API_KEY"].strip():
+        return False, "api_key_forbidden"
+    after_ts = _parse_iso(data.get("last_refresh"))
+    if after_ts is None:
+        return False, "missing_or_invalid_last_refresh"
+    ts = time.time() if now is None else float(now)
+    if before_ts is not None and after_ts <= before_ts:
+        return False, "last_refresh_did_not_advance"
+    if ts - after_ts >= 7.95 * 86400.0:
+        return False, "last_refresh_still_due"
+    tokens = data.get("tokens")
+    access = tokens.get("access_token") if isinstance(tokens, dict) else None
+    if not isinstance(access, str) or access.count(".") != 2:
+        return False, "missing_access_token"
+    seg = access.split(".")[1]
+    seg += "=" * (-len(seg) % 4)
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(seg))
+    except (ValueError, TypeError):
+        return False, "invalid_access_jwt"
+    exp = claims.get("exp") if isinstance(claims, dict) else None
+    if isinstance(exp, bool) or not isinstance(exp, (int, float)) or float(exp) <= ts + 60.0:
+        return False, "access_token_expired"
+    return True, "ok"
+
+
+def _read_codex_last_refresh(auth_file: Path) -> float | None:
+    if not auth_file.is_file() or auth_file.is_symlink():
+        return None
+    try:
+        data = json.loads(auth_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return _parse_iso(data.get("last_refresh")) if isinstance(data, dict) else None
+
+
+def _read_expiry_marker(vendor: str, auth_file: Path) -> str:
+    """Return a non-secret freshness marker (last_refresh/expires_at) for non-Codex vendors."""
+    if not auth_file.is_file() or vendor == "agy":
+        return ""
+    try:
+        data = json.loads(auth_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    if vendor == "grok":
+        vals = sorted(str(v.get("expires_at") or "") for v in data.values() if isinstance(v, dict) and v.get("expires_at"))
+        return "|".join(vals)
+    if vendor == "cursor":
+        tok = data.get("accessToken")
+        return hashlib.sha256(tok.encode("utf-8")).hexdigest()[:16] if isinstance(tok, str) and tok else ""
+    return ""
+
+
+def _codex_window_state(before_ts: float | None, ts: float) -> tuple[str, str | None]:
+    if before_ts is None:
+        return "invalid", None
+    age = ts - before_ts
+    if age < CODEX_REFRESH_MAX_AGE_S:
+        return "healthy", None
+    if age < CODEX_RENEW_READY_AGE_S:
+        ready_utc = datetime.fromtimestamp(before_ts + CODEX_RENEW_READY_AGE_S, tz=UTC).isoformat().replace("+00:00", "Z")
+        return "waiting_window", ready_utc
+    return "due", None
+
+
+def _invoke_renew_probe(argv: list[str], home: str, run_cmd_fn=None) -> tuple[int, str]:
+    env = _sanitized_env(home)
+    with tempfile.TemporaryDirectory(prefix="sov-vendor-renew-") as empty_cwd:
+        if run_cmd_fn is not None:
+            return run_cmd_fn(argv, env, empty_cwd)
+        try:
+            proc = subprocess.run(argv, env=env, cwd=empty_cwd, capture_output=True, text=True, timeout=60, check=False)
+            return int(proc.returncode), "ok"
+        except subprocess.TimeoutExpired:
+            return -1, "probe_timeout"
+
+
+def _evaluate_codex_gate(before_codex_ts: float | None, ts: float, force: bool) -> dict[str, object] | None:
+    if force:
+        return None
+    win_state, ready_utc = _codex_window_state(before_codex_ts, ts)
+    if win_state == "invalid":
+        return {"ok": False, "vendor": "codex", "renewed": False, "reason": "missing_or_invalid_last_refresh"}
+    if win_state == "healthy":
+        return {"ok": True, "vendor": "codex", "action": "skip_healthy", "renewed": False}
+    if win_state == "waiting_window":
+        return {"ok": True, "vendor": "codex", "action": "waiting_for_renew_window", "renewed": False, "ready_at_utc": ready_utc}
+    return None
+
+
+def run_locked_renew(
+    vendor: str,
+    *,
+    dry_run: bool = False,
+    drain_timeout_s: float = 120.0,
+    poll_interval_s: float = 1.0,
+    active_count_fn=None,
+    now: float | None = None,
+    force: bool = False,
+    run_cmd_fn=None,
+    allow_disabled_for_test: bool = False,
+) -> dict[str, object]:
+    spec = VENDOR_PROBES.get(vendor)
+    if spec is None:
+        return {"ok": False, "vendor": vendor, "reason": "unknown_vendor"}
+    if not spec["enabled"] and not allow_disabled_for_test:
+        return {"ok": False, "vendor": vendor, "reason": "probe_not_enabled_pending_verification", "note": spec["note"]}
+    argv = list(spec["argv"])  # type: ignore[arg-type]
+    if not argv:
+        return {"ok": False, "vendor": vendor, "reason": "no_non_billable_probe"}
+    auth_file = Path(str(spec["auth_file"]))
+    lock_path = LOCK_DIR / f"{vendor}_oauth_renew.lock"
+    if dry_run:
+        return {"ok": True, "vendor": vendor, "dry_run": True, "argv": argv, "auth_exists": auth_file.is_file()}
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    count_fn = active_count_fn or _active_calls_for_login
+    with lock_path.open("a+", encoding="utf-8") as fh:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {"ok": True, "vendor": vendor, "reason": "already_running"}
+        deadline = time.monotonic() + max(0.0, float(drain_timeout_s))
+        in_flight = count_fn(vendor)
+        while in_flight > 0 and time.monotonic() < deadline:
+            time.sleep(min(max(0.01, float(poll_interval_s)), max(0.0, deadline - time.monotonic())))
+            in_flight = count_fn(vendor)
+        if in_flight != 0:
+            return {"ok": False, "vendor": vendor, "reason": "login_workers_active" if in_flight > 0 else "ledger_unreadable", "in_flight": in_flight}
+        ts = time.time() if now is None else float(now)
+        before_codex_ts = _read_codex_last_refresh(auth_file) if vendor == "codex" else None
+        if vendor == "codex" and (gate_res := _evaluate_codex_gate(before_codex_ts, ts, force)) is not None:
+            return gate_res
+        before_marker = _read_expiry_marker(vendor, auth_file) if vendor != "codex" else ""
+        rc, invoke_status = _invoke_renew_probe(argv, str(spec["home"]), run_cmd_fn=run_cmd_fn)
+        if invoke_status != "ok":
+            return {"ok": False, "vendor": vendor, "rc": rc, "renewed": False, "reason": invoke_status}
+        if vendor == "codex":
+            renewed, verify_reason = _verify_codex_renewed(before_codex_ts, auth_file, now=ts)
+            return {
+                "ok": rc == 0 and renewed,
+                "vendor": vendor,
+                "rc": rc,
+                "renewed": renewed,
+                "reason": verify_reason if rc == 0 else "probe_nonzero_exit",
+                "ts": datetime.fromtimestamp(ts, tz=UTC).isoformat(),
+            }
+        after_marker = _read_expiry_marker(vendor, auth_file)
+        renewed = bool(after_marker) and after_marker != before_marker
+        return {"ok": rc == 0 and renewed, "vendor": vendor, "rc": rc, "renewed": renewed, "ts": datetime.fromtimestamp(ts, tz=UTC).isoformat()}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("vendor", choices=sorted(VENDOR_PROBES))
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args(argv)
+    result = run_locked_renew(args.vendor, dry_run=args.dry_run)
+    print(json.dumps(result))
+    return 0 if result.get("ok") else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
