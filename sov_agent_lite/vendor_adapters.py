@@ -23,7 +23,12 @@ _CURSOR_AUTH_MARKERS = ("not logged in", "please log in", "authentication failed
 _GROK_RW_TOOLS = "write_file,search_replace,Edit,Write,NotebookEdit"
 _GROK_ALL_LOCAL_TOOLS = "read_file,list_dir,grep_search,write_file,search_replace,run_terminal_cmd,run_terminal_command"
 VISION_CLIENTS = frozenset({"codex", "grok", "grok-build", "local"})
-CLIENT_FAMILY: dict[str, str] = {"codex": "openai", "claude": "anthropic", "agy": "google", "grok": "xai", "grok-build": "xai", "cursor": "cursor", "muse": "meta", "local": "local"}
+CLIENT_FAMILY: dict[str, str] = {"codex": "openai", "claude": "anthropic", "agy": "google", "grok": "xai", "grok-build": "xai", "cursor": "cursor", "muse": "meta", "local": "local", "openrouter": "openrouter"}
+_OPENROUTER_FAMILY_PREFIXES: dict[str, str] = {
+    "deepseek": "deepseek", "qwen": "qwen", "moonshotai": "moonshot", "z-ai": "zhipu",
+    "thudm": "zhipu", "minimax": "minimax", "01-ai": "yi", "openai": "openai",
+    "anthropic": "anthropic", "google": "google", "x-ai": "xai", "meta-llama": "meta", "mistralai": "mistral",
+}
 VENDOR_SPECS: dict[str, dict[str, str]] = {k: {"binary": PINNED_CURSOR_BINARY if k == "cursor" else k, "family": v} for k, v in CLIENT_FAMILY.items()}
 
 
@@ -33,6 +38,9 @@ def canonical_family(client: str, model: str = "") -> str:
         raise ValueError(f"unknown_vendor_client:{name}")
     if name == "cursor" and str(model or "").strip().lower().startswith("grok-"):
         return "xai"
+    if name == "openrouter":
+        prefix = str(model or "").strip().lower().split("/", 1)[0]
+        return _OPENROUTER_FAMILY_PREFIXES.get(prefix, "openrouter")
     return CLIENT_FAMILY[name]
 
 
@@ -50,8 +58,8 @@ def build_vendor_argv(
     image_files: list[tuple[str, str]] | None = None, prompt_json: str | None = None,
 ) -> list[str]:
     name = str(client or "").strip().lower()
-    if name == "local":
-        raise ValueError("local_lane_uses_http_adapter")
+    if name in ("local", "openrouter"):
+        raise ValueError(f"{name}_lane_uses_http_adapter")
     spec = VENDOR_SPECS.get(name)
     if spec is None:
         raise ValueError(f"unknown_vendor_client:{name}")
@@ -342,12 +350,72 @@ def extract_session_and_answer(client: str, stdout: str) -> tuple[str | None, st
     return (session_id, answer)
 
 
+def _resolve_http_lane_auth(client: str, lane, lane_env: dict[str, str], paid_provider_routing: dict | None) -> tuple[str, str, dict | None]:
+    endpoint = str(getattr(lane, "endpoint", "") or "").strip()
+    if not endpoint:
+        raise ValueError(f"missing_{client}_endpoint")
+    if client == "openrouter":
+        api_key = str(lane_env.get("OPENROUTER_API_KEY") or "").strip()
+        if not api_key:
+            raise ValueError("missing_openrouter_api_key")
+        if not isinstance(paid_provider_routing, dict) or not paid_provider_routing.get("only"):
+            raise ValueError("missing_openrouter_provider_routing")
+        return endpoint, api_key, {"usage": {"include": True}, "provider": dict(paid_provider_routing)}
+    return endpoint, lane_env.get("LOCAL_API_KEY") or lane_env.get("OPENAI_API_KEY") or "", None
+
+
+def _http_extra_meta(res: dict) -> dict:
+    extra: dict = {}
+    if isinstance(res.get("model"), str) and res["model"].strip():
+        extra["model"] = res["model"]
+    if isinstance(res.get("provider"), str) and res["provider"].strip():
+        extra["provider"] = res["provider"]
+    if not isinstance(res.get("cost_usd"), bool) and isinstance(res.get("cost_usd"), (int, float)):
+        extra["cost_usd"] = float(res["cost_usd"])
+    if res.get("timed_out"):
+        extra["timed_out"] = True
+    return extra
+
+
+def _check_provider_match(client: str, res: dict, paid_provider_routing: dict | None) -> tuple[bool, str, str]:
+    ok = bool(res.get("ok"))
+    state = str(res.get("state") or "failed")
+    err = str(res.get("error") or "")
+    if client == "openrouter" and ok and isinstance(paid_provider_routing, dict):
+        allowed = {str(p).strip().lower() for p in (paid_provider_routing.get("only") or ())}
+        actual = str(res.get("provider") or "").strip()
+        if actual and actual.lower() not in allowed:
+            return False, "failed", f"openrouter_provider_mismatch:{actual}"
+    return ok, state, err
+
+
+def _execute_http_lane(
+    client: str, lane, model: str, prompt: str, *, timeout_s: float, attachments, lane_env: dict[str, str],
+    writable_workspace: bool, effective_mode: str, resume_session_id: str | None, agile_mcp: dict | None,
+    trace_path: str | None, trace_meta: dict | None, paid_provider_routing: dict | None = None,
+) -> dict:
+    if writable_workspace or effective_mode != "none" or resume_session_id or agile_mcp:
+        raise ValueError(f"{client}_lane_stateless_only")
+    endpoint, api_key, extra_body = _resolve_http_lane_auth(client, lane, lane_env, paid_provider_routing)
+    meta = {**dict(trace_meta or {}), "prompt": prompt, "writable_workspace": False}
+    recorder = TraceRecorder(trace_path, call_id=str(meta.get("call_id") or ""), client=client, meta=meta, extra_secrets=(api_key,) if api_key else ())
+    res = run_openai_http_adapter(endpoint, model, prompt, timeout_s=timeout_s, attachments=attachments, api_key=api_key, extra_body=extra_body)
+    ok, state, raw_err = _check_provider_match(client, res, paid_provider_routing)
+    err = redact_log_text(raw_err.replace(api_key, "[REDACTED]") if api_key else raw_err)
+    telemetry = recorder.finish(state=state, ok=ok, error=err)
+    return {
+        **telemetry, **_http_extra_meta(res), "ok": ok, "state": state,
+        "answer": str(res.get("answer") or "") if ok else "", "error": err, "session_id": None,
+        "input_tokens": int(res.get("input_tokens") or 0), "output_tokens": int(res.get("output_tokens") or 0),
+    }
+
+
 def execute_vendor_lane(
     lane, prompt: str, *, timeout_s: float = 60.0, resume_session_id: str | None = None,
     on_spawn=None, cwd=None, effort: str | None = None, writable_workspace: bool = False,
     workspace_mode: str | None = None, agile_mcp: dict | None = None,
     ro_bind_paths: tuple[str, ...] = (), trace_path: str | None = None, trace_meta: dict | None = None,
-    attachments: tuple[tuple[str, bytes], ...] = (),
+    attachments: tuple[tuple[str, bytes], ...] = (), paid_provider_routing: dict | None = None,
 ) -> dict:
     client = str(getattr(lane, "client", "")).strip().lower()
     model = str(getattr(lane, "model", "") or "")
@@ -360,26 +428,19 @@ def execute_vendor_lane(
         for env_name, file_path in credential_env:
             lane_env[env_name] = read_secret_file(file_path)
         ro_gh_tok = "/etc/sovworks/github_token_council_ro"
-        if not writable_workspace and os.path.isfile(ro_gh_tok) and os.access(ro_gh_tok, os.R_OK):
+        if client not in ("local", "openrouter") and not writable_workspace and os.path.isfile(ro_gh_tok) and os.access(ro_gh_tok, os.R_OK):
             lane_env["GH_TOKEN"] = read_secret_file(ro_gh_tok)
         if resume_session_id is not None:
             validate_session_id(resume_session_id)
-        run_cwd = os.path.abspath(os.fspath(cwd)) if cwd is not None else resources.enter_context(tempfile.TemporaryDirectory(prefix="sov-agent-work-"))
         effective_mode = workspace_mode if workspace_mode is not None else ("writable" if writable_workspace else "none")
-        if client == "local":
-            if writable_workspace or effective_mode != "none" or resume_session_id or agile_mcp:
-                raise ValueError("local_lane_stateless_only")
-            endpoint = str(getattr(lane, "endpoint", "") or "").strip()
-            if not endpoint:
-                raise ValueError("missing_local_endpoint")
-            api_key = lane_env.get("LOCAL_API_KEY") or lane_env.get("OPENAI_API_KEY") or ""
-            meta = {**dict(trace_meta or {}), "prompt": prompt, "writable_workspace": False}
-            recorder = TraceRecorder(trace_path, call_id=str(meta.get("call_id") or ""), client=client, meta=meta, extra_secrets=(api_key,) if api_key else ())
-            res = run_openai_http_adapter(endpoint, model, prompt, timeout_s=timeout_s, attachments=attachments, api_key=api_key)
-            raw_err = str(res.get("error") or "")
-            err = redact_log_text(raw_err.replace(api_key, "[REDACTED]") if api_key else raw_err)
-            telemetry = recorder.finish(state=str(res.get("state") or "failed"), ok=bool(res.get("ok")), error=err)
-            return {**telemetry, "ok": bool(res.get("ok")), "state": str(res.get("state") or "failed"), "answer": str(res.get("answer") or ""), "error": err, "session_id": None, "input_tokens": int(res.get("input_tokens") or 0), "output_tokens": int(res.get("output_tokens") or 0)}
+        if client in ("local", "openrouter"):
+            return _execute_http_lane(
+                client, lane, model, prompt, timeout_s=timeout_s, attachments=attachments, lane_env=lane_env,
+                writable_workspace=writable_workspace, effective_mode=effective_mode,
+                resume_session_id=resume_session_id, agile_mcp=agile_mcp, trace_path=trace_path,
+                trace_meta=trace_meta, paid_provider_routing=paid_provider_routing,
+            )
+        run_cwd = os.path.abspath(os.fspath(cwd)) if cwd is not None else resources.enter_context(tempfile.TemporaryDirectory(prefix="sov-agent-work-"))
         att_dir, image_files = materialize_attachments(attachments, resources) if attachments else (None, [])
         if image_files and client not in VISION_CLIENTS:
             raise ValueError(f"attachments_unsupported_for_client:{client}")
