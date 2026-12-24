@@ -8,6 +8,7 @@ import tempfile
 from contextlib import ExitStack
 
 from .adapters import run_openai_http_adapter, run_subprocess_adapter
+from .http_lane import execute_http_lane
 from .mcp_inject import prepare_cli_mcp
 from .privacy import materialize_attachments, read_secret_file, redact_log_text
 from .trace import TraceRecorder
@@ -350,66 +351,6 @@ def extract_session_and_answer(client: str, stdout: str) -> tuple[str | None, st
     return (session_id, answer)
 
 
-def _resolve_http_lane_auth(client: str, lane, lane_env: dict[str, str], paid_provider_routing: dict | None) -> tuple[str, str, dict | None]:
-    endpoint = str(getattr(lane, "endpoint", "") or "").strip()
-    if not endpoint:
-        raise ValueError(f"missing_{client}_endpoint")
-    if client == "openrouter":
-        api_key = str(lane_env.get("OPENROUTER_API_KEY") or "").strip()
-        if not api_key:
-            raise ValueError("missing_openrouter_api_key")
-        if not isinstance(paid_provider_routing, dict) or not paid_provider_routing.get("only"):
-            raise ValueError("missing_openrouter_provider_routing")
-        return endpoint, api_key, {"usage": {"include": True}, "provider": dict(paid_provider_routing)}
-    return endpoint, lane_env.get("LOCAL_API_KEY") or lane_env.get("OPENAI_API_KEY") or "", None
-
-
-def _http_extra_meta(res: dict) -> dict:
-    extra: dict = {}
-    if isinstance(res.get("model"), str) and res["model"].strip():
-        extra["model"] = res["model"]
-    if isinstance(res.get("provider"), str) and res["provider"].strip():
-        extra["provider"] = res["provider"]
-    if not isinstance(res.get("cost_usd"), bool) and isinstance(res.get("cost_usd"), (int, float)):
-        extra["cost_usd"] = float(res["cost_usd"])
-    if res.get("timed_out"):
-        extra["timed_out"] = True
-    return extra
-
-
-def _check_provider_match(client: str, res: dict, paid_provider_routing: dict | None) -> tuple[bool, str, str]:
-    ok = bool(res.get("ok"))
-    state = str(res.get("state") or "failed")
-    err = str(res.get("error") or "")
-    if client == "openrouter" and ok and isinstance(paid_provider_routing, dict):
-        allowed = {str(p).strip().lower() for p in (paid_provider_routing.get("only") or ())}
-        actual = str(res.get("provider") or "").strip()
-        if actual and actual.lower() not in allowed:
-            return False, "failed", f"openrouter_provider_mismatch:{actual}"
-    return ok, state, err
-
-
-def _execute_http_lane(
-    client: str, lane, model: str, prompt: str, *, timeout_s: float, attachments, lane_env: dict[str, str],
-    writable_workspace: bool, effective_mode: str, resume_session_id: str | None, agile_mcp: dict | None,
-    trace_path: str | None, trace_meta: dict | None, paid_provider_routing: dict | None = None,
-) -> dict:
-    if writable_workspace or effective_mode != "none" or resume_session_id or agile_mcp:
-        raise ValueError(f"{client}_lane_stateless_only")
-    endpoint, api_key, extra_body = _resolve_http_lane_auth(client, lane, lane_env, paid_provider_routing)
-    meta = {**dict(trace_meta or {}), "prompt": prompt, "writable_workspace": False}
-    recorder = TraceRecorder(trace_path, call_id=str(meta.get("call_id") or ""), client=client, meta=meta, extra_secrets=(api_key,) if api_key else ())
-    res = run_openai_http_adapter(endpoint, model, prompt, timeout_s=timeout_s, attachments=attachments, api_key=api_key, extra_body=extra_body)
-    ok, state, raw_err = _check_provider_match(client, res, paid_provider_routing)
-    err = redact_log_text(raw_err.replace(api_key, "[REDACTED]") if api_key else raw_err)
-    telemetry = recorder.finish(state=state, ok=ok, error=err)
-    return {
-        **telemetry, **_http_extra_meta(res), "ok": ok, "state": state,
-        "answer": str(res.get("answer") or "") if ok else "", "error": err, "session_id": None,
-        "input_tokens": int(res.get("input_tokens") or 0), "output_tokens": int(res.get("output_tokens") or 0),
-    }
-
-
 def execute_vendor_lane(
     lane, prompt: str, *, timeout_s: float = 60.0, resume_session_id: str | None = None,
     on_spawn=None, cwd=None, effort: str | None = None, writable_workspace: bool = False,
@@ -434,11 +375,11 @@ def execute_vendor_lane(
             validate_session_id(resume_session_id)
         effective_mode = workspace_mode if workspace_mode is not None else ("writable" if writable_workspace else "none")
         if client in ("local", "openrouter"):
-            return _execute_http_lane(
+            return execute_http_lane(
                 client, lane, model, prompt, timeout_s=timeout_s, attachments=attachments, lane_env=lane_env,
                 writable_workspace=writable_workspace, effective_mode=effective_mode,
                 resume_session_id=resume_session_id, agile_mcp=agile_mcp, trace_path=trace_path,
-                trace_meta=trace_meta, paid_provider_routing=paid_provider_routing,
+                trace_meta=trace_meta, paid_provider_routing=paid_provider_routing, adapter_fn=run_openai_http_adapter,
             )
         run_cwd = os.path.abspath(os.fspath(cwd)) if cwd is not None else resources.enter_context(tempfile.TemporaryDirectory(prefix="sov-agent-work-"))
         att_dir, image_files = materialize_attachments(attachments, resources) if attachments else (None, [])

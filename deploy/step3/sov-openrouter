@@ -66,13 +66,12 @@ def _cmd_grant(args: argparse.Namespace) -> dict:
         raise SystemExit("error: --ttl-hours must be > 0")
     if args.budget <= 0:
         raise SystemExit("error: --budget must be > 0")
-    max_price = None
-    if args.max_prompt_price is not None or args.max_completion_price is not None:
-        max_price = {}
-        if args.max_prompt_price is not None:
-            max_price["prompt"] = float(args.max_prompt_price)
-        if args.max_completion_price is not None:
-            max_price["completion"] = float(args.max_completion_price)
+    max_price: dict[str, float] = {
+        "prompt": float(args.max_prompt_price),
+        "completion": float(args.max_completion_price),
+    }
+    if args.max_request_price is not None:
+        max_price["request"] = float(args.max_request_price)
     entry = {
         "task_id": args.task,
         "caller": args.caller,
@@ -85,6 +84,7 @@ def _cmd_grant(args: argparse.Namespace) -> dict:
         "allowed_providers": list(args.provider),
         "allowed_models": list(args.model),
         "max_price": max_price,
+        "max_output_tokens": int(args.max_output_tokens),
         "note": args.note or "",
     }
     kept = [
@@ -127,8 +127,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_g.add_argument("--max-call", type=float, default=None, help="Optional tighter per-call cap (<= $0.50).")
     p_g.add_argument("--max-day", type=float, default=None, help="Optional tighter daily cap (<= $5.00).")
     p_g.add_argument("--max-total", type=float, default=None, help="Optional tighter total cap (<= $20.00).")
-    p_g.add_argument("--max-prompt-price", type=float, default=None, help="Optional OpenRouter provider.max_price.prompt.")
-    p_g.add_argument("--max-completion-price", type=float, default=None, help="Optional OpenRouter provider.max_price.completion.")
+    p_g.add_argument("--max-prompt-price", type=float, required=True, help="Required OpenRouter max_price.prompt ($/1M tokens).")
+    p_g.add_argument("--max-completion-price", type=float, required=True, help="Required OpenRouter max_price.completion ($/1M tokens).")
+    p_g.add_argument("--max-request-price", type=float, default=None, help="Optional per-request fee ($/request).")
+    p_g.add_argument("--max-output-tokens", type=int, default=paid_budget.DEFAULT_MAX_OUTPUT_TOKENS, help="Hard max_tokens sent per request.")
     p_g.add_argument("--note", default="", help="Optional audit note.")
 
     p_r = sub.add_parser("revoke", help="Revoke a named task grant immediately (no restart).")

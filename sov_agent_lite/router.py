@@ -13,17 +13,10 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlparse
 
-from . import mcp_inject, paid_budget, resilience, workspaces
+from . import mcp_inject, paid_budget, resilience, vendor_adapters, workspaces
 from .adapters import kill_process_group
 from .privacy import redact_log_text, validate_attachments
-from .vendor_adapters import (
-    CLIENT_FAMILY,
-    VISION_CLIENTS,
-    canonical_family,
-    execute_vendor_lane,
-)
 
 VALID_REVIEW_TIERS = frozenset({"top", "standard", "smoke_only"})
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?$")
@@ -48,26 +41,6 @@ CREATE TABLE IF NOT EXISTS run_workspace_artifacts (
 """
 
 
-def _validate_lane_endpoint_and_paid(lane: LaneSpec, client: str) -> None:
-    ep = str(lane.endpoint or "").strip()
-    if client == "local":
-        p = urlparse(ep)
-        if p.scheme not in ("http", "https") or not p.hostname or p.username or p.password:
-            raise ValueError("invalid_local_endpoint")
-    elif client == "openrouter":
-        ep = paid_budget.validate_openrouter_endpoint(ep)
-    elif ep:
-        raise ValueError("endpoint_only_for_local_client")
-    object.__setattr__(lane, "endpoint", ep)
-    is_paid = bool(lane.paid or client == "openrouter")
-    object.__setattr__(lane, "paid", is_paid)
-    object.__setattr__(lane, "explicit_only", bool(lane.explicit_only or is_paid))
-    cap = float(lane.max_call_usd)
-    if is_paid and (not math.isfinite(cap) or cap <= 0 or cap > paid_budget.DEFAULT_MAX_CALL_USD):
-        raise ValueError("invalid_paid_max_call_usd")
-    object.__setattr__(lane, "max_call_usd", cap)
-
-
 @dataclass(frozen=True)
 class LaneSpec:
     client: str
@@ -88,7 +61,7 @@ class LaneSpec:
     def __post_init__(self) -> None:
         client = str(self.client or "").strip().lower()
         object.__setattr__(self, "client", client)
-        expected_family = canonical_family(client, self.model)
+        expected_family = vendor_adapters.canonical_family(client, self.model)
         declared = str(self.family or "").strip().lower()
         if declared and declared != expected_family:
             raise ValueError(f"lane_family_mismatch:{client}:{declared}!={expected_family}")
@@ -104,7 +77,7 @@ class LaneSpec:
             object.__setattr__(self, "credential_env", tuple((str(k), str(v)) for k, v in self.credential_env.items()))
         if not isinstance(self.workers, int) or self.workers < 1:
             raise ValueError("invalid_workers")
-        _validate_lane_endpoint_and_paid(self, client)
+        paid_budget.validate_lane_endpoint_and_paid(self, client)
 
     @property
     def key(self) -> str:
@@ -113,7 +86,7 @@ class LaneSpec:
 
 def _default_executor(lane: LaneSpec, prompt: str, timeout_s: float, on_spawn, **kw) -> dict:
     ws = kw.pop("workspace_dir", None)
-    return execute_vendor_lane(lane, prompt, timeout_s=timeout_s, on_spawn=on_spawn, cwd=str(ws) if ws is not None else None, **kw)
+    return vendor_adapters.execute_vendor_lane(lane, prompt, timeout_s=timeout_s, on_spawn=on_spawn, cwd=str(ws) if ws is not None else None, **kw)
 
 
 class _NoCapacity(LookupError, RuntimeError):
@@ -248,19 +221,13 @@ class RouterStore:
         return tuple(out)
 
     @staticmethod
-    def _explicit_lane_allowed(lane: LaneSpec, sel: dict[str, str], *, allow_explicit_only: bool, writable_workspace: bool, po_call: bool) -> bool:
-        if not (lane.explicit_only or lane.paid):
-            return True
-        return bool(allow_explicit_only and not writable_workspace and not po_call and sel.get("client") == lane.client and sel.get("model") == lane.model)
-
-    @staticmethod
     def _lane_matches_selector(
         lane: LaneSpec, sel: dict[str, str], exclude_family: str | None,
         *, writable_workspace: bool, po_call: bool, has_attachments: bool = False, allow_explicit_only: bool = True,
     ) -> bool:
-        if has_attachments and lane.client not in VISION_CLIENTS:
+        if has_attachments and lane.client not in vendor_adapters.VISION_CLIENTS:
             return False
-        if not RouterStore._explicit_lane_allowed(lane, sel, allow_explicit_only=allow_explicit_only, writable_workspace=writable_workspace, po_call=po_call):
+        if not paid_budget.explicit_lane_allowed(lane, sel, allow_explicit_only=allow_explicit_only, writable_workspace=writable_workspace, po_call=po_call):
             return False
         if lane.client == "local" and (writable_workspace or po_call):
             return False
@@ -343,7 +310,7 @@ class RouterStore:
                 if row["child_pgid"]:
                     kill_process_group(row["child_pgid"], grace_s=0.1, expected_ticks=row["child_start_ticks"])
                 self._conn.execute("UPDATE runs SET state='cancelled', error='cancelled', updated_at=?, finished_at=? WHERE id=?", (now, now, call_id))
-                self._settle_paid_if_needed(self._lanes_by_key.get(row["lane_key"]), call_id, "cancelled", {"timed_out": True}, now, ignore_already_settled=True)
+                paid_budget.settle_lane_if_paid(self._conn, self._lanes_by_key.get(row["lane_key"]), call_id, "cancelled", {"timed_out": True}, now, ignore_already_settled=True)
                 if call_id in self._events:
                     self._events[call_id].set()
             return self._row_to_dict(self._conn.execute("SELECT * FROM runs WHERE id=?", (call_id,)).fetchone())
@@ -364,26 +331,10 @@ class RouterStore:
             }
             return {
                 "ok": True, "lanes": snap, "aliases": {n: [dict(c) for c in ch] for n, ch in self.aliases.items()},
-                "canonical_families": dict(CLIENT_FAMILY),
+                "canonical_families": dict(vendor_adapters.CLIENT_FAMILY),
                 "caller_usage": resilience.caller_usage_snapshot(self.caller_policies, daily_callers),
                 "paid_budget": paid_budget.paid_status_snapshot(self._conn, grant_path=self.paid_grant_path),
             }
-
-    def _reserve_paid_if_needed(
-        self, lane: LaneSpec, call_id: str, caller: str, select: dict | None,
-        resolved_alias: str | None, story_id: str | None, input_tiers: list[str] | None, now: float,
-    ) -> dict | None:
-        if not lane.paid:
-            return None
-        explicit = bool(resolved_alias is None and isinstance(select, dict) and select.get("client") == lane.client and select.get("model") == lane.model)
-        return paid_budget.authorize_and_reserve_paid(
-            self._conn, grant_path=self.paid_grant_path, call_id=call_id, lane=lane,
-            caller=caller, story_id=story_id, input_tiers=input_tiers, explicitly_requested=explicit, now=now,
-        )
-
-    def _settle_paid_if_needed(self, lane: LaneSpec | None, call_id: str, state: str, result: dict, now: float, *, ignore_already_settled: bool = False) -> None:
-        if lane is not None and lane.paid:
-            paid_budget.settle_paid_from_result(self._conn, call_id=call_id, state=state, result=result, now=now, ignore_already_settled=ignore_already_settled)
 
     def submit_call(
         self, caller: str, prompt: str, *, select: dict | None = None, exclude_family: str | None = None,
@@ -440,7 +391,7 @@ class RouterStore:
             resilience.enforce_caller_daily_cap(self._conn, caller, policy if isinstance(policy, dict) else None, now=now)
             lane = self._choose_lane(resolved_candidates, exclude_family, caller=caller, writable_workspace=writable_workspace, po_call=po_call, has_attachments=bool(validated_att), allow_explicit_only=resolved_alias is None)
             call_id, attempt_id = uuid.uuid4().hex, uuid.uuid4().hex
-            paid_routing = self._reserve_paid_if_needed(lane, call_id, caller, select, resolved_alias, story_id, input_tiers, now)
+            paid_routing = paid_budget.reserve_lane_if_paid(self._conn, grant_path=self.paid_grant_path, lane=lane, call_id=call_id, caller=caller, select=select, resolved_alias=resolved_alias, story_id=story_id, input_tiers=input_tiers, prompt=prompt, attachments=validated_att, now=now)
             is_mem = self.db_path == ":memory:" or "mode=memory" in self.db_path or self.db_path.startswith("file::memory:")
             trace_path = None if is_mem else str(Path(self.db_path).parent / "traces" / f"{call_id}.jsonl")
             self._conn.execute(
@@ -537,7 +488,7 @@ class RouterStore:
                         "INSERT OR REPLACE INTO run_workspace_artifacts (run_id, base_sha, changed_files_json, patch, patch_sha256) VALUES (?, ?, ?, ?, ?)",
                         (call_id, result.get("workspace_base_sha"), json.dumps(result.get("changed_files") or []), str(result.get("workspace_patch") or ""), result.get("workspace_patch_sha256")),
                     )
-                self._settle_paid_if_needed(lane, call_id, state, result, now)
+                paid_budget.settle_lane_if_paid(self._conn, lane, call_id, state, result, now)
             ev = self._events.pop(call_id, None)
             if ev is not None:
                 ev.set()

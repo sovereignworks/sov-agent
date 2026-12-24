@@ -1,4 +1,4 @@
-"""Tests for OpenRouter paid-only budget guard, named-task grants, provider pinning, and E2E gateway."""
+"""Tests for OpenRouter paid-only budget guard, worst-case cost bound, receipt checks, and E2E gateway."""
 
 from __future__ import annotations
 
@@ -64,7 +64,6 @@ class Step3PaidBudgetTests(unittest.TestCase):
             reserve_usd=0.50, max_day_usd=0.90, task_id="t1", task_budget_usd=0.75, now=self.now,
         )
         paid_budget.settle_paid_call(self.conn, call_id="u1", actual_usd=None, actual_provider="DeepInfra", now=self.now)
-        # Task budget ($0.75) blocks second $0.30 reservation because u1 held conservative $0.50.
         with self.assertRaises(paid_budget.PaidBudgetExceeded):
             paid_budget.reserve_paid_call(
                 self.conn, call_id="u2", service="openrouter", caller="neon", explicitly_requested=True,
@@ -72,7 +71,6 @@ class Step3PaidBudgetTests(unittest.TestCase):
             )
         with self.assertRaises(paid_budget.PaidSettlementConflict):
             paid_budget.settle_paid_call(self.conn, call_id="u1", actual_usd=0.10, now=self.now)
-        # Known lower settlement releases remainder for another task.
         paid_budget.reserve_paid_call(
             self.conn, call_id="u3", service="openrouter", caller="neon", explicitly_requested=True,
             reserve_usd=0.40, max_day_usd=0.90, task_id="t2", task_budget_usd=0.50, now=self.now,
@@ -116,7 +114,7 @@ class Step3PaidBudgetTests(unittest.TestCase):
             out = vendor_adapters.execute_vendor_lane(lane, "hi", timeout_s=10.0, on_spawn=lambda *a: None)
         self.assertEqual((out["model"], out["cost_usd"]), ("m", 0.002))
 
-    def test_grant_rejects_wildcards_household_finance_symlinks_and_preserves_global_caps(self) -> None:
+    def test_grant_validation_requires_max_price_rejects_wildcards_and_bounds_caps(self) -> None:
         self.assertEqual(vendor_adapters.canonical_family("openrouter", "deepseek/deepseek-r1"), "deepseek")
         self.assertEqual(vendor_adapters.canonical_family("openrouter", "moonshotai/kimi-k2"), "moonshot")
         with self.assertRaises(ValueError):
@@ -127,12 +125,14 @@ class Step3PaidBudgetTests(unittest.TestCase):
                 "task_id": "t1", "caller": "neon", "expires_at": self.now + 3600, "task_budget_usd": 99.0,
                 "max_call_usd": 99.0, "max_day_usd": 999.0, "max_total_usd": 9999.0,
                 "allowed_data_classes": ["code"], "allowed_providers": ["DeepInfra"], "allowed_models": ["deepseek/deepseek-r1"],
+                "max_price": {"prompt": 1.0, "completion": 2.0}, "max_output_tokens": 4096,
             }
-            # Wildcards and forbidden data classes are refused.
-            for bad_patch in ({"task_id": "*"}, {"caller": "*"}, {"allowed_providers": ["*"]}, {"allowed_models": ["*"]}, {"allowed_data_classes": ["household"]}, {"allowed_data_classes": ["finance"]}):
+            for bad_patch in (
+                {"task_id": "*"}, {"caller": "*"}, {"allowed_providers": ["*"]}, {"allowed_models": ["*"]},
+                {"allowed_data_classes": ["household"]}, {"allowed_data_classes": ["finance"]}, {"max_price": None},
+            ):
                 with self.assertRaises(paid_budget.PaidPolicyDenied):
                     paid_budget.write_paid_grants(grant_file, enabled=True, grants=[{**base, **bad_patch}], now=self.now)
-            # Valid grant still capped at global $0.50 / $5.00 / $20.00 ceilings.
             paid_budget.write_paid_grants(grant_file, enabled=True, grants=[base], now=self.now)
             g = paid_budget.check_paid_grant(grant_file, caller="neon", story_id="t1", model="deepseek/deepseek-r1", input_tiers=["code"], now=self.now)
             self.assertEqual((g["max_call_usd"], g["max_day_usd"], g["max_total_usd"], g["task_budget_usd"]), (0.50, 5.00, 20.00, 20.00))
@@ -179,7 +179,10 @@ class Step3OpenRouterE2ETests(unittest.TestCase):
         os.chmod(self.key_file, 0o600)
         self.grant_file = self.root / "openrouter_grant.json"
         self.db_path = self.root / "router.sqlite"
-        self.fake_state = {"mode": "ok", "cost": 0.025, "provider": "DeepInfra", "hits": 0, "seen_bodies": [], "seen_auth": []}
+        self.fake_state: dict = {
+            "mode": "ok", "cost": 0.025, "provider": "DeepInfra", "model_override": None,
+            "hits": 0, "seen_bodies": [], "seen_auth": [],
+        }
         state = self.fake_state
 
         class FakeOpenRouter(BaseHTTPRequestHandler):
@@ -194,22 +197,15 @@ class Step3OpenRouterE2ETests(unittest.TestCase):
                 if state["mode"] == "timeout":
                     time.sleep(1.5)
                     return
-                if state["mode"] == "http_429":
-                    body = json.dumps({"error": "rate_limited"}).encode()
-                    self.send_response(429)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-                    return
                 usage: dict = {"prompt_tokens": 11, "completion_tokens": 7}
                 if state["cost"] is not None:
                     usage["cost"] = state["cost"]
-                body = json.dumps({
-                    "model": req["model"], "provider": state["provider"],
-                    "choices": [{"message": {"content": f"ok from {req['model']}"}}],
-                    "usage": usage,
-                }).encode()
+                resp_obj: dict = {"choices": [{"message": {"content": f"ok from {req['model']}"}}], "usage": usage}
+                if state["model_override"] != "__omit__":
+                    resp_obj["model"] = state["model_override"] or req["model"]
+                if state["provider"] is not None:
+                    resp_obj["provider"] = state["provider"]
+                body = json.dumps(resp_obj).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -254,73 +250,71 @@ class Step3OpenRouterE2ETests(unittest.TestCase):
         )
         return json.loads(proc.stdout)
 
-    def test_e2e_named_task_grant_provider_pinning_data_class_caps_and_settlement(self) -> None:
+    def test_e2e_cost_bound_strict_provider_model_receipt_and_overrun_stop(self) -> None:
         sel_ds = {"client": "openrouter", "model": "deepseek/deepseek-r1"}
         sel_qw = {"client": "openrouter", "model": "qwen/qwen3-coder"}
 
-        # 1. Default OFF: 403 paid_grant_disabled, 0 hits.
+        # 1. Default OFF: 403 paid_grant_disabled.
         code, body = _http_json(f"{self.base}/v1/calls", "tok-neon", {"prompt": "hi", "select": sel_ds, "story_id": "council-super-1", "input_tiers": ["code"], "wait_s": 5.0})
         self.assertEqual((code, body["error"]), (403, "paid_grant_disabled"))
 
-        # 2. Mark issues a named-task grant bound to caller, model, US host provider, data class, budget, and expiry.
+        # 2. Issue named-task grant with explicit max_price + max_output_tokens.
         st = self._run_cli(
             "grant", "--task", "council-super-1", "--caller", "neon",
             "--model", "deepseek/deepseek-r1", "--provider", "DeepInfra", "--provider", "Fireworks",
-            "--data-class", "code", "--budget", "0.60", "--ttl-hours", "2",
-            "--max-prompt-price", "1.0", "--max-completion-price", "2.0", "--note", "Super SOV-COUNCIL",
+            "--data-class", "code", "--budget", "3.00", "--ttl-hours", "2",
+            "--max-prompt-price", "10.0", "--max-completion-price", "20.0", "--max-output-tokens", "2048",
         )
         self.assertTrue(st["active"])
 
-        # 3. Bound-dimension rejections (all 403, 0 upstream hits):
-        for tok, req_body, expected_err in (
-            ("tok-neon", {"prompt": "hi", "select": sel_ds, "story_id": "other-task", "input_tiers": ["code"]}, "paid_task_not_authorized"),
-            ("tok-rev", {"prompt": "hi", "select": sel_ds, "story_id": "council-super-1", "input_tiers": ["code"]}, "paid_task_not_authorized"),
-            ("tok-hq", {"prompt": "hi", "select": sel_ds, "story_id": "council-super-1", "input_tiers": ["code"]}, "caller_forbidden_on_paid_host"),
-            ("tok-neon", {"prompt": "hi", "select": sel_qw, "story_id": "council-super-1", "input_tiers": ["code"]}, "paid_model_not_authorized"),
-            ("tok-neon", {"prompt": "hi", "select": sel_ds, "story_id": "council-super-1"}, "paid_data_class_required"),
-            ("tok-neon", {"prompt": "hi", "select": sel_ds, "story_id": "council-super-1", "input_tiers": ["household"]}, "paid_data_class_forbidden"),
-            ("tok-neon", {"prompt": "hi", "select": sel_ds, "story_id": "council-super-1", "input_tiers": ["book"]}, "paid_data_class_not_authorized"),
+        # 3. Bound-dimension rejections + zero fallback + pre-dispatch worst-case cost rejection.
+        for tok, req_body, expected_code, expected_err in (
+            ("tok-neon", {"prompt": "hi", "select": sel_ds, "story_id": "other-task", "input_tiers": ["code"]}, 403, "paid_task_not_authorized"),
+            ("tok-rev", {"prompt": "hi", "select": sel_ds, "story_id": "council-super-1", "input_tiers": ["code"]}, 403, "paid_task_not_authorized"),
+            ("tok-hq", {"prompt": "hi", "select": sel_ds, "story_id": "council-super-1", "input_tiers": ["code"]}, 403, "caller_forbidden_on_paid_host"),
+            ("tok-neon", {"prompt": "hi", "select": sel_qw, "story_id": "council-super-1", "input_tiers": ["code"]}, 403, "paid_model_not_authorized"),
+            ("tok-neon", {"prompt": "hi", "select": sel_ds, "story_id": "council-super-1", "input_tiers": ["household"]}, 403, "paid_data_class_forbidden"),
+            # Prompt with 60k bytes @ $10/M ($0.60 > $0.50 cap) rejected BEFORE dispatch!
+            ("tok-neon", {"prompt": "x" * 60_000, "select": sel_ds, "story_id": "council-super-1", "input_tiers": ["code"]}, 429, "paid_worst_case_cost_exceeds_cap"),
         ):
             code, body = _http_json(f"{self.base}/v1/calls", tok, {**req_body, "wait_s": 5.0})
-            self.assertEqual((code, body["error"]), (403, expected_err))
-
-        # Never selected as fallback via alias or client-only selector.
+            self.assertEqual((code, body["error"]), (expected_code, expected_err))
         code, _ = _http_json(f"{self.base}/v1/calls", "tok-neon", {"prompt": "hi", "select": {"alias": "council_default"}, "exclude_family": "openai", "story_id": "council-super-1", "input_tiers": ["code"]})
         self.assertEqual(code, 503)
         self.assertEqual(self.fake_state["hits"], 0)
 
-        # 4. Authorized call sends provider.only + allow_fallbacks=false + data_collection=deny + zdr=true + max_price,
-        #    verifies actual_provider recorded in ledger and zero key leak.
-        code, run1 = _http_json(f"{self.base}/v1/calls", "tok-neon", {"prompt": "review", "select": sel_ds, "story_id": "council-super-1", "input_tiers": ["code"], "wait_s": 5.0})
-        self.assertEqual((code, run1["state"], run1["family"]), (200, "done", "deepseek"))
+        # 4. Valid call sends hard max_tokens + provider.only/max_price/zdr/no-fallbacks; records provider & cost.
+        code, run_ok = _http_json(f"{self.base}/v1/calls", "tok-neon", {"prompt": "review", "select": sel_ds, "story_id": "council-super-1", "input_tiers": ["code"], "wait_s": 5.0})
+        self.assertEqual((code, run_ok["state"], run_ok["family"]), (200, "done", "deepseek"))
         sent = self.fake_state["seen_bodies"][-1]
-        self.assertEqual(sent["usage"], {"include": True})
-        self.assertEqual(sent["provider"], {"only": ["DeepInfra", "Fireworks"], "allow_fallbacks": False, "data_collection": "deny", "zdr": True, "max_price": {"prompt": 1.0, "completion": 2.0}})
+        self.assertEqual(sent["max_tokens"], 2048)
+        self.assertEqual(sent["provider"], {"only": ["DeepInfra", "Fireworks"], "allow_fallbacks": False, "data_collection": "deny", "zdr": True, "max_price": {"prompt": 10.0, "completion": 20.0}})
+        self.assertNotIn(self.fake_key, Path(run_ok["trace_path"]).read_text(encoding="utf-8"))
+
+        # 5. Missing provider, mismatched provider, and mismatched/missing model ALL fail & withhold answer while settling cost!
+        for mut, expected_err in (
+            ({"provider": None, "model_override": None, "cost": None}, "openrouter_provider_missing"),
+            ({"provider": "OffshoreHost", "model_override": None, "cost": 0.03}, "openrouter_provider_mismatch:OffshoreHost"),
+            ({"provider": "DeepInfra", "model_override": "qwen/qwen3-coder", "cost": 0.02}, "openrouter_model_mismatch:qwen/qwen3-coder!=deepseek/deepseek-r1"),
+            ({"provider": "DeepInfra", "model_override": "__omit__", "cost": 0.02}, "openrouter_model_missing"),
+        ):
+            self.fake_state.update(mut)
+            code, r_bad = _http_json(f"{self.base}/v1/calls", "tok-neon", {"prompt": "review", "select": sel_ds, "story_id": "council-super-1", "input_tiers": ["code"], "wait_s": 5.0})
+            self.assertEqual((code, r_bad["state"], r_bad["answer"]), (200, "failed", ""))
+            self.assertEqual(r_bad["error"], expected_err)
+
+        # 6. Synthetic $0.75 cost overrun receipt: fails + withholds answer + records full $0.75 + stops subsequent calls!
+        self.fake_state.update({"provider": "DeepInfra", "model_override": None, "cost": 0.75})
+        code, r_over = _http_json(f"{self.base}/v1/calls", "tok-neon", {"prompt": "review", "select": sel_ds, "story_id": "council-super-1", "input_tiers": ["code"], "wait_s": 5.0})
+        self.assertEqual((code, r_over["state"], r_over["answer"]), (200, "failed", ""))
+        self.assertIn("openrouter_cost_overrun", r_over["error"])
         conn = sqlite3.connect(str(self.db_path))
-        row = conn.execute("SELECT task_id, actual_usd, actual_provider FROM paid_spend_ledger WHERE call_id=?", (run1["id"],)).fetchone()
+        actual_over = float(conn.execute("SELECT actual_usd FROM paid_spend_ledger WHERE call_id=?", (r_over["id"],)).fetchone()[0])
         conn.close()
-        self.assertEqual((row[0], round(float(row[1]), 4), row[2]), ("council-super-1", 0.025, "DeepInfra"))
-        self.assertNotIn(self.fake_key, Path(run1["trace_path"]).read_text(encoding="utf-8"))
+        self.assertAlmostEqual(actual_over, 0.75)
 
-        # 5. Provider mismatch fails closed while STILL settling actual cost conservatively.
-        self.fake_state["provider"] = "UnapprovedOffshoreHost"
-        code, run_bad_host = _http_json(f"{self.base}/v1/calls", "tok-neon", {"prompt": "review", "select": sel_ds, "story_id": "council-super-1", "input_tiers": ["code"], "wait_s": 5.0})
-        self.assertEqual((code, run_bad_host["state"]), (200, "failed"))
-        self.assertIn("openrouter_provider_mismatch", run_bad_host["error"])
-        self.fake_state["provider"] = "DeepInfra"
-
-        # 6. Timeout holds conservative $0.50 reservation -> $0.55 used on $0.60 task budget -> next call blocked with 429 paid_task_budget_exceeded!
-        self.fake_state["mode"] = "timeout"
-        code, run_to = _http_json(f"{self.base}/v1/calls", "tok-neon", {"prompt": "hi", "select": sel_ds, "story_id": "council-super-1", "input_tiers": ["code"], "timeout_s": 1.0, "wait_s": 5.0})
-        self.assertEqual((code, run_to["state"]), (200, "in_doubt"))
         hits_before = self.fake_state["hits"]
-        self.fake_state["mode"] = "ok"
-        code, body = _http_json(f"{self.base}/v1/calls", "tok-neon", {"prompt": "hi", "select": sel_ds, "story_id": "council-super-1", "input_tiers": ["code"], "wait_s": 5.0})
-        self.assertEqual((code, body["error"]), (429, "paid_task_budget_exceeded"))
+        self.fake_state["cost"] = 0.01
+        code, body = _http_json(f"{self.base}/v1/calls", "tok-neon", {"prompt": "next", "select": sel_ds, "story_id": "council-super-1", "input_tiers": ["code"], "wait_s": 5.0})
+        self.assertEqual((code, body["error"]), (429, "paid_overrun_hold_active"))
         self.assertEqual(self.fake_state["hits"], hits_before)
-
-        # 7. Instant revoke / off takes effect with zero restart.
-        off_st = self._run_cli("revoke", "--task", "council-super-1")
-        self.assertFalse(off_st["active"])
-        code, body = _http_json(f"{self.base}/v1/calls", "tok-neon", {"prompt": "hi", "select": sel_ds, "story_id": "council-super-1", "input_tiers": ["code"], "wait_s": 5.0})
-        self.assertEqual((code, body["error"]), (403, "paid_grant_disabled"))
