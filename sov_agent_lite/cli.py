@@ -71,6 +71,9 @@ def _store(db: str, config: str | None = None, *, workspace_root: str | None = N
         auth_check_home=auth_home,
         login_workers=data.get("login_workers"),
         max_total_workers=data.get("max_total_workers"),
+        min_free_mb=data.get("min_free_mb"),
+        startup_reserve_mb=data.get("startup_reserve_mb", 512),
+        startup_reserve_s=data.get("startup_reserve_s", 15.0),
     )
 
 

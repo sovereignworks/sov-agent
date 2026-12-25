@@ -142,6 +142,7 @@ class RouterStore:
         auth_refresh_margin_s: float = auth_gate.DEFAULT_EXPIRY_MARGIN_S,
         renew_lock_dir: str | Path | None = None,
         login_workers: dict[str, int] | None = None, max_total_workers: int | None = None,
+        min_free_mb: int | None = None, startup_reserve_mb: int = 512, startup_reserve_s: float = 15.0, mem_reader=auth_gate.read_mem_available_mb,
     ) -> None:
         self.db_path = str(db_path)
         self.lanes = list(lanes)
@@ -152,6 +153,7 @@ class RouterStore:
         self.auth_refresh_margin_s = float(auth_refresh_margin_s)
         self.login_workers = auth_gate.normalize_login_workers(login_workers)
         self.max_total_workers = auth_gate.normalize_max_total_workers(max_total_workers)
+        self._mem_gate = auth_gate.MemoryGate(min_free_mb, reserve_mb=startup_reserve_mb, reserve_s=startup_reserve_s, mem_reader=mem_reader)
         self.renew_lock_dir = Path(renew_lock_dir) if renew_lock_dir is not None else (
             Path(self.db_path).parent if self.db_path != ":memory:" and "mode=memory" not in self.db_path else None
         )
@@ -270,6 +272,8 @@ class RouterStore:
         if self.max_total_workers is not None and total_n >= self.max_total_workers and resilience.reap_expired_running(self._conn, on_kill=reap_cb):
             total_n = auth_gate.total_running_count(self._conn)
         machine_full = self.max_total_workers is not None and (total_n >= self.max_total_workers or not self._login_queue.can_acquire("login:machine", queue_ticket))
+        mem_ok, mem_free, mem_need = self._mem_gate.check(time.monotonic())
+        mem_full = self._mem_gate.min_free_mb is not None and (not mem_ok or not self._login_queue.can_acquire("login:memory", queue_ticket))
         for sel in candidates:
             if (allowed_clients is not None and sel.get("client") and sel["client"] not in allowed_clients) or (allowed_models is not None and sel.get("model") and sel["model"] not in allowed_models):
                 matched_disallowed = True
@@ -299,9 +303,9 @@ class RouterStore:
                 if not self._login_queue.can_acquire(login_key, queue_ticket) or (login_cap is not None and n < lane.workers and login_n >= login_cap):
                     busy_info = busy_info or (login_key, login_n, login_cap if login_cap is not None else lane.workers)
                     continue
-                if n < lane.workers and not machine_full:
+                if n < lane.workers and not machine_full and not mem_full:
                     return lane
-                busy_info = busy_info or (("login:machine", total_n, self.max_total_workers) if (n < lane.workers and self.max_total_workers is not None) else (login_key, n, lane.workers))
+                busy_info = busy_info or (("login:memory", mem_free, mem_need) if (n < lane.workers and not machine_full and mem_full) else ("login:machine", total_n, self.max_total_workers) if (n < lane.workers and self.max_total_workers is not None) else (login_key, n, lane.workers))
         if matched_disallowed and not matched_allowed:
             raise PermissionError("lane_not_allowed_for_caller")
         if busy_info is not None:
@@ -313,14 +317,9 @@ class RouterStore:
     def _row_to_dict(self, row: sqlite3.Row | None) -> dict | None:
         if row is None:
             return None
-        fields = (
-            "id", "caller", "lane_key", "family", "review_tier", "state", "answer", "error", "session_id",
-            "target_repo", "target_branch", "story_id", "created_at", "updated_at", "finished_at",
-            "input_tokens", "output_tokens", "cache_read_tokens", "tool_calls", "tool_errors", "trace_path", "resolved_alias",
-        )
+        fields = ("id", "caller", "lane_key", "family", "review_tier", "state", "answer", "error", "session_id", "target_repo", "target_branch", "story_id", "created_at", "updated_at", "finished_at", "input_tokens", "output_tokens", "cache_read_tokens", "tool_calls", "tool_errors", "trace_path", "resolved_alias")
         data = {k: row[k] for k in fields}
-        art = self._conn.execute("SELECT base_sha, changed_files_json, patch, patch_sha256 FROM run_workspace_artifacts WHERE run_id=?", (row["id"],)).fetchone()
-        if art is not None:
+        if (art := self._conn.execute("SELECT base_sha, changed_files_json, patch, patch_sha256 FROM run_workspace_artifacts WHERE run_id=?", (row["id"],)).fetchone()) is not None:
             data.update(workspace_base_sha=art["base_sha"], changed_files=json.loads(art["changed_files_json"] or "[]"), workspace_patch=art["patch"], workspace_patch_sha256=art["patch_sha256"])
         return data
 
@@ -338,10 +337,8 @@ class RouterStore:
             if row is None:
                 return None
             att = dict(row)
-            art = self._conn.execute("SELECT base_sha, patch_sha256 FROM run_workspace_artifacts WHERE run_id=?", (call_id,)).fetchone()
-            if art is not None:
-                att["workspace_base_sha"] = art["base_sha"]
-                att["workspace_patch_sha256"] = art["patch_sha256"]
+            if (art := self._conn.execute("SELECT base_sha, patch_sha256 FROM run_workspace_artifacts WHERE run_id=?", (call_id,)).fetchone()) is not None:
+                att.update(workspace_base_sha=art["base_sha"], workspace_patch_sha256=art["patch_sha256"])
             return att
 
     def cancel_run(self, call_id: str, *, caller: str | None = None) -> dict | None:
@@ -462,6 +459,7 @@ class RouterStore:
             self._events[call_id] = ev
             trace_meta = {"call_id": call_id, "caller": caller, "lane_key": lane.key, "resolved_alias": resolved_alias, "story_id": story_id, "target_repo": target_repo, "writable_workspace": writable_workspace, "attachment_count": len(validated_att)}
             t = threading.Thread(target=self._run_worker, args=(call_id, lane, prompt, timeout_s, resume_session_id, effort, writable_workspace, workspace_spec, policy, call_agile_mcp, trace_path, trace_meta, validated_att), daemon=True)
+            self._mem_gate.reserve(call_id, time.monotonic())
             self._active_workers.add(call_id)
             self._threads.add(t)
             t.start()
@@ -531,6 +529,7 @@ class RouterStore:
                 result=result, redact_fn=redact_log_text, now=now,
                 auth_mtime=(auth_gate.auth_file_mtime(lane.client, self.auth_check_home) if self.auth_check_home is not None else None),
             )
+            self._mem_gate.release(call_id)
             self._active_workers.discard(call_id)
             if (ev := self._events.pop(call_id, None)) is not None:
                 ev.set()

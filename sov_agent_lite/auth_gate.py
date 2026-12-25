@@ -36,7 +36,10 @@ class LoginBusyError(RuntimeError):
         super().__init__(f"login_busy:{self.login}:{self.running}/{self.limit}:waiting={self.waiting}")
 
     def to_payload(self) -> dict[str, object]:
-        msg = f"busy {self.running} of {self.limit}"
+        if self.login == "memory":
+            msg = f"low memory: {self.running} MB free (need {self.limit} MB)"
+        else:
+            msg = f"busy {self.running} of {self.limit}"
         if self.waiting:
             msg = f"{msg} ({self.waiting} waiting)"
         return {
@@ -346,6 +349,71 @@ def client_capacity_auth_state(
     return out
 
 
+def read_mem_available_mb(meminfo_path: Path = Path("/proc/meminfo")) -> int | None:
+    """Read Linux MemAvailable in MiB, returning None on error or missing field."""
+    try:
+        for line in meminfo_path.read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemAvailable:"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    return int(parts[1]) // 1024
+                return None
+    except OSError:
+        return None
+    return None
+
+
+class MemoryGate:
+    """Free-memory admission guard with short per-call startup reserves."""
+
+    def __init__(
+        self,
+        min_free_mb: int | None,
+        *,
+        reserve_mb: int = 512,
+        reserve_s: float = 15.0,
+        mem_reader=read_mem_available_mb,
+    ) -> None:
+        if min_free_mb is not None and (type(min_free_mb) is not int or min_free_mb < 1):
+            raise ValueError("invalid_min_free_mb")
+        if type(reserve_mb) is not int or reserve_mb < 0:
+            raise ValueError("invalid_startup_reserve_mb")
+        if isinstance(reserve_s, bool) or not isinstance(reserve_s, (int, float)) or not math.isfinite(reserve_s) or not 0.0 <= reserve_s <= 300.0:
+            raise ValueError("invalid_startup_reserve_s")
+        self.min_free_mb = min_free_mb
+        self.reserve_mb_per_call = reserve_mb
+        self.reserve_s = float(reserve_s)
+        self._mem_reader = mem_reader
+        self._reserves: dict[str, float] = {}
+
+    def _prune(self, now_mono: float) -> None:
+        for cid in [k for k, exp in self._reserves.items() if exp <= now_mono]:
+            self._reserves.pop(cid, None)
+
+    def effective_free_mb(self, now_mono: float) -> int | None:
+        self._prune(now_mono)
+        avail = self._mem_reader()
+        if avail is None:
+            return None
+        return int(avail) - len(self._reserves) * self.reserve_mb_per_call
+
+    def check(self, now_mono: float) -> tuple[bool, int, int]:
+        if self.min_free_mb is None:
+            return True, 0, 0
+        eff = self.effective_free_mb(now_mono)
+        if eff is None:
+            return False, 0, self.min_free_mb
+        return eff >= self.min_free_mb, max(eff, 0), self.min_free_mb
+
+    def reserve(self, call_id: str, now_mono: float) -> None:
+        if self.min_free_mb is not None and self.reserve_mb_per_call > 0 and self.reserve_s > 0.0:
+            self._prune(now_mono)
+            self._reserves[call_id] = now_mono + self.reserve_s
+
+    def release(self, call_id: str) -> None:
+        self._reserves.pop(call_id, None)
+
+
 def normalize_max_total_workers(raw: object) -> int | None:
     """Validate optional machine-wide concurrent run cap across all logins."""
     if raw is None:
@@ -406,7 +474,7 @@ def wait_for_login_slot(cond, queue: LoginWaitQueue, choose_fn, *, queue_wait_s:
                     ticket = None
                     cond.notify_all()
                     raise LoginBusyError(busy.login, busy.running, busy.limit, waiting) from None
-                cond.wait(timeout=remaining)
+                cond.wait(timeout=min(remaining, 1.0) if wait_login == "login:memory" else remaining)
                 while True:
                     remaining = deadline - clock()
                     if remaining <= 0.0:
@@ -416,7 +484,7 @@ def wait_for_login_slot(cond, queue: LoginWaitQueue, choose_fn, *, queue_wait_s:
                         raise LoginBusyError(busy.login, busy.running, busy.limit, waiting) from None
                     if queue.is_head(wait_login, ticket):
                         break
-                    cond.wait(timeout=remaining)
+                    cond.wait(timeout=min(remaining, 1.0) if wait_login == "login:memory" else remaining)
     finally:
         if ticket is not None and wait_login is not None:
             queue.remove(wait_login, ticket)
