@@ -350,3 +350,55 @@ class LoginWorkersAndQueueTests(unittest.TestCase):
         with lk, self.assertRaises(auth_gate.LoginBusyError) as ctx_exp:
             auth_gate.wait_for_login_slot(FakeCond(), q, choose, queue_wait_s=1.0, clock=lambda: fake_now[0])
         self.assertEqual((ctx_exp.exception.login, ctx_exp.exception.running, ctx_exp.exception.limit, ctx_exp.exception.waiting), ("codex", 1, 1, 0))
+
+    def test_max_total_workers_caps_combined_logins_with_fifo_queue(self) -> None:
+        self.assertIsNone(auth_gate.normalize_max_total_workers(None))
+        self.assertEqual(auth_gate.normalize_max_total_workers(12), 12)
+        for bad in (0, -1, True, 2.5, "12"):
+            with self.assertRaises(ValueError):
+                auth_gate.normalize_max_total_workers(bad)  # type: ignore[arg-type]
+
+        started: dict[str, threading.Event] = {k: threading.Event() for k in ("c1", "c2", "c3")}
+        release = threading.Event()
+
+        def exec_fn(lane, prompt, timeout_s, on_spawn, **kw):
+            if prompt in started:
+                started[prompt].set()
+                if prompt in ("c1", "c2"):
+                    release.wait(timeout=5.0)
+            return {"ok": True, "state": "done", "answer": f"ok:{prompt}"}
+
+        lanes = [
+            LaneSpec(client="codex", service="openai-sub", model="gpt-6.3-astra", workers=10),
+            LaneSpec(client="claude", service="anthropic-sub", model="claude-opus-5-5", workers=10),
+            LaneSpec(client="cursor", service="cursor-ultra", model="composer-2.5", workers=10),
+        ]
+        store = RouterStore(
+            ":memory:", lanes, executor=exec_fn,
+            login_workers={"codex": 10, "claude": 10, "cursor": 10}, max_total_workers=2,
+        )
+        try:
+            store.submit_call("c", "c1", select={"client": "codex"}, wait_s=0.0)
+            store.submit_call("c", "c2", select={"client": "claude"}, wait_s=0.0)
+            self.assertTrue(started["c1"].wait(timeout=2.0) and started["c2"].wait(timeout=2.0))
+
+            # 3rd login is free per-login (0/10) but blocked by machine cap (2/2).
+            with self.assertRaises(auth_gate.LoginBusyError) as ctx:
+                store.submit_call("c", "c3_now", select={"client": "cursor"}, queue_wait_s=0.0)
+            self.assertEqual((ctx.exception.login, ctx.exception.running, ctx.exception.limit, ctx.exception.waiting), ("machine", 2, 2, 0))
+
+            # Queued 3rd call waits in machine FIFO and runs immediately once a slot frees.
+            out: list[tuple[int, dict]] = []
+            qt = threading.Thread(target=lambda: out.append(store.submit_call("c", "c3", select={"client": "cursor"}, queue_wait_s=3.0, wait_s=2.0)))
+            qt.start()
+            deadline = time.time() + 1.0
+            while store._login_queue.waiting("login:machine") < 1 and time.time() < deadline:
+                time.sleep(0.005)
+            self.assertEqual(store._login_queue.waiting("login:machine"), 1)
+            release.set()
+            qt.join(timeout=5.0)
+            self.assertEqual(len(out), 1)
+            self.assertEqual((out[0][0], out[0][1]["answer"]), (200, "ok:c3"))
+        finally:
+            release.set()
+            store.close()

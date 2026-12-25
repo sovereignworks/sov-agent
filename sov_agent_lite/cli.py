@@ -70,6 +70,7 @@ def _store(db: str, config: str | None = None, *, workspace_root: str | None = N
         ro_binds=data.get("ro_bind_paths") or data.get("ro_binds"), aliases=aliases,
         auth_check_home=auth_home,
         login_workers=data.get("login_workers"),
+        max_total_workers=data.get("max_total_workers"),
     )
 
 

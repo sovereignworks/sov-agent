@@ -141,7 +141,7 @@ class RouterStore:
         auth_check_home: str | Path | None = None,
         auth_refresh_margin_s: float = auth_gate.DEFAULT_EXPIRY_MARGIN_S,
         renew_lock_dir: str | Path | None = None,
-        login_workers: dict[str, int] | None = None,
+        login_workers: dict[str, int] | None = None, max_total_workers: int | None = None,
     ) -> None:
         self.db_path = str(db_path)
         self.lanes = list(lanes)
@@ -151,6 +151,7 @@ class RouterStore:
         self.auth_check_home = Path(auth_check_home) if auth_check_home is not None else None
         self.auth_refresh_margin_s = float(auth_refresh_margin_s)
         self.login_workers = auth_gate.normalize_login_workers(login_workers)
+        self.max_total_workers = auth_gate.normalize_max_total_workers(max_total_workers)
         self.renew_lock_dir = Path(renew_lock_dir) if renew_lock_dir is not None else (
             Path(self.db_path).parent if self.db_path != ":memory:" and "mode=memory" not in self.db_path else None
         )
@@ -264,6 +265,11 @@ class RouterStore:
         matched_disallowed = matched_allowed = False
         auth_blocked_reason: str | None = None
         busy_info: tuple[str, int, int] | None = None
+        reap_cb = lambda pgid, ticks: kill_process_group(pgid, grace_s=0.1, expected_ticks=ticks)
+        total_n = auth_gate.total_running_count(self._conn) if self.max_total_workers is not None else 0
+        if self.max_total_workers is not None and total_n >= self.max_total_workers and resilience.reap_expired_running(self._conn, on_kill=reap_cb):
+            total_n = auth_gate.total_running_count(self._conn)
+        machine_full = self.max_total_workers is not None and (total_n >= self.max_total_workers or not self._login_queue.can_acquire("login:machine", queue_ticket))
         for sel in candidates:
             if (allowed_clients is not None and sel.get("client") and sel["client"] not in allowed_clients) or (allowed_models is not None and sel.get("model") and sel["model"] not in allowed_models):
                 matched_disallowed = True
@@ -286,19 +292,16 @@ class RouterStore:
                 if lane.key in backoffs or login_key in backoffs:
                     continue
                 n = int(self._conn.execute("SELECT count(*) AS n FROM runs WHERE lane_key=? AND state IN ('running', 'cancelling')", (lane.key,)).fetchone()["n"])
-                if n >= lane.workers and resilience.reap_expired_running(self._conn, on_kill=lambda pgid, ticks: kill_process_group(pgid, grace_s=0.1, expected_ticks=ticks)):
+                if n >= lane.workers and resilience.reap_expired_running(self._conn, on_kill=reap_cb):
                     n = int(self._conn.execute("SELECT count(*) AS n FROM runs WHERE lane_key=? AND state IN ('running', 'cancelling')", (lane.key,)).fetchone()["n"])
                 login_cap = self.login_workers.get(login_key)
                 login_n = auth_gate.login_scope_running_count(self._conn, login_key) if login_cap is not None else n
-                if not self._login_queue.can_acquire(login_key, queue_ticket):
+                if not self._login_queue.can_acquire(login_key, queue_ticket) or (login_cap is not None and n < lane.workers and login_n >= login_cap):
                     busy_info = busy_info or (login_key, login_n, login_cap if login_cap is not None else lane.workers)
                     continue
-                if login_cap is not None and n < lane.workers and login_n >= login_cap:
-                    busy_info = busy_info or (login_key, login_n, login_cap)
-                    continue
-                if n < lane.workers:
+                if n < lane.workers and not machine_full:
                     return lane
-                busy_info = busy_info or (login_key, n, lane.workers)
+                busy_info = busy_info or (("login:machine", total_n, self.max_total_workers) if (n < lane.workers and self.max_total_workers is not None) else (login_key, n, lane.workers))
         if matched_disallowed and not matched_allowed:
             raise PermissionError("lane_not_allowed_for_caller")
         if busy_info is not None:

@@ -346,6 +346,20 @@ def client_capacity_auth_state(
     return out
 
 
+def normalize_max_total_workers(raw: object) -> int | None:
+    """Validate optional machine-wide concurrent run cap across all logins."""
+    if raw is None:
+        return None
+    if type(raw) is not int or raw < 1:
+        raise ValueError("invalid_max_total_workers")
+    return raw
+
+
+def total_running_count(conn) -> int:
+    """Count all active runs across every login and lane."""
+    return int(conn.execute("SELECT count(*) AS n FROM runs WHERE state IN ('running', 'cancelling')").fetchone()["n"])
+
+
 def normalize_login_workers(login_workers: dict[str, int] | None) -> dict[str, int]:
     """Normalize per-login concurrency caps, preserving Codex default 1 when absent."""
     out: dict[str, int] = {"login:codex": 1}
