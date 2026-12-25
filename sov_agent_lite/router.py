@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
 
-from . import mcp_inject, resilience, workspaces
+from . import auth_gate, mcp_inject, resilience, workspaces
 from .adapters import kill_process_group
 from .privacy import redact_log_text, validate_attachments
 from .vendor_adapters import (
@@ -138,12 +138,22 @@ class RouterStore:
         workspace_root: str | Path | None = None, mirror_root: str | Path | None = None,
         caller_policies: dict | None = None, agile_mcp: dict | None = None,
         ro_binds: tuple[str, ...] | list[str] | None = None, aliases: dict | None = None,
+        auth_check_home: str | Path | None = None,
+        auth_refresh_margin_s: float = auth_gate.DEFAULT_EXPIRY_MARGIN_S,
+        renew_lock_dir: str | Path | None = None,
+        login_workers: dict[str, int] | None = None,
     ) -> None:
         self.db_path = str(db_path)
         self.lanes = list(lanes)
         self.executor = executor or _default_executor
         self.workspace_root = Path(workspace_root) if workspace_root else None
         self.mirror_root = Path(mirror_root) if mirror_root else None
+        self.auth_check_home = Path(auth_check_home) if auth_check_home is not None else None
+        self.auth_refresh_margin_s = float(auth_refresh_margin_s)
+        self.login_workers = auth_gate.normalize_login_workers(login_workers)
+        self.renew_lock_dir = Path(renew_lock_dir) if renew_lock_dir is not None else (
+            Path(self.db_path).parent if self.db_path != ":memory:" and "mode=memory" not in self.db_path else None
+        )
         self.caller_policies = dict(caller_policies or {})
         for pol in self.caller_policies.values():
             mcp_inject.validate_caller_agile_policy(pol if isinstance(pol, dict) else None)
@@ -249,6 +259,7 @@ class RouterStore:
         allowed_clients, allowed_models = policy.get("allowed_clients"), policy.get("allowed_models")
         backoffs = resilience.active_lane_backoffs(self._conn)
         matched_disallowed = matched_allowed = False
+        auth_blocked_reason: str | None = None
         for sel in candidates:
             if (allowed_clients is not None and sel.get("client") and sel["client"] not in allowed_clients) or (allowed_models is not None and sel.get("model") and sel["model"] not in allowed_models):
                 matched_disallowed = True
@@ -260,15 +271,28 @@ class RouterStore:
                     matched_disallowed = True
                     continue
                 matched_allowed = True
-                if lane.key in backoffs:
+                login_key = auth_gate.login_scope_key(lane.client)
+                ok_auth, auth_err = auth_gate.check_login_admission(
+                    lane.client, conn=self._conn, host_home=self.auth_check_home, lock_dir=self.renew_lock_dir,
+                    refresh_margin_s=self.auth_refresh_margin_s, backoffs=backoffs, clear_hold_fn=resilience.clear_auth_hold_if_renewed,
+                )
+                if not ok_auth:
+                    auth_blocked_reason = auth_blocked_reason or auth_err
+                    continue
+                if lane.key in backoffs or login_key in backoffs:
                     continue
                 n = int(self._conn.execute("SELECT count(*) AS n FROM runs WHERE lane_key=? AND state IN ('running', 'cancelling')", (lane.key,)).fetchone()["n"])
                 if n >= lane.workers and resilience.reap_expired_running(self._conn, on_kill=lambda pgid, ticks: kill_process_group(pgid, grace_s=0.1, expected_ticks=ticks)):
                     n = int(self._conn.execute("SELECT count(*) AS n FROM runs WHERE lane_key=? AND state IN ('running', 'cancelling')", (lane.key,)).fetchone()["n"])
+                login_cap = self.login_workers.get(login_key)
+                if login_cap is not None and n < lane.workers and auth_gate.login_scope_running_count(self._conn, login_key) >= login_cap:
+                    continue
                 if n < lane.workers:
                     return lane
         if matched_disallowed and not matched_allowed:
             raise PermissionError("lane_not_allowed_for_caller")
+        if auth_blocked_reason is not None:
+            raise _NoCapacity(f"auth_unavailable:{auth_blocked_reason}")
         raise _NoCapacity("no_capacity")
 
     def _row_to_dict(self, row: sqlite3.Row | None) -> dict | None:
@@ -320,9 +344,14 @@ class RouterStore:
             return self._row_to_dict(self._conn.execute("SELECT * FROM runs WHERE id=?", (call_id,)).fetchone())
 
     def capacity_snapshot(self) -> dict:
+        now = time.time()
         with self.lock:
             self._last_sweep_at, daily, backoffs, daily_callers = resilience.sweep_and_collect_metrics(
                 self._conn, self._last_sweep_at, on_kill=lambda pgid, ticks: kill_process_group(pgid, grace_s=0.1, expected_ticks=ticks)
+            )
+            auth_by_client = auth_gate.build_client_auth_map(
+                {lane.client for lane in self.lanes}, host_home=self.auth_check_home, lock_dir=self.renew_lock_dir,
+                auth_holds=resilience.active_auth_holds(self._conn, now=now), now=now, refresh_margin_s=self.auth_refresh_margin_s,
             )
             snap = {
                 lane.key: {
@@ -330,6 +359,7 @@ class RouterStore:
                     "allowed_roles": list(lane.allowed_roles), "workers": lane.workers,
                     "running": int(self._conn.execute("SELECT count(*) AS n FROM runs WHERE lane_key=? AND state IN ('running', 'cancelling')", (lane.key,)).fetchone()["n"]),
                     "calls_today": daily.get(lane.key, 0), "paused_until": backoffs.get(lane.key),
+                    **auth_by_client[lane.client],
                 }
                 for lane in self.lanes
             }
@@ -391,14 +421,25 @@ class RouterStore:
                     assert row_dict is not None
                     return 200, row_dict
             resilience.enforce_caller_daily_cap(self._conn, caller, policy if isinstance(policy, dict) else None, now=now)
+            # Atomic barrier: hold LOCK_SH across final lane readiness check + INSERT INTO runs
+            # so a concurrent renewer acquiring LOCK_EX always sees this running row (and cannot race).
             lane = self._choose_lane(resolved_candidates, exclude_family, caller=caller, writable_workspace=writable_workspace, po_call=po_call, has_attachments=bool(validated_att))
-            call_id, attempt_id = uuid.uuid4().hex, uuid.uuid4().hex
-            is_mem = self.db_path == ":memory:" or "mode=memory" in self.db_path or self.db_path.startswith("file::memory:")
-            trace_path = None if is_mem else str(Path(self.db_path).parent / "traces" / f"{call_id}.jsonl")
-            self._conn.execute(
-                "INSERT INTO runs (id, caller, idempotency_key, request_hash, lane_key, family, review_tier, resolved_alias, state, attempt_id, lease_until, created_at, updated_at, target_repo, target_branch, story_id, trace_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?)",
-                (call_id, caller, idempotency_key, req_hash, lane.key, lane.family, lane.review_tier, resolved_alias, attempt_id, now + timeout_s + 30.0, now, now, target_repo, target_branch, story_id, trace_path),
-            )
+            with auth_gate.hold_login_admission_shared(lane.client, self.renew_lock_dir) as acquired:
+                if not acquired:
+                    raise _NoCapacity("auth_unavailable:login_renewal_in_progress")
+                ok_auth, auth_err = auth_gate.check_login_admission(
+                    lane.client, conn=self._conn, host_home=self.auth_check_home, lock_dir=None,
+                    refresh_margin_s=self.auth_refresh_margin_s, clear_hold_fn=resilience.clear_auth_hold_if_renewed,
+                )
+                if not ok_auth:
+                    raise _NoCapacity(f"auth_unavailable:{auth_err}")
+                call_id, attempt_id = uuid.uuid4().hex, uuid.uuid4().hex
+                is_mem = self.db_path == ":memory:" or "mode=memory" in self.db_path or self.db_path.startswith("file::memory:")
+                trace_path = None if is_mem else str(Path(self.db_path).parent / "traces" / f"{call_id}.jsonl")
+                self._conn.execute(
+                    "INSERT INTO runs (id, caller, idempotency_key, request_hash, lane_key, family, review_tier, resolved_alias, state, attempt_id, lease_until, created_at, updated_at, target_repo, target_branch, story_id, trace_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (call_id, caller, idempotency_key, req_hash, lane.key, lane.family, lane.review_tier, resolved_alias, attempt_id, now + timeout_s + 30.0, now, now, target_repo, target_branch, story_id, trace_path),
+                )
             ev = threading.Event()
             self._events[call_id] = ev
             trace_meta = {"call_id": call_id, "caller": caller, "lane_key": lane.key, "resolved_alias": resolved_alias, "story_id": story_id, "target_repo": target_repo, "writable_workspace": writable_workspace, "attachment_count": len(validated_att)}
@@ -481,8 +522,12 @@ class RouterStore:
                         _s_int(result.get("tool_calls")), _s_int(result.get("tool_errors")), result.get("trace_path"), now, now, call_id,
                     ),
                 )
-                if state != "done" and (backoff_s := resilience.classify_quota_backoff_s(err_redacted, ans_text)):
-                    resilience.record_lane_backoff(self._conn, lane.key, backoff_s, now=now)
+                resilience.record_run_outcome(
+                    self._conn, lane_key=lane.key, login_key=auth_gate.login_scope_key(lane.client),
+                    state=state, err_redacted=err_redacted, ans_text=ans_text,
+                    auth_mtime=(auth_gate.auth_file_mtime(lane.client, self.auth_check_home) if self.auth_check_home is not None else None),
+                    now=now,
+                )
                 if "workspace_patch" in result:
                     self._conn.execute(
                         "INSERT OR REPLACE INTO run_workspace_artifacts (run_id, base_sha, changed_files_json, patch, patch_sha256) VALUES (?, ?, ?, ?, ?)",

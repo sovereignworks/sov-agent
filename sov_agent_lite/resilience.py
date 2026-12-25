@@ -18,10 +18,18 @@ _QUOTA_RE = re.compile(
     re.IGNORECASE,
 )
 _LOCAL_UNAVAIL_RE = re.compile(r"\b(local_http_error|http_502|http_503)\b", re.IGNORECASE)
+_AUTH_FAIL_RE = re.compile(
+    r"(not\s+signed\s+in|not\s+logged\s+in|please\s+log\s+in|run\s+/login|"
+    r"authentication\s+required|authentication\s+failed|refresh_token_invalidated|"
+    r"oauth\s+token\s+revoked|token\s+expired|session\s+expired|unauthorized|http[\s_]+401)",
+    re.IGNORECASE,
+)
 DEFAULT_STALE_GRACE_S = 300.0
 QUOTA_BACKOFF_S = 600.0
 BAN_BACKOFF_S = 3600.0
 LOCAL_UNAVAIL_BACKOFF_S = 60.0
+AUTH_FAILURE_STREAK_LIMIT = 3
+AUTH_HOLD_BACKOFF_S = 86400.0
 
 
 class DailyCapExceeded(RuntimeError):
@@ -34,6 +42,107 @@ def _utc_midnight(ts: float) -> float:
 
 def ensure_resilience_tables(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE TABLE IF NOT EXISTS service_backoffs (service TEXT PRIMARY KEY, backoff_until REAL NOT NULL, updated_at REAL NOT NULL)")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS auth_failure_holds ("
+        "lane_key TEXT PRIMARY KEY, streak INTEGER NOT NULL, last_auth_mtime REAL, "
+        "held_until REAL NOT NULL, reason TEXT NOT NULL, updated_at REAL NOT NULL)"
+    )
+
+
+def is_ban_failure(error: str, answer: str = "") -> bool:
+    """Return True when error/answer matches account-suspension or revocation markers."""
+    return bool(_BAN_RE.search(f"{error}\n{answer[:500]}"))
+
+
+def is_auth_failure(error: str, answer: str = "") -> bool:
+    """Return True when error/answer matches known signed-out or revoked-login markers."""
+    return bool(_AUTH_FAIL_RE.search(f"{error}\n{answer[:500]}"))
+
+
+def record_ban_hold(
+    conn: sqlite3.Connection,
+    login_key: str,
+    *,
+    auth_mtime: float | None,
+    now: float | None = None,
+    hold_s: float = BAN_BACKOFF_S,
+) -> float:
+    """Hold every lane on a login immediately when a ban/suspension/revocation occurs."""
+    ts = time.time() if now is None else float(now)
+    until = record_lane_backoff(conn, login_key, hold_s, now=ts)
+    conn.execute(
+        "INSERT OR REPLACE INTO auth_failure_holds (lane_key, streak, last_auth_mtime, held_until, reason, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+        (login_key, AUTH_FAILURE_STREAK_LIMIT, auth_mtime, until, "account_ban_or_revoked", ts),
+    )
+    return until
+
+
+def record_auth_outcome(
+    conn: sqlite3.Connection,
+    lane_key: str,
+    *,
+    ok: bool,
+    auth_error: bool,
+    auth_mtime: float | None,
+    now: float | None = None,
+    streak_limit: int = AUTH_FAILURE_STREAK_LIMIT,
+    hold_s: float = AUTH_HOLD_BACKOFF_S,
+) -> bool:
+    """Track consecutive auth failures per lane; hold lane once streak_limit is reached."""
+    ts = time.time() if now is None else float(now)
+    if ok:
+        conn.execute("DELETE FROM auth_failure_holds WHERE lane_key=?", (lane_key,))
+        return False
+    if not auth_error:
+        return False
+    row = conn.execute("SELECT streak, last_auth_mtime FROM auth_failure_holds WHERE lane_key=?", (lane_key,)).fetchone()
+    prev_streak = 0
+    if row is not None:
+        prev_mtime = row[1]
+        if auth_mtime is not None and prev_mtime is not None and auth_mtime > float(prev_mtime) + 0.001:
+            prev_streak = 0
+        else:
+            prev_streak = int(row[0])
+    streak = prev_streak + 1
+    held_until = ts + max(1.0, float(hold_s)) if streak >= streak_limit else 0.0
+    reason = "consecutive_auth_failures" if held_until > 0 else "auth_failure_streak"
+    conn.execute(
+        "INSERT OR REPLACE INTO auth_failure_holds (lane_key, streak, last_auth_mtime, held_until, reason, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+        (lane_key, streak, auth_mtime, held_until, reason, ts),
+    )
+    if held_until > 0:
+        record_lane_backoff(conn, lane_key, hold_s, now=ts)
+        return True
+    return False
+
+
+def clear_auth_hold_if_renewed(conn: sqlite3.Connection, lane_key: str, current_mtime: float | None) -> bool:
+    """Clear an ordinary auth hold once its host auth file mtime advances. Never clears a ban hold."""
+    if current_mtime is None:
+        return False
+    row = conn.execute("SELECT last_auth_mtime, held_until, reason FROM auth_failure_holds WHERE lane_key=?", (lane_key,)).fetchone()
+    if row is None or row[0] is None:
+        return False
+    if str(row[2] or "") == "account_ban_or_revoked":
+        return False
+    if current_mtime > float(row[0]) + 0.001:
+        conn.execute("DELETE FROM auth_failure_holds WHERE lane_key=?", (lane_key,))
+        if float(row[1] or 0.0) > 0:
+            conn.execute("DELETE FROM service_backoffs WHERE service=?", (lane_key,))
+        return True
+    return False
+
+
+def active_auth_holds(conn: sqlite3.Connection, *, now: float | None = None) -> dict[str, dict[str, float | int | str]]:
+    ts = time.time() if now is None else float(now)
+    rows = conn.execute(
+        "SELECT lane_key, streak, last_auth_mtime, held_until, reason FROM auth_failure_holds WHERE held_until > ?",
+        (ts,),
+    ).fetchall()
+    return {
+        str(r[0]): {"streak": int(r[1]), "last_auth_mtime": r[2], "held_until": float(r[3]), "reason": str(r[4])}
+        for r in rows
+    }
 
 
 def classify_quota_backoff_s(error: str, answer: str = "") -> float | None:
@@ -136,3 +245,30 @@ def sweep_stale_in_doubt(
             (reason, ts, ts, str(run_id)),
         )
     return len(rows)
+
+
+def record_run_outcome(
+    conn: sqlite3.Connection,
+    *,
+    lane_key: str,
+    login_key: str,
+    state: str,
+    err_redacted: str,
+    ans_text: str,
+    auth_mtime: float | None,
+    now: float,
+) -> None:
+    """Record post-run ban hold, quota backoff, and auth failure/recovery outcomes."""
+    if state != "done" and is_ban_failure(err_redacted, ans_text):
+        record_ban_hold(conn, login_key, auth_mtime=auth_mtime, now=now)
+        return
+    if state != "done" and (backoff_s := classify_quota_backoff_s(err_redacted, ans_text)):
+        record_lane_backoff(conn, lane_key, backoff_s, now=now)
+    record_auth_outcome(
+        conn,
+        login_key,
+        ok=(state == "done"),
+        auth_error=(state != "done" and is_auth_failure(err_redacted, ans_text)),
+        auth_mtime=auth_mtime,
+        now=now,
+    )
