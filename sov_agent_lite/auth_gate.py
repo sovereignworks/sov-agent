@@ -401,9 +401,11 @@ class MemoryGate:
         if self.min_free_mb is None:
             return True, 0, 0
         eff = self.effective_free_mb(now_mono)
+        incoming = self.reserve_mb_per_call if (self.reserve_mb_per_call > 0 and self.reserve_s > 0.0) else 0
+        need = self.min_free_mb + incoming
         if eff is None:
-            return False, 0, self.min_free_mb
-        return eff >= self.min_free_mb, max(eff, 0), self.min_free_mb
+            return False, 0, need
+        return eff >= need, max(eff, 0), need
 
     def reserve(self, call_id: str, now_mono: float) -> None:
         if self.min_free_mb is not None and self.reserve_mb_per_call > 0 and self.reserve_s > 0.0:
