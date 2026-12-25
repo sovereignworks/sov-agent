@@ -273,3 +273,69 @@ def client_capacity_auth_state(
     if "back_at=" in reason:
         out["auth_back_at"] = reason.split("back_at=", 1)[1].strip()
     return out
+
+
+def normalize_login_workers(login_workers: dict[str, int] | None) -> dict[str, int]:
+    """Normalize per-login concurrency caps, defaulting Codex to 1."""
+    out: dict[str, int] = {"login:codex": 1}
+    if not isinstance(login_workers, dict):
+        return out
+    for k, v in login_workers.items():
+        if type(v) is not int or v < 1:
+            raise ValueError("invalid_login_workers")
+        key = str(k).strip().lower()
+        out[key if key.startswith("login:") else login_scope_key(key)] = v
+    return out
+
+
+def login_scope_running_count(conn, login_key: str) -> int:
+    """Count active runs sharing a vendor login scope."""
+    prefixes = ("grok/", "grok-build/") if login_key == "login:grok" else (f"{login_key.split(':', 1)[1]}/",)
+    clauses = " OR ".join("lane_key LIKE ?" for _ in prefixes)
+    return int(
+        conn.execute(
+            f"SELECT count(*) AS n FROM runs WHERE state IN ('running', 'cancelling') AND ({clauses})",
+            [f"{p}%" for p in prefixes],
+        ).fetchone()["n"]
+    )
+
+
+def check_login_admission(
+    client: str,
+    *,
+    conn,
+    host_home: Path | None,
+    lock_dir: Path | None,
+    refresh_margin_s: float,
+    backoffs: dict[str, float] | None = None,
+    clear_hold_fn=None,
+) -> tuple[bool, str | None]:
+    """Refresh stale auth holds and verify login lock + credential readiness."""
+    if host_home is None:
+        return True, None
+    login_key = login_scope_key(client)
+    cur_mtime = auth_file_mtime(client, host_home)
+    if clear_hold_fn is not None and clear_hold_fn(conn, login_key, cur_mtime) and backoffs is not None:
+        backoffs.pop(login_key, None)
+    if lock_dir is not None and is_login_renew_locked(client, lock_dir):
+        return False, "login_renewal_in_progress"
+    ready, reason = check_lane_auth_ready(client, host_home=host_home, refresh_margin_s=refresh_margin_s)
+    return (True, None) if ready else (False, reason)
+
+
+def build_client_auth_map(
+    clients: set[str],
+    *,
+    host_home: Path | None,
+    lock_dir: Path | None,
+    auth_holds: dict[str, float],
+    now: float,
+    refresh_margin_s: float = DEFAULT_EXPIRY_MARGIN_S,
+) -> dict[str, dict[str, object]]:
+    """Build per-client non-secret auth readiness map for capacity snapshots."""
+    return {
+        c: client_capacity_auth_state(
+            c, host_home=host_home, lock_dir=lock_dir, auth_holds=auth_holds, now=now, refresh_margin_s=refresh_margin_s
+        )
+        for c in clients
+    }

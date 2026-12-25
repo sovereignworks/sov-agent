@@ -245,3 +245,30 @@ def sweep_stale_in_doubt(
             (reason, ts, ts, str(run_id)),
         )
     return len(rows)
+
+
+def record_run_outcome(
+    conn: sqlite3.Connection,
+    *,
+    lane_key: str,
+    login_key: str,
+    state: str,
+    err_redacted: str,
+    ans_text: str,
+    auth_mtime: float | None,
+    now: float,
+) -> None:
+    """Record post-run ban hold, quota backoff, and auth failure/recovery outcomes."""
+    if state != "done" and is_ban_failure(err_redacted, ans_text):
+        record_ban_hold(conn, login_key, auth_mtime=auth_mtime, now=now)
+        return
+    if state != "done" and (backoff_s := classify_quota_backoff_s(err_redacted, ans_text)):
+        record_lane_backoff(conn, lane_key, backoff_s, now=now)
+    record_auth_outcome(
+        conn,
+        login_key,
+        ok=(state == "done"),
+        auth_error=(state != "done" and is_auth_failure(err_redacted, ans_text)),
+        auth_mtime=auth_mtime,
+        now=now,
+    )

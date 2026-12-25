@@ -150,15 +150,7 @@ class RouterStore:
         self.mirror_root = Path(mirror_root) if mirror_root else None
         self.auth_check_home = Path(auth_check_home) if auth_check_home is not None else None
         self.auth_refresh_margin_s = float(auth_refresh_margin_s)
-        self.login_workers: dict[str, int] = {"login:codex": 1}
-        if isinstance(login_workers, dict):
-            for k, v in login_workers.items():
-                if type(v) is not int or v < 1:
-                    raise ValueError("invalid_login_workers")
-                key = str(k).strip().lower()
-                if not key.startswith("login:"):
-                    key = auth_gate.login_scope_key(key)
-                self.login_workers[key] = v
+        self.login_workers = auth_gate.normalize_login_workers(login_workers)
         self.renew_lock_dir = Path(renew_lock_dir) if renew_lock_dir is not None else (
             Path(self.db_path).parent if self.db_path != ":memory:" and "mode=memory" not in self.db_path else None
         )
@@ -280,37 +272,21 @@ class RouterStore:
                     continue
                 matched_allowed = True
                 login_key = auth_gate.login_scope_key(lane.client)
-                if self.auth_check_home is not None:
-                    cur_mtime = auth_gate.auth_file_mtime(lane.client, self.auth_check_home)
-                    if resilience.clear_auth_hold_if_renewed(self._conn, login_key, cur_mtime):
-                        backoffs.pop(login_key, None)
-                    if auth_gate.is_login_renew_locked(lane.client, self.renew_lock_dir):
-                        auth_blocked_reason = auth_blocked_reason or "login_renewal_in_progress"
-                        continue
-                    ready, reason = auth_gate.check_lane_auth_ready(
-                        lane.client, host_home=self.auth_check_home, refresh_margin_s=self.auth_refresh_margin_s
-                    )
-                    if not ready:
-                        auth_blocked_reason = auth_blocked_reason or reason
-                        continue
+                ok_auth, auth_err = auth_gate.check_login_admission(
+                    lane.client, conn=self._conn, host_home=self.auth_check_home, lock_dir=self.renew_lock_dir,
+                    refresh_margin_s=self.auth_refresh_margin_s, backoffs=backoffs, clear_hold_fn=resilience.clear_auth_hold_if_renewed,
+                )
+                if not ok_auth:
+                    auth_blocked_reason = auth_blocked_reason or auth_err
+                    continue
                 if lane.key in backoffs or login_key in backoffs:
                     continue
                 n = int(self._conn.execute("SELECT count(*) AS n FROM runs WHERE lane_key=? AND state IN ('running', 'cancelling')", (lane.key,)).fetchone()["n"])
                 if n >= lane.workers and resilience.reap_expired_running(self._conn, on_kill=lambda pgid, ticks: kill_process_group(pgid, grace_s=0.1, expected_ticks=ticks)):
                     n = int(self._conn.execute("SELECT count(*) AS n FROM runs WHERE lane_key=? AND state IN ('running', 'cancelling')", (lane.key,)).fetchone()["n"])
                 login_cap = self.login_workers.get(login_key)
-                if login_cap is not None and n < lane.workers:
-                    prefixes = ("grok/", "grok-build/") if login_key == "login:grok" else (f"{login_key.split(':', 1)[1]}/",)
-                    clauses = " OR ".join("lane_key LIKE ?" for _ in prefixes)
-                    params = [f"{p}%" for p in prefixes]
-                    login_n = int(
-                        self._conn.execute(
-                            f"SELECT count(*) AS n FROM runs WHERE state IN ('running', 'cancelling') AND ({clauses})",
-                            params,
-                        ).fetchone()["n"]
-                    )
-                    if login_n >= login_cap:
-                        continue
+                if login_cap is not None and n < lane.workers and auth_gate.login_scope_running_count(self._conn, login_key) >= login_cap:
+                    continue
                 if n < lane.workers:
                     return lane
         if matched_disallowed and not matched_allowed:
@@ -373,14 +349,10 @@ class RouterStore:
             self._last_sweep_at, daily, backoffs, daily_callers = resilience.sweep_and_collect_metrics(
                 self._conn, self._last_sweep_at, on_kill=lambda pgid, ticks: kill_process_group(pgid, grace_s=0.1, expected_ticks=ticks)
             )
-            auth_holds = resilience.active_auth_holds(self._conn, now=now)
-            auth_by_client = {
-                c: auth_gate.client_capacity_auth_state(
-                    c, host_home=self.auth_check_home, lock_dir=self.renew_lock_dir,
-                    auth_holds=auth_holds, now=now, refresh_margin_s=self.auth_refresh_margin_s,
-                )
-                for c in {lane.client for lane in self.lanes}
-            }
+            auth_by_client = auth_gate.build_client_auth_map(
+                {lane.client for lane in self.lanes}, host_home=self.auth_check_home, lock_dir=self.renew_lock_dir,
+                auth_holds=resilience.active_auth_holds(self._conn, now=now), now=now, refresh_margin_s=self.auth_refresh_margin_s,
+            )
             snap = {
                 lane.key: {
                     "client": lane.client, "family": lane.family, "model": lane.model, "review_tier": lane.review_tier,
@@ -455,14 +427,12 @@ class RouterStore:
             with auth_gate.hold_login_admission_shared(lane.client, self.renew_lock_dir) as acquired:
                 if not acquired:
                     raise _NoCapacity("auth_unavailable:login_renewal_in_progress")
-                if self.auth_check_home is not None:
-                    cur_mtime = auth_gate.auth_file_mtime(lane.client, self.auth_check_home)
-                    resilience.clear_auth_hold_if_renewed(self._conn, auth_gate.login_scope_key(lane.client), cur_mtime)
-                    ready, reason = auth_gate.check_lane_auth_ready(
-                        lane.client, host_home=self.auth_check_home, refresh_margin_s=self.auth_refresh_margin_s
-                    )
-                    if not ready:
-                        raise _NoCapacity(f"auth_unavailable:{reason}")
+                ok_auth, auth_err = auth_gate.check_login_admission(
+                    lane.client, conn=self._conn, host_home=self.auth_check_home, lock_dir=None,
+                    refresh_margin_s=self.auth_refresh_margin_s, clear_hold_fn=resilience.clear_auth_hold_if_renewed,
+                )
+                if not ok_auth:
+                    raise _NoCapacity(f"auth_unavailable:{auth_err}")
                 call_id, attempt_id = uuid.uuid4().hex, uuid.uuid4().hex
                 is_mem = self.db_path == ":memory:" or "mode=memory" in self.db_path or self.db_path.startswith("file::memory:")
                 trace_path = None if is_mem else str(Path(self.db_path).parent / "traces" / f"{call_id}.jsonl")
@@ -552,18 +522,12 @@ class RouterStore:
                         _s_int(result.get("tool_calls")), _s_int(result.get("tool_errors")), result.get("trace_path"), now, now, call_id,
                     ),
                 )
-                login_key = auth_gate.login_scope_key(lane.client)
-                cur_mtime = auth_gate.auth_file_mtime(lane.client, self.auth_check_home) if self.auth_check_home is not None else None
-                if state != "done" and resilience.is_ban_failure(err_redacted, ans_text):
-                    resilience.record_ban_hold(self._conn, login_key, auth_mtime=cur_mtime, now=now)
-                else:
-                    if state != "done" and (backoff_s := resilience.classify_quota_backoff_s(err_redacted, ans_text)):
-                        resilience.record_lane_backoff(self._conn, lane.key, backoff_s, now=now)
-                    resilience.record_auth_outcome(
-                        self._conn, login_key, ok=(state == "done"),
-                        auth_error=(state != "done" and resilience.is_auth_failure(err_redacted, ans_text)),
-                        auth_mtime=cur_mtime, now=now,
-                    )
+                resilience.record_run_outcome(
+                    self._conn, lane_key=lane.key, login_key=auth_gate.login_scope_key(lane.client),
+                    state=state, err_redacted=err_redacted, ans_text=ans_text,
+                    auth_mtime=(auth_gate.auth_file_mtime(lane.client, self.auth_check_home) if self.auth_check_home is not None else None),
+                    now=now,
+                )
                 if "workspace_patch" in result:
                     self._conn.execute(
                         "INSERT OR REPLACE INTO run_workspace_artifacts (run_id, base_sha, changed_files_json, patch, patch_sha256) VALUES (?, ?, ?, ?, ?)",

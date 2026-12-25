@@ -473,3 +473,23 @@ class AuthGateTests(unittest.TestCase):
 
             r6 = renew.run_locked_renew("codex", active_count_fn=lambda _v: 0, now=self.now, allow_disabled_for_test=True, run_cmd_fn=_fake_refresh)
             self.assertEqual((r6["ok"], r6["renewed"], r6["reason"]), (True, True, "ok"))
+
+    def test_router_split_auth_and_resilience_helpers(self) -> None:
+        import sqlite3
+
+        from sov_agent_lite import resilience
+
+        self.assertEqual(auth_gate.normalize_login_workers(None), {"login:codex": 1})
+        self.assertEqual(auth_gate.normalize_login_workers({"grok": 2, "login:claude": 3}), {"login:codex": 1, "login:grok": 2, "login:claude": 3})
+        with self.assertRaises(ValueError):
+            auth_gate.normalize_login_workers({"codex": True})
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        conn.execute("CREATE TABLE runs (lane_key TEXT, state TEXT)")
+        conn.executemany("INSERT INTO runs VALUES (?, ?)", [("grok/s/m", "running"), ("grok-build/s/m", "cancelling"), ("grok/s/m", "done"), ("codex/s/m", "running")])
+        self.assertEqual(auth_gate.login_scope_running_count(conn, "login:grok"), 2)
+        self.assertEqual(auth_gate.login_scope_running_count(conn, "login:codex"), 1)
+        resilience.ensure_resilience_tables(conn)
+        resilience.record_run_outcome(conn, lane_key="codex/s/m", login_key="login:codex", state="failed", err_redacted="429 rate limit", ans_text="", auth_mtime=None, now=self.now)
+        self.assertIn("codex/s/m", resilience.active_lane_backoffs(conn, now=self.now))
+        conn.close()
