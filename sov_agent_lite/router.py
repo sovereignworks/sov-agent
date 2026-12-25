@@ -17,7 +17,7 @@ from urllib.parse import urlparse
 
 from . import auth_gate, mcp_inject, resilience, workspaces
 from .adapters import kill_process_group
-from .privacy import redact_log_text, validate_attachments
+from .privacy import redact_log_text, redact_with_count, validate_attachments
 from .vendor_adapters import (
     CLIENT_FAMILY,
     VISION_CLIENTS,
@@ -318,7 +318,10 @@ class RouterStore:
         if row is None:
             return None
         fields = ("id", "caller", "lane_key", "family", "review_tier", "state", "answer", "error", "session_id", "target_repo", "target_branch", "story_id", "created_at", "updated_at", "finished_at", "input_tokens", "output_tokens", "cache_read_tokens", "tool_calls", "tool_errors", "trace_path", "resolved_alias")
-        data = {k: (redact_log_text(str(row[k] or "")) if k == "answer" else row[k]) for k in fields}
+        ans_clean, red_n = redact_with_count(str(row["answer"] or ""))
+        data = {k: (ans_clean if k == "answer" else row[k]) for k in fields}
+        if red_n or "[REDACTED]" in ans_clean:
+            data["redacted"] = red_n or ans_clean.count("[REDACTED]")
         if (art := self._conn.execute("SELECT base_sha, changed_files_json, patch, patch_sha256 FROM run_workspace_artifacts WHERE run_id=?", (row["id"],)).fetchone()) is not None:
             data.update(workspace_base_sha=art["base_sha"], changed_files=json.loads(art["changed_files_json"] or "[]"), workspace_patch=art["patch"], workspace_patch_sha256=art["patch_sha256"])
         return data

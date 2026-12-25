@@ -13,11 +13,17 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 _KNOWN_SECRETS: set[str] = set()
-_REDACT_PATTERNS = (
-    re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}"),
-    re.compile(r"\b(?:sk[-_]|ghp_|gho_|ghs_|ghu_|github_pat_)[A-Za-z0-9_-]{10,}\b"),
-    re.compile(r"\b(?:AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b"),
+_DATE_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[-_]|$)")
+_WORD_RUNS_RE = re.compile(r"^(?:[a-z]{2,}-){2,}[a-z0-9]+$")
+_BEARER_RE = re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
+_EXACT_TOKEN_RE = re.compile(
+    r"\b(?:gh[pous]_[A-Za-z0-9]{36}"
+    r"|github_pat_[A-Za-z0-9]{22}_[A-Za-z0-9]{59}"
+    r"|AKIA[0-9A-Z]{16}"
+    r"|xox[baprs]-[A-Za-z0-9-]{10,}"
+    r"|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b"
 )
+_SK_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9_-])(sk[-_][A-Za-z0-9_-]{20,})(?![A-Za-z0-9_-])")
 _SAFE_ENV_KEYS = ("PATH", "LANG", "LC_ALL", "TERM", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "TZ")
 
 
@@ -27,15 +33,42 @@ def register_process_secrets(*values: str) -> None:
             _KNOWN_SECRETS.add(val.strip())
 
 
-def redact_log_text(text: str) -> str:
+def _is_sk_secret(token: str) -> bool:
+    body = token[3:]
+    if not any(ch.isdigit() for ch in body) or _DATE_PREFIX_RE.match(body):
+        return False
+    if body.startswith(("proj-", "ant-")):
+        return True
+    return not _WORD_RUNS_RE.match(body)
+
+
+def redact_with_count(text: str) -> tuple[str, int]:
+    """Redact known secrets and high-precision credential shapes, returning (text, count)."""
     out = str(text or "")
+    count = 0
     for secret in sorted(_KNOWN_SECRETS, key=len, reverse=True):
         if secret in out:
+            count += out.count(secret)
             out = out.replace(secret, "[REDACTED]")
-    out = _REDACT_PATTERNS[0].sub(r"\1[REDACTED]", out)
-    out = _REDACT_PATTERNS[1].sub("[REDACTED]", out)
-    out = _REDACT_PATTERNS[2].sub("[REDACTED]", out)
-    return out
+    out, n = _BEARER_RE.subn(r"\1[REDACTED]", out)
+    count += n
+    out, n = _EXACT_TOKEN_RE.subn("[REDACTED]", out)
+    count += n
+
+    def _sk_sub(match: re.Match[str]) -> str:
+        nonlocal count
+        tok = match.group(1)
+        if _is_sk_secret(tok):
+            count += 1
+            return "[REDACTED]"
+        return tok
+
+    out = _SK_CANDIDATE_RE.sub(_sk_sub, out)
+    return out, count
+
+
+def redact_log_text(text: str) -> str:
+    return redact_with_count(text)[0]
 
 
 def is_verified_loopback_url(url: str) -> bool:
