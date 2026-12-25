@@ -257,7 +257,7 @@ class RouterStore:
             return False
         return not any((v not in lane.capabilities if k == "capability" else getattr(lane, k) != v) for k, v in sel.items())
 
-    def _choose_lane(self, candidates: tuple[dict[str, str], ...], exclude_family: str | None, *, caller: str, writable_workspace: bool, po_call: bool = False, has_attachments: bool = False) -> LaneSpec:
+    def _choose_lane(self, candidates: tuple[dict[str, str], ...], exclude_family: str | None, *, caller: str, writable_workspace: bool, po_call: bool = False, has_attachments: bool = False, queue_ticket: object | None = None) -> LaneSpec:
         policy = self.caller_policies.get(caller) or {}
         allowed_clients, allowed_models = policy.get("allowed_clients"), policy.get("allowed_models")
         backoffs = resilience.active_lane_backoffs(self._conn)
@@ -289,11 +289,13 @@ class RouterStore:
                 if n >= lane.workers and resilience.reap_expired_running(self._conn, on_kill=lambda pgid, ticks: kill_process_group(pgid, grace_s=0.1, expected_ticks=ticks)):
                     n = int(self._conn.execute("SELECT count(*) AS n FROM runs WHERE lane_key=? AND state IN ('running', 'cancelling')", (lane.key,)).fetchone()["n"])
                 login_cap = self.login_workers.get(login_key)
-                if login_cap is not None and n < lane.workers:
-                    login_n = auth_gate.login_scope_running_count(self._conn, login_key)
-                    if login_n >= login_cap:
-                        busy_info = busy_info or (login_key, login_n, login_cap)
-                        continue
+                login_n = auth_gate.login_scope_running_count(self._conn, login_key) if login_cap is not None else n
+                if not self._login_queue.can_acquire(login_key, queue_ticket):
+                    busy_info = busy_info or (login_key, login_n, login_cap if login_cap is not None else lane.workers)
+                    continue
+                if login_cap is not None and n < lane.workers and login_n >= login_cap:
+                    busy_info = busy_info or (login_key, login_n, login_cap)
+                    continue
                 if n < lane.workers:
                     return lane
                 busy_info = busy_info or (login_key, n, lane.workers)
@@ -425,22 +427,18 @@ class RouterStore:
             hash_obj["a"] = [[m, hashlib.sha256(b).hexdigest()] for m, b in validated_att]
         req_hash = hashlib.sha256(json.dumps(hash_obj, sort_keys=True).encode()).hexdigest()
 
-        now = time.time()
         with self.lock:
-            if idempotency_key:
-                existing = self._conn.execute("SELECT * FROM runs WHERE caller=? AND idempotency_key=?", (caller, idempotency_key)).fetchone()
-                if existing is not None:
-                    if existing["request_hash"] != req_hash:
-                        raise RuntimeError("idempotency_conflict")
-                    row_dict = self._row_to_dict(existing)
-                    assert row_dict is not None
-                    return 200, row_dict
-            resilience.enforce_caller_daily_cap(self._conn, caller, policy if isinstance(policy, dict) else None, now=now)
+            pol = policy if isinstance(policy, dict) else None
+            if (existing := resilience.enforce_caller_admission(self._conn, caller=caller, policy=pol, idempotency_key=idempotency_key, req_hash=req_hash, now=time.time())) is not None:
+                return 200, self._row_to_dict(existing)  # type: ignore[return-value]
             lane = auth_gate.wait_for_login_slot(
                 self._slot_cond, self._login_queue,
-                lambda: self._choose_lane(resolved_candidates, exclude_family, caller=caller, writable_workspace=writable_workspace, po_call=po_call, has_attachments=bool(validated_att)),
+                lambda tk: self._choose_lane(resolved_candidates, exclude_family, caller=caller, writable_workspace=writable_workspace, po_call=po_call, has_attachments=bool(validated_att), queue_ticket=tk),
                 queue_wait_s=queue_wait_s, clock=time.monotonic,
             )
+            now = time.time()
+            if (existing := resilience.enforce_caller_admission(self._conn, caller=caller, policy=pol, idempotency_key=idempotency_key, req_hash=req_hash, now=now)) is not None:
+                return 200, self._row_to_dict(existing)  # type: ignore[return-value]
             with auth_gate.hold_login_admission_shared(lane.client, self.renew_lock_dir) as acquired:
                 if not acquired:
                     raise _NoCapacity("auth_unavailable:login_renewal_in_progress")

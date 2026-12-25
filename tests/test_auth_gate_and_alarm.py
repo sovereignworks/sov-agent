@@ -479,8 +479,8 @@ class AuthGateTests(unittest.TestCase):
 
         from sov_agent_lite import resilience
 
-        self.assertEqual(auth_gate.normalize_login_workers(None), {})
-        self.assertEqual(auth_gate.normalize_login_workers({"grok": 2, "login:claude": 3}), {"login:grok": 2, "login:claude": 3})
+        self.assertEqual(auth_gate.normalize_login_workers(None), {"login:codex": 1})
+        self.assertEqual(auth_gate.normalize_login_workers({"grok": 2, "login:claude": 3}), {"login:codex": 1, "login:grok": 2, "login:claude": 3})
         with self.assertRaises(ValueError):
             auth_gate.normalize_login_workers({"codex": True})
         conn = sqlite3.connect(":memory:")

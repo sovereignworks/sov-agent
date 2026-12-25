@@ -19,13 +19,16 @@ def _codex_lanes(*models: str, workers: int = 2) -> list[LaneSpec]:
 
 
 class LoginWorkersAndQueueTests(unittest.TestCase):
-    def test_config_login_workers_has_no_codex_default_and_supports_2_or_3(self) -> None:
-        self.assertEqual(auth_gate.normalize_login_workers(None), {})
+    def test_config_login_workers_preserves_codex_default_one_and_supports_2_or_3(self) -> None:
+        self.assertEqual(auth_gate.normalize_login_workers(None), {"login:codex": 1})
         self.assertEqual(auth_gate.normalize_login_workers({"codex": 2}), {"login:codex": 2})
         self.assertEqual(auth_gate.normalize_login_workers({"codex": 3}), {"login:codex": 3})
         for bad in (0, -1, True, 2.5, "2"):
             with self.assertRaises(ValueError):
                 auth_gate.normalize_login_workers({"codex": bad})  # type: ignore[dict-item]
+        for bad_cfg in ("codex=2", 2, ["codex"], {"": 2}):
+            with self.assertRaises(ValueError):
+                auth_gate.normalize_login_workers(bad_cfg)  # type: ignore[arg-type]
 
         entered: list[threading.Event] = []
         release = threading.Event()
@@ -72,17 +75,19 @@ class LoginWorkersAndQueueTests(unittest.TestCase):
             release.set()
             store3.close()
 
-        # No login_workers config means no hardcoded codex=1 cap.
+        # Rollback (absent login_workers config) preserves safe codex=1 across two models.
         entered.clear()
         release.clear()
         store_none = RouterStore(":memory:", lanes, executor=slow_exec, login_workers=None)
         try:
             store_none.submit_call("c", "p1", select={"model": "gpt-6.3-astra"}, wait_s=0.0)
-            store_none.submit_call("c", "p2", select={"model": "gpt-6.2-sol"}, wait_s=0.0)
             deadline = time.time() + 2.0
-            while len(entered) < 2 and time.time() < deadline:
+            while len(entered) < 1 and time.time() < deadline:
                 time.sleep(0.01)
-            self.assertEqual(len(entered), 2)
+            self.assertEqual(len(entered), 1)
+            with self.assertRaises(auth_gate.LoginBusyError) as ctx_rb:
+                store_none.submit_call("c", "p2", select={"model": "gpt-6.2-sol"}, wait_s=0.0)
+            self.assertEqual((ctx_rb.exception.login, ctx_rb.exception.running, ctx_rb.exception.limit), ("codex", 1, 1))
         finally:
             release.set()
             store_none.close()
@@ -232,3 +237,116 @@ class LoginWorkersAndQueueTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
             store.close()
+
+    def test_queued_recheck_last_daily_slot_duplicate_and_fresh_lease(self) -> None:
+        from sov_agent_lite.resilience import DailyCapExceeded
+
+        started = threading.Event()
+        release = threading.Event()
+        runs = 0
+
+        def exec_fn(lane, prompt, timeout_s, on_spawn, **kw):
+            nonlocal runs
+            runs += 1
+            if prompt == "blocker":
+                started.set()
+                release.wait(timeout=5.0)
+            return {"ok": True, "state": "done", "answer": f"ok:{prompt}"}
+
+        store = RouterStore(
+            ":memory:", _codex_lanes("gpt-6.3-astra", workers=2), executor=exec_fn,
+            caller_policies={"limited": {"daily_call_cap": 2}, "other": {}}, login_workers={"codex": 1},
+        )
+        try:
+            # Blocker occupies the single Codex slot from another caller.
+            store.submit_call("other", "blocker", select={"client": "codex"}, wait_s=0.0)
+            self.assertTrue(started.wait(timeout=2.0))
+
+            # Two queued calls from 'limited' (2 daily slots left: 1 blocker? No, 'other' used 0 for 'limited', so insert 1 prior run today).
+            now = time.time()
+            store._conn.execute(
+                "INSERT INTO runs (id, caller, request_hash, lane_key, state, attempt_id, lease_until, created_at, updated_at) VALUES (?, ?, ?, ?, 'done', ?, ?, ?, ?)",
+                ("prior1", "limited", "h0", "codex/openai-sub/gpt-6.3-astra", "a0", now + 60, now, now),
+            )
+            q_out: dict[str, tuple[int, dict]] = {}
+            q_err: dict[str, BaseException] = {}
+
+            def run_q(tag: str, prompt: str, idem: str) -> None:
+                try:
+                    q_out[tag] = store.submit_call("limited", prompt, idempotency_key=idem, select={"client": "codex"}, queue_wait_s=3.0, wait_s=2.0)
+                except DailyCapExceeded as exc:
+                    q_err[tag] = exc
+
+            t_a = threading.Thread(target=run_q, args=("a", "last-slot", "dup-key"))
+            t_a.start()
+            deadline = time.time() + 1.0
+            while store._login_queue.waiting("login:codex") < 1 and time.time() < deadline:
+                time.sleep(0.005)
+            # Same prompt+idempotency key queued behind A -> replayed after A, not executed twice.
+            t_dup = threading.Thread(target=run_q, args=("dup", "last-slot", "dup-key"))
+            t_dup.start()
+            deadline = time.time() + 1.0
+            while store._login_queue.waiting("login:codex") < 2 and time.time() < deadline:
+                time.sleep(0.005)
+            # Different call queued behind dup -> rejected by daily_call_cap recheck at admission.
+            t_b = threading.Thread(target=run_q, args=("b", "over-cap", "key-b"))
+            t_b.start()
+            deadline = time.time() + 1.0
+            while store._login_queue.waiting("login:codex") < 3 and time.time() < deadline:
+                time.sleep(0.005)
+
+            before_release = time.time()
+            time.sleep(0.05)
+            release.set()
+            for t in (t_a, t_dup, t_b):
+                t.join(timeout=5.0)
+            self.assertEqual(q_out["a"][0], 200)
+            self.assertEqual(q_out["dup"][0], 200)
+            self.assertEqual(q_out["dup"][1]["id"], q_out["a"][1]["id"])
+            self.assertIsInstance(q_err.get("b"), DailyCapExceeded)
+            self.assertEqual(runs, 2)  # blocker + last-slot only
+            row_a = store._conn.execute("SELECT created_at, lease_until FROM runs WHERE id=?", (q_out["a"][1]["id"],)).fetchone()
+            self.assertGreaterEqual(row_a["created_at"], before_release)
+            self.assertGreaterEqual(row_a["lease_until"], row_a["created_at"] + 60.0)
+        finally:
+            release.set()
+            store.close()
+
+    def test_racing_newcomer_blocked_by_waiter_and_expired_wake_not_granted(self) -> None:
+        # 1. With a waiter already queued and a free slot present, an immediate newcomer gets login_busy.
+        store = RouterStore(":memory:", _codex_lanes("gpt-6.3-astra", workers=1), executor=lambda *a, **k: {"ok": True, "state": "done", "answer": "ok"}, login_workers={"codex": 1})
+        try:
+            waiter = store._login_queue.enqueue("login:codex")
+            with self.assertRaises(auth_gate.LoginBusyError) as ctx:
+                store.submit_call("c", "newcomer", select={"client": "codex"}, queue_wait_s=0.0)
+            self.assertEqual(ctx.exception.waiting, 1)
+            # Head waiter itself can acquire the slot.
+            chosen = store._choose_lane(({"client": "codex"},), None, caller="c", writable_workspace=False, queue_ticket=waiter)
+            self.assertEqual(chosen.client, "codex")
+            store._login_queue.remove("login:codex", waiter)
+        finally:
+            store.close()
+
+        # 2. Fake clock crosses deadline while asleep -> wait_for_login_slot raises WITHOUT granting even though lane is free.
+        fake_now = [0.0]
+        calls = [0]
+        q = auth_gate.LoginWaitQueue()
+        lk = threading.RLock()
+
+        class FakeCond:
+            def wait(self, timeout=None):
+                fake_now[0] += float(timeout or 0.0) + 1.0
+                return False
+
+            def notify_all(self):
+                pass
+
+        def choose(ticket):
+            calls[0] += 1
+            if calls[0] == 1:
+                raise auth_gate.LoginBusyError("codex", 1, 1, 0)
+            raise AssertionError("must not grant slot after deadline expired")
+
+        with lk, self.assertRaises(auth_gate.LoginBusyError) as ctx_exp:
+            auth_gate.wait_for_login_slot(FakeCond(), q, choose, queue_wait_s=1.0, clock=lambda: fake_now[0])
+        self.assertEqual((ctx_exp.exception.login, ctx_exp.exception.running, ctx_exp.exception.limit, ctx_exp.exception.waiting), ("codex", 1, 1, 0))

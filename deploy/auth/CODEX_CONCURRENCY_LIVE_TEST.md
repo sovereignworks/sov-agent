@@ -42,6 +42,6 @@ If any call hits provider `429`, `401`, refresh-token errors, or auth-file issue
    ```bash
    sudo cp -a /etc/sovworks/lanes.json.pre-codex-workers.bak /etc/sovworks/lanes.json
    ```
-   (Or set `"login_workers": {"codex": 1}` to keep the queue and `login_busy` reporting while returning Codex to 1-at-a-time.)
+   Because `normalize_login_workers(None)` preserves the safe `{"login:codex": 1}` fallback when `login_workers` is absent, restoring the old `lanes.json` alone immediately returns Codex to 1-at-a-time across all models. (You can also keep `"login_workers": {"codex": 1}` explicitly.)
 2. Repoint `/opt/sovworks/sov-agent/current` back to `/opt/sovworks/sov-agent/e835d4f66cbd` if rolling back code too.
 3. `sudo systemctl restart sovworks-agent.service` and confirm `GET /health` returns `{"ok": true}`.

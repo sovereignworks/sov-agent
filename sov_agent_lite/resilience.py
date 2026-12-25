@@ -274,6 +274,26 @@ def record_run_outcome(
     )
 
 
+def enforce_caller_admission(
+    conn: sqlite3.Connection,
+    *,
+    caller: str,
+    policy: dict | None,
+    idempotency_key: str | None,
+    req_hash: str,
+    now: float,
+) -> sqlite3.Row | None:
+    """Check idempotency replay/conflict and UTC daily_call_cap; return existing row on replay."""
+    if idempotency_key:
+        existing = conn.execute("SELECT * FROM runs WHERE caller=? AND idempotency_key=?", (caller, idempotency_key)).fetchone()
+        if existing is not None:
+            if existing["request_hash"] != req_hash:
+                raise RuntimeError("idempotency_conflict")
+            return existing
+    enforce_caller_daily_cap(conn, caller, policy, now=now)
+    return None
+
+
 def finalize_run_row(
     conn: sqlite3.Connection,
     *,

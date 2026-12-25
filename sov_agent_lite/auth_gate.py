@@ -72,6 +72,10 @@ class LoginWaitQueue:
         q = self._queues.get(login_key)
         return bool(q) and q[0] is ticket
 
+    def can_acquire(self, login_key: str, ticket: object | None) -> bool:
+        q = self._queues.get(login_key)
+        return not q or (ticket is not None and q[0] is ticket)
+
     def remove(self, login_key: str, ticket: object) -> int:
         q = self._queues.get(login_key)
         if not q:
@@ -343,28 +347,38 @@ def client_capacity_auth_state(
 
 
 def normalize_login_workers(login_workers: dict[str, int] | None) -> dict[str, int]:
-    """Normalize per-login concurrency caps purely from configuration."""
-    out: dict[str, int] = {}
-    if not isinstance(login_workers, dict):
+    """Normalize per-login concurrency caps, preserving Codex default 1 when absent."""
+    out: dict[str, int] = {"login:codex": 1}
+    if login_workers is None:
         return out
+    if not isinstance(login_workers, dict):
+        raise ValueError("invalid_login_workers")  # noqa: TRY004
     for k, v in login_workers.items():
-        if type(v) is not int or v < 1:
+        if not isinstance(k, str) or not k.strip() or type(v) is not int or v < 1:
             raise ValueError("invalid_login_workers")
-        key = str(k).strip().lower()
+        key = k.strip().lower()
         out[key if key.startswith("login:") else login_scope_key(key)] = v
     return out
 
 
 def wait_for_login_slot(cond, queue: LoginWaitQueue, choose_fn, *, queue_wait_s: float, clock):
-    """Acquire a lane immediately or wait in FIFO order per login until queue_wait_s expires."""
+    """Acquire a lane respecting per-login FIFO order; check expiry before granting after wake."""
     ticket: object | None = None
     wait_login: str | None = None
     deadline: float | None = None
+    last_busy: LoginBusyError | None = None
     try:
         while True:
+            if deadline is not None and clock() >= deadline:
+                assert wait_login is not None and ticket is not None and last_busy is not None
+                waiting = queue.remove(wait_login, ticket)
+                ticket = None
+                cond.notify_all()
+                raise LoginBusyError(last_busy.login, last_busy.running, last_busy.limit, waiting) from None
             try:
-                return choose_fn()
+                return choose_fn(ticket)
             except LoginBusyError as busy:
+                last_busy = busy
                 if queue_wait_s <= 0.0:
                     raise
                 if ticket is None:
@@ -379,13 +393,15 @@ def wait_for_login_slot(cond, queue: LoginWaitQueue, choose_fn, *, queue_wait_s:
                     cond.notify_all()
                     raise LoginBusyError(busy.login, busy.running, busy.limit, waiting) from None
                 cond.wait(timeout=remaining)
-                while not queue.is_head(wait_login, ticket):
+                while True:
                     remaining = deadline - clock()
                     if remaining <= 0.0:
                         waiting = queue.remove(wait_login, ticket)
                         ticket = None
                         cond.notify_all()
                         raise LoginBusyError(busy.login, busy.running, busy.limit, waiting) from None
+                    if queue.is_head(wait_login, ticket):
+                        break
                     cond.wait(timeout=remaining)
     finally:
         if ticket is not None and wait_login is not None:
