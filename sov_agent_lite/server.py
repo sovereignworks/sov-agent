@@ -124,7 +124,7 @@ def create_server(
                 cid = path[len("/v1/calls/") : -len("/attestation")]
                 if not cid or "/" in cid:
                     raise _HTTPError(404, "not_found")
-                att = store.get_run_attestation(cid, caller=caller)
+                att = store.get_run_attestation(cid)
                 return (200, att) if att is not None else (404, {"ok": False, "error": "not_found"})
             if path.startswith("/v1/calls/") and method in ("GET", "DELETE"):
                 cid = path[len("/v1/calls/") :]

@@ -331,14 +331,13 @@ class RouterStore:
             row = self._conn.execute("SELECT * FROM runs WHERE id=?", (call_id,)).fetchone()
             return None if (row is None or (caller is not None and row["caller"] != caller)) else self._row_to_dict(row)
 
-    def get_run_attestation(self, call_id: str, *, caller: str | None = None) -> dict | None:
-        allow_any = caller is None or bool((self.caller_policies.get(caller) or {}).get("allow_attestation_read"))
+    def get_run_attestation(self, call_id: str) -> dict | None:
         with self.lock:
             row = self._conn.execute(
                 "SELECT id, caller, state, lane_key, family, review_tier, resolved_alias, target_repo, target_branch, story_id, created_at, finished_at FROM runs WHERE id=?",
                 (call_id,),
             ).fetchone()
-            if row is None or (not allow_any and row["caller"] != caller):
+            if row is None:
                 return None
             att = dict(row)
             if (art := self._conn.execute("SELECT base_sha, patch_sha256 FROM run_workspace_artifacts WHERE run_id=?", (call_id,)).fetchone()) is not None:

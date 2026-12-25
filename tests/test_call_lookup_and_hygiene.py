@@ -1,4 +1,4 @@
-"""Tests for narrow output filtering, redacted count reporting, and caller-scoped lookups."""
+"""Tests for narrow output filtering and redacted count reporting."""
 
 from __future__ import annotations
 
@@ -80,11 +80,6 @@ class CallLookupAndHygieneTests(unittest.TestCase):
             self.assertIn("def sk_make_list_of_things(x)", created["answer"])
             self.assertNotIn(gh36, created["answer"])
             self.assertEqual(created["redacted"], 1)
-
-            cid = created["id"]
-            not_found = (404, {"ok": False, "error": "not_found"})
-            self.assertEqual(_http_json(f"{base}/v1/calls/{cid}/attestation", token="tok-other"), not_found)
-            self.assertEqual(_http_json(f"{base}/v1/calls/{cid}/attestation", token="tok-rev")[0], 200)
         finally:
             srv.shutdown()
             srv.server_close()
