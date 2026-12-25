@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""Read-only multi-vendor auth expiry & hold alarm for sovagent.
+
+Never reads/prints/copies secret values, emails, or tokens. Alerts HQ via Agile Inbox MCP
+when expires_at (or Codex's ~8-day refresh threshold) has passed or is within the warn window,
+or when a lane is held by consecutive auth failures.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import re
+import sqlite3
+import time
+import urllib.request
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+DEFAULT_HOME = Path("/home/sovagent")
+DEFAULT_STATE = Path("/var/lib/sovworks/agent/vendor_auth_alarm_state.json")
+DEFAULT_LEDGER = Path("/var/lib/sovworks/agent/ledger.sqlite")
+DEFAULT_CLAUDE_RENEW_STATE = Path("/var/lib/sovworks/agent/claude_oauth_renew_state.json")
+DEFAULT_TOKEN_FILE = Path("/etc/sovworks/agile_token_agent_factory")
+AGILE_MCP_URL = "http://127.0.0.1:18780/mcp"
+
+CODEX_REFRESH_MAX_AGE_S = 7.95 * 86400.0
+WARN_BEFORE_S = 24 * 3600.0
+CURSOR_WARN_BEFORE_S = 14 * 86400.0
+ALERT_COOLDOWN_S = 6 * 3600.0
+_ISO_FRAC_RE = re.compile(r"(\.\d{6})\d+")
+
+
+def _iso(epoch_s: float | None) -> str:
+    if epoch_s is None or epoch_s <= 0:
+        return "unknown"
+    return datetime.fromtimestamp(epoch_s, tz=UTC).isoformat()
+
+
+def _parse_iso(value: Any) -> float | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    text = _ISO_FRAC_RE.sub(r"\1", text)
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.timestamp()
+
+
+def _num_epoch(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        return None
+    num = float(value)
+    return num / 1000.0 if num > 1e12 else num
+
+
+def _jwt_exp(token: Any) -> float | None:
+    if not isinstance(token, str) or token.count(".") != 2:
+        return None
+    seg = token.split(".")[1]
+    seg += "=" * (-len(seg) % 4)
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(seg))
+    except (ValueError, TypeError):
+        return None
+    return _num_epoch(claims.get("exp")) if isinstance(claims, dict) else None
+
+
+def _load_json_dict(path: Path) -> dict[str, Any] | None:
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def inspect_vendors(
+    host_home: Path,
+    *,
+    now: float | None = None,
+    claude_renew_state: Path | None = None,
+    ledger_path: Path | None = None,
+) -> list[dict[str, str]]:
+    """Return non-secret alert findings sorted by severity/vendor."""
+    ts = time.time() if now is None else float(now)
+    findings: list[dict[str, str]] = []
+
+    def add(vendor: str, severity: str, code: str, detail: str) -> None:
+        findings.append({"vendor": vendor, "severity": severity, "code": code, "detail": detail})
+
+    # Codex: check 7.95d refresh threshold (before ~8d auto-refresh replay) and access_token JWT exp.
+    codex_path = host_home / ".codex" / "auth.json"
+    codex = _load_json_dict(codex_path)
+    if codex is None:
+        add("codex", "critical", "auth_missing_or_unreadable", "missing or unreadable auth.json")
+    elif not (isinstance(codex.get("OPENAI_API_KEY"), str) and codex["OPENAI_API_KEY"].strip()):
+        lr = _parse_iso(codex.get("last_refresh"))
+        if lr is None:
+            add("codex", "critical", "missing_last_refresh", "last_refresh missing or unparsable")
+        else:
+            due = lr + CODEX_REFRESH_MAX_AGE_S
+            if ts >= due:
+                add("codex", "critical", "refresh_due", f"last_refresh={_iso(lr)} passed 7.95d gate at {_iso(due)}")
+            elif due - ts <= WARN_BEFORE_S:
+                add("codex", "warning", "refresh_due_soon", f"last_refresh={_iso(lr)} hits 7.95d gate at {_iso(due)}")
+        toks = codex.get("tokens") if isinstance(codex.get("tokens"), dict) else {}
+        exp = _jwt_exp(toks.get("access_token"))
+        if exp is None:
+            add("codex", "critical", "missing_access_exp", "access_token exp missing")
+        elif exp <= ts:
+            add("codex", "critical", "access_expired", f"access_token expired at {_iso(exp)}")
+        elif exp - ts <= WARN_BEFORE_S:
+            add("codex", "warning", "access_expiring_soon", f"access_token expires at {_iso(exp)}")
+
+    # Grok: check expires_at on every dict entry.
+    grok = _load_json_dict(host_home / ".grok" / "auth.json")
+    if grok is None:
+        add("grok", "critical", "auth_missing_or_unreadable", "missing or unreadable auth.json")
+    else:
+        exps = [_parse_iso(v.get("expires_at")) for v in grok.values() if isinstance(v, dict) and "expires_at" in v]
+        if not exps or any(e is None for e in exps):
+            add("grok", "critical", "missing_expires_at", "expires_at missing or unparsable")
+        else:
+            earliest = min(e for e in exps if e is not None)
+            if earliest <= ts:
+                add("grok", "critical", "expired", f"expires_at={_iso(earliest)} passed without renewal")
+            elif earliest - ts <= WARN_BEFORE_S:
+                add("grok", "warning", "expiring_soon", f"expires_at={_iso(earliest)}")
+
+    # Claude: check expiresAt, refreshTokenExpiresAt, and existing renew timer state.
+    claude = _load_json_dict(host_home / ".claude" / ".credentials.json")
+    if claude is None:
+        add("claude", "critical", "auth_missing_or_unreadable", "missing or unreadable .credentials.json")
+    else:
+        oa = claude.get("claudeAiOauth") if isinstance(claude.get("claudeAiOauth"), dict) else {}
+        exp = _num_epoch(oa.get("expiresAt"))
+        rexp = _num_epoch(oa.get("refreshTokenExpiresAt"))
+        if exp is None or exp <= ts:
+            add("claude", "critical", "access_expired", f"expiresAt={_iso(exp)}")
+        elif exp - ts <= WARN_BEFORE_S:
+            add("claude", "warning", "access_expiring_soon", f"expiresAt={_iso(exp)}")
+        if rexp is not None and rexp <= ts:
+            add("claude", "critical", "refresh_expired", f"refreshTokenExpiresAt={_iso(rexp)}")
+        elif rexp is not None and rexp - ts <= CURSOR_WARN_BEFORE_S:
+            add("claude", "warning", "refresh_expiring_soon", f"refreshTokenExpiresAt={_iso(rexp)}")
+    if claude_renew_state is not None and claude_renew_state.is_file():
+        rst = _load_json_dict(claude_renew_state) or {}
+        if int(rst.get("consecutive_failures") or 0) > 0:
+            add("claude", "warning", "renew_failures", f"consecutive_failures={int(rst.get('consecutive_failures') or 0)}")
+
+    # Cursor: JWT exp on accessToken and refreshToken.
+    cursor = _load_json_dict(host_home / "cursor-lane-home" / ".config" / "cursor" / "auth.json")
+    if cursor is None:
+        add("cursor", "critical", "auth_missing_or_unreadable", "missing or unreadable auth.json")
+    else:
+        for field in ("accessToken", "refreshToken"):
+            exp = _jwt_exp(cursor.get(field))
+            if exp is None:
+                add("cursor", "warning", f"missing_{field}_exp", f"{field} exp missing")
+            elif exp <= ts:
+                add("cursor", "critical", f"{field}_expired", f"{field} expired at {_iso(exp)}")
+            elif exp - ts <= CURSOR_WARN_BEFORE_S:
+                add("cursor", "warning", f"{field}_expiring_soon", f"{field} expires at {_iso(exp)}")
+
+    # Muse & agy: presence checks only (no expiry field / opaque token).
+    if _load_json_dict(host_home / ".config" / "muse" / "auth.json") is None:
+        add("muse", "warning", "auth_missing_or_unreadable", "missing or unreadable muse auth.json")
+    agy_path = host_home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+    if agy_path.is_symlink() or not agy_path.is_file() or agy_path.stat().st_size <= 0:
+        add("agy", "warning", "auth_missing_or_empty", "missing or empty antigravity-oauth-token")
+
+    # Optional read-only check of auth_failure_holds in sov-agent ledger.
+    if ledger_path is not None and ledger_path.is_file():
+        try:
+            conn = sqlite3.connect(f"file:{ledger_path}?mode=ro", uri=True)
+            has_tbl = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='auth_failure_holds'"
+            ).fetchone()
+            if has_tbl:
+                for lane_key, streak, held_until, reason in conn.execute(
+                    "SELECT lane_key, streak, held_until, reason FROM auth_failure_holds WHERE held_until > ?",
+                    (ts,),
+                ).fetchall():
+                    add(str(lane_key), "critical", str(reason), f"streak={int(streak)} held_until={_iso(float(held_until))}")
+            conn.close()
+        except sqlite3.Error:
+            add("ledger", "warning", "ledger_unreadable", "could not inspect auth_failure_holds")
+
+    return findings
+
+
+def _post_hq(token_file: Path, topic: str, body: str) -> None:
+    tok = token_file.read_text(encoding="utf-8").strip()
+    payload = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "post_handoff",
+            "arguments": {"recipient": "hq", "topic": topic, "body": body, "ref_id": "grok-login-20261224"},
+        },
+    }
+    req = urllib.request.Request(
+        AGILE_MCP_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        resp.read()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--home", type=Path, default=DEFAULT_HOME)
+    parser.add_argument("--state", type=Path, default=DEFAULT_STATE)
+    parser.add_argument("--ledger", type=Path, default=DEFAULT_LEDGER)
+    parser.add_argument("--claude-renew-state", type=Path, default=DEFAULT_CLAUDE_RENEW_STATE)
+    parser.add_argument("--token-file", type=Path, default=DEFAULT_TOKEN_FILE)
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args(argv)
+
+    now = time.time()
+    findings = inspect_vendors(
+        args.home, now=now, claude_renew_state=args.claude_renew_state, ledger_path=args.ledger
+    )
+    if args.dry_run:
+        print(json.dumps({"ts": _iso(now), "findings": findings}, indent=2))
+        return 1 if any(f["severity"] == "critical" for f in findings) else 0
+
+    prev = _load_json_dict(args.state) or {}
+    last_sent = float(prev.get("last_alert_epoch") or 0.0)
+    last_sig = str(prev.get("last_signature") or "")
+    sig = json.dumps([(f["vendor"], f["severity"], f["code"]) for f in findings], sort_keys=True)
+    if findings and (sig != last_sig or now - last_sent >= ALERT_COOLDOWN_S):
+        lines = [f"- [{f['severity']}] {f['vendor']}: {f['code']} ({f['detail']})" for f in findings]
+        _post_hq(args.token_file, "Vendor auth expiry / hold alarm on sov-factory", "\n".join(lines))
+        args.state.parent.mkdir(parents=True, exist_ok=True)
+        args.state.write_text(
+            json.dumps({"last_alert_epoch": now, "last_signature": sig, "count": len(findings)}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    return 1 if any(f["severity"] == "critical" for f in findings) else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -145,7 +145,7 @@ class TestRankedJobProfiles(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, 403)
                 self.assertIn("forbidden", ctx.exception.read().decode())
 
-            # When an allowed lane matches but is full, caller still gets HTTP 503 (not 403)
+            # When an allowed lane matches but is full, caller gets HTTP 429 login_busy (never 503 unavailable or 403)
             code_hold, _ = store.submit_call("grok_only", "hold_grok", select={"alias": "legacy_single"}, wait_s=0.0)
             self.assertEqual(code_hold, 202)
             self.assertTrue(started.wait(timeout=2.0))
@@ -156,7 +156,10 @@ class TestRankedJobProfiles(unittest.TestCase):
             )
             with self.assertRaises(urllib.error.HTTPError) as ctx:
                 urllib.request.urlopen(full_req, timeout=5)
-            self.assertEqual(ctx.exception.code, 503)
+            self.assertEqual(ctx.exception.code, 429)
+            body = json.loads(ctx.exception.read().decode())
+            ctx.exception.close()
+            self.assertEqual(body["error"], "login_busy")
         finally:
             gate.set()
             srv.shutdown()
