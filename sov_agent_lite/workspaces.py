@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import math
 import os
 import re
@@ -313,53 +312,56 @@ def populate_workspace(
         return {"mode": "single", "repo": spec["repo"], "base_sha": base_sha}
 
 
+from .collector import collect_changes_isolated
+
+
+def trusted_git_tempdir():
+    return tempfile.TemporaryDirectory(prefix="sov-tgit-")
+
+
+def snapshot_trusted_git_dir(ws_path: Path, dst_parent: Path) -> Path:
+    """Copy initial host-created .git directory outside the sandbox before execution."""
+    src = ws_path / ".git"
+    if src.is_symlink() or not src.is_dir():
+        raise PermissionError("workspace_git_dir_tampered")
+    dst = dst_parent / "trusted.git"
+    shutil.copytree(src, dst, symlinks=True)
+    return dst
+
+
 def capture_workspace_changes(
     ws_path: Path,
     *,
     base_sha: str,
     max_patch_bytes: int = MAX_WORKSPACE_PATCH_BYTES,
+    trusted_git_dir: Path | None = None,
 ) -> dict:
     root = ws_path.resolve(strict=True)
-    git_dir = root / ".git"
-    if git_dir.is_symlink() or not git_dir.is_dir():
+    if trusted_git_dir is not None:
+        return collect_changes_isolated(
+            root, trusted_git_dir=trusted_git_dir, base_sha=base_sha, max_patch_bytes=max_patch_bytes
+        )
+    # Direct callers without a pre-execution snapshot still run strictly inside the isolated collector.
+    src_git = root / ".git"
+    if src_git.is_symlink() or not src_git.is_dir():
         raise PermissionError("workspace_git_dir_tampered")
-    git_cfg = git_dir / "config"
-    if git_cfg.is_symlink():
-        raise PermissionError("workspace_git_config_symlink")
-    git_cfg.write_text("[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tfsmonitor = false\n\thooksPath = /dev/null\n", encoding="utf-8")
-    with tempfile.TemporaryDirectory(prefix="sov-gitcfg-") as cfg_dir:
-        env = _git_env_with_safe_dir(Path(cfg_dir) / "gitconfig")
-        untracked_raw = _run_git(["ls-files", "--others", "--exclude-standard", "-z"], cwd=root, env=env)
-        untracked = [p for p in untracked_raw.split("\x00") if p and not p.startswith("__pycache__/") and "/__pycache__/" not in p and not p.endswith(".pyc")]
-        for rel in untracked:
-            candidate = root / rel
-            if candidate.is_symlink():
-                raise PermissionError(f"workspace_symlink_forbidden:{rel}")
-            if not candidate.resolve().is_relative_to(root):
-                raise PermissionError(f"workspace_path_escape:{rel}")
-        if untracked:
-            _run_git(["add", "-N", "--", *untracked], cwd=root, env=env)
-        names_raw = _run_git(["diff", "--no-renames", "--name-only", "-z", base_sha], cwd=root, env=env)
-        changed = []
-        for rel in names_raw.split("\x00"):
-            if not rel or rel.startswith("__pycache__/") or "/__pycache__/" in rel or rel.endswith(".pyc"):
-                continue
-            cand = root / rel
-            if cand.is_symlink():
-                raise PermissionError(f"workspace_symlink_forbidden:{rel}")
-            changed.append(rel)
-        if not changed:
-            return {"base_sha": base_sha, "changed_files": [], "patch": "", "patch_sha256": hashlib.sha256(b"").hexdigest()}
-        patch = _run_git(["diff", "--no-renames", "--no-ext-diff", "--no-textconv", base_sha, "--", *changed], cwd=root, env=env)
-        patch_bytes = patch.encode("utf-8")
-        if len(patch_bytes) > max_patch_bytes:
-            raise ValueError("workspace_patch_too_large")
-        return {
-            "base_sha": base_sha,
-            "changed_files": changed,
-            "patch": patch,
-            "patch_sha256": hashlib.sha256(patch_bytes).hexdigest(),
-        }
+    for rel in ("commondir", "config.worktree", "objects/info/alternates", "info/attributes", "info/grafts"):
+        t = src_git / rel
+        if t.is_symlink() or t.exists():
+            raise PermissionError(f"workspace_git_entry_forbidden:{rel}")
+    for entry in src_git.rglob("*"):
+        if entry.is_symlink():
+            raise PermissionError("workspace_git_symlink_forbidden")
+    with tempfile.TemporaryDirectory(prefix="sov-tgit-") as tmp:
+        tgit = snapshot_trusted_git_dir(root, Path(tmp))
+        (tgit / "config").write_text(
+            "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n"
+            f"\tfsmonitor = false\n\thooksPath = {os.devnull}\n\tattributesFile = {os.devnull}\n",
+            encoding="utf-8",
+        )
+        return collect_changes_isolated(
+            root, trusted_git_dir=tgit, base_sha=base_sha, max_patch_bytes=max_patch_bytes
+        )
 
 
 class AuthorWorkspace:

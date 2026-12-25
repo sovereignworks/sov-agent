@@ -257,14 +257,17 @@ def _extract_error(text: str) -> str:
     return ""
 
 
+_JSON_OUTPUT_CLIENTS = frozenset({"codex", "claude", "cursor", "grok", "grok-build", "agy", "muse"})
+
+
 def extract_session_and_answer(client: str, stdout: str) -> tuple[str | None, str]:
     text = stdout or ""
     if not text.strip():
         return (None, "")
+    client = str(client or "").strip().lower()
     objects = _parse_objects(text)
     if not objects:
-        return (None, text.strip())
-    client = str(client or "").strip().lower()
+        return (None, "") if client in _JSON_OUTPUT_CLIENTS else (None, text.strip())
     session_id = provider_session_id = None
     answer = final_answer = agy_answer = ""
     codex_messages: list[str] = []
@@ -461,9 +464,17 @@ def execute_vendor_lane(
     else:
         session_id, answer = extract_session_and_answer(client, raw_output)
         answer = answer.encode("utf-8", "replace").decode("utf-8")
-        structured_err = _extract_error(raw_output) if not answer.strip() else ""
-        if not structured_err and client in ("grok", "grok-build") and recorder is not None and recorder.grok_refused_tools:
+        err_from_json = _extract_error(raw_output)
+        if client in _JSON_OUTPUT_CLIENTS and not answer.strip() and raw_output.strip() and not _parse_objects(raw_output):
+            structured_err = f"{client}_non_json_output: {raw_output.strip()[:200]}"
+        elif err_from_json:
+            structured_err = err_from_json
+        elif client in ("grok", "grok-build") and recorder is not None and recorder.grok_refused_tools:
             structured_err = "grok_tool_refused:" + ",".join(dict.fromkeys(recorder.grok_refused_tools))
+        elif client in _JSON_OUTPUT_CLIENTS and not answer.strip() and result.get("ok"):
+            structured_err = f"{client}_empty_output"
+        else:
+            structured_err = ""
         if not structured_err and client == "cursor" and not result.get("ok"):
             raw_err = (str(result.get("error") or "") + " " + raw_output).strip()
             low_raw = raw_err.lower()

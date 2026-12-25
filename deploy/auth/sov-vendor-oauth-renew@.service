@@ -1,0 +1,16 @@
+[Unit]
+Description=SovWorks Host-Side Locked Vendor OAuth Renewal (%i, outside bwrap)
+After=network-online.target sovworks-agile.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=sovagent
+Group=sovagent
+WorkingDirectory=/tmp
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/home/sovagent /var/lib/sovworks/agent
+ExecStart=/usr/bin/python3 /usr/local/sbin/sov-vendor-oauth-renew %i
