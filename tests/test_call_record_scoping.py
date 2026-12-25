@@ -33,9 +33,17 @@ class CallRecordScopingTests(unittest.TestCase):
         store = RouterStore(
             ":memory:", lanes,
             executor=lambda *_a, **_kw: {"ok": True, "state": "done", "answer": "ok", "error": ""},
-            caller_policies={"owner": {}, "other": {}, "reviewer": {"allow_attestation_read": True}},
+            caller_policies={
+                "owner": {}, "other": {}, "reviewer": {"allow_attestation_read": True},
+                "bad_str": {"allow_attestation_read": "true"},
+                "bad_int": {"allow_attestation_read": 1},
+                "bad_list": {"allow_attestation_read": ["yes"]},
+            },
         )
-        srv = create_server(store, {"tok-owner": "owner", "tok-other": "other", "tok-rev": "reviewer"})
+        srv = create_server(store, {
+            "tok-owner": "owner", "tok-other": "other", "tok-rev": "reviewer",
+            "tok-str": "bad_str", "tok-int": "bad_int", "tok-list": "bad_list",
+        })
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         base = f"http://127.0.0.1:{srv.server_port}"
         try:
@@ -51,6 +59,8 @@ class CallRecordScopingTests(unittest.TestCase):
             self.assertEqual(_http_json(f"{base}/v1/calls/{cid}", token="tok-other"), not_found)
             self.assertEqual(_http_json(f"{base}/v1/calls/{cid}/attestation", token="tok-other"), not_found)
             self.assertEqual(_http_json(f"{base}/v1/calls/{cid}", token="tok-other", method="DELETE"), not_found)
+            for bad_tok in ("tok-str", "tok-int", "tok-list"):
+                self.assertEqual(_http_json(f"{base}/v1/calls/{cid}/attestation", token=bad_tok), not_found)
             self.assertEqual(_http_json(f"{base}/v1/calls/{cid}/attestation", token="tok-rev")[0], 200)
             self.assertEqual(_http_json(f"{base}/v1/calls/{cid}", token="tok-rev"), not_found)
             self.assertEqual(_http_json(f"{base}/v1/calls/{cid}", token="tok-rev", method="DELETE"), not_found)
