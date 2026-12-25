@@ -161,6 +161,9 @@ class RouterStore:
         self.ro_bind_paths = mcp_inject.normalize_ro_bind_paths(ro_binds)
         self.aliases = _normalize_aliases(aliases)
         self.lock = threading.RLock()
+        self._slot_cond = threading.Condition(self.lock)
+        self._login_queue = auth_gate.LoginWaitQueue()
+        self._active_workers: set[str] = set()
         self._events: dict[str, threading.Event] = {}
         self._threads: set[threading.Thread] = set()
         if self.db_path != ":memory:":
@@ -260,6 +263,7 @@ class RouterStore:
         backoffs = resilience.active_lane_backoffs(self._conn)
         matched_disallowed = matched_allowed = False
         auth_blocked_reason: str | None = None
+        busy_info: tuple[str, int, int] | None = None
         for sel in candidates:
             if (allowed_clients is not None and sel.get("client") and sel["client"] not in allowed_clients) or (allowed_models is not None and sel.get("model") and sel["model"] not in allowed_models):
                 matched_disallowed = True
@@ -285,12 +289,18 @@ class RouterStore:
                 if n >= lane.workers and resilience.reap_expired_running(self._conn, on_kill=lambda pgid, ticks: kill_process_group(pgid, grace_s=0.1, expected_ticks=ticks)):
                     n = int(self._conn.execute("SELECT count(*) AS n FROM runs WHERE lane_key=? AND state IN ('running', 'cancelling')", (lane.key,)).fetchone()["n"])
                 login_cap = self.login_workers.get(login_key)
-                if login_cap is not None and n < lane.workers and auth_gate.login_scope_running_count(self._conn, login_key) >= login_cap:
-                    continue
+                if login_cap is not None and n < lane.workers:
+                    login_n = auth_gate.login_scope_running_count(self._conn, login_key)
+                    if login_n >= login_cap:
+                        busy_info = busy_info or (login_key, login_n, login_cap)
+                        continue
                 if n < lane.workers:
                     return lane
+                busy_info = busy_info or (login_key, n, lane.workers)
         if matched_disallowed and not matched_allowed:
             raise PermissionError("lane_not_allowed_for_caller")
+        if busy_info is not None:
+            raise auth_gate.LoginBusyError(busy_info[0], busy_info[1], busy_info[2], self._login_queue.waiting(busy_info[0]))
         if auth_blocked_reason is not None:
             raise _NoCapacity(f"auth_unavailable:{auth_blocked_reason}")
         raise _NoCapacity("no_capacity")
@@ -338,9 +348,13 @@ class RouterStore:
             if row["state"] in ("running", "cancelling"):
                 if row["child_pgid"]:
                     kill_process_group(row["child_pgid"], grace_s=0.1, expected_ticks=row["child_start_ticks"])
-                self._conn.execute("UPDATE runs SET state='cancelled', error='cancelled', updated_at=?, finished_at=? WHERE id=?", (now, now, call_id))
-                if call_id in self._events:
-                    self._events[call_id].set()
+                if call_id in self._active_workers:
+                    self._conn.execute("UPDATE runs SET state='cancelling', updated_at=? WHERE id=?", (now, call_id))
+                else:
+                    self._conn.execute("UPDATE runs SET state='cancelled', error='cancelled', updated_at=?, finished_at=? WHERE id=?", (now, now, call_id))
+                    if (ev := self._events.get(call_id)) is not None:
+                        ev.set()
+                    self._slot_cond.notify_all()
             return self._row_to_dict(self._conn.execute("SELECT * FROM runs WHERE id=?", (call_id,)).fetchone())
 
     def capacity_snapshot(self) -> dict:
@@ -371,7 +385,7 @@ class RouterStore:
 
     def submit_call(
         self, caller: str, prompt: str, *, select: dict | None = None, exclude_family: str | None = None,
-        idempotency_key: str | None = None, wait_s: float = 0.0, timeout_s: float = 60.0,
+        idempotency_key: str | None = None, wait_s: float = 0.0, queue_wait_s: float = 0.0, timeout_s: float = 60.0,
         deadline_s: float | None = None, resume_session_id: str | None = None, effort: str | None = None,
         writable_workspace: bool = False, target_repo: str | None = None, target_branch: str | None = None,
         story_id: str | None = None, workspace_repo: str | None = None, workspace_ref: str | None = None,
@@ -381,6 +395,7 @@ class RouterStore:
         validated_att = validate_attachments(attachments)
         if deadline_s is not None:
             timeout_s = deadline_s
+        queue_wait_s = auth_gate.validate_queue_wait_s(queue_wait_s)
         if isinstance(wait_s, bool) or not isinstance(wait_s, (int, float)) or not math.isfinite(wait_s) or not 0 <= wait_s <= 60.0:
             raise ValueError("invalid_timeout")
         if type(writable_workspace) is not bool:
@@ -421,9 +436,11 @@ class RouterStore:
                     assert row_dict is not None
                     return 200, row_dict
             resilience.enforce_caller_daily_cap(self._conn, caller, policy if isinstance(policy, dict) else None, now=now)
-            # Atomic barrier: hold LOCK_SH across final lane readiness check + INSERT INTO runs
-            # so a concurrent renewer acquiring LOCK_EX always sees this running row (and cannot race).
-            lane = self._choose_lane(resolved_candidates, exclude_family, caller=caller, writable_workspace=writable_workspace, po_call=po_call, has_attachments=bool(validated_att))
+            lane = auth_gate.wait_for_login_slot(
+                self._slot_cond, self._login_queue,
+                lambda: self._choose_lane(resolved_candidates, exclude_family, caller=caller, writable_workspace=writable_workspace, po_call=po_call, has_attachments=bool(validated_att)),
+                queue_wait_s=queue_wait_s, clock=time.monotonic,
+            )
             with auth_gate.hold_login_admission_shared(lane.client, self.renew_lock_dir) as acquired:
                 if not acquired:
                     raise _NoCapacity("auth_unavailable:login_renewal_in_progress")
@@ -444,6 +461,7 @@ class RouterStore:
             self._events[call_id] = ev
             trace_meta = {"call_id": call_id, "caller": caller, "lane_key": lane.key, "resolved_alias": resolved_alias, "story_id": story_id, "target_repo": target_repo, "writable_workspace": writable_workspace, "attachment_count": len(validated_att)}
             t = threading.Thread(target=self._run_worker, args=(call_id, lane, prompt, timeout_s, resume_session_id, effort, writable_workspace, workspace_spec, policy, call_agile_mcp, trace_path, trace_meta, validated_att), daemon=True)
+            self._active_workers.add(call_id)
             self._threads.add(t)
             t.start()
 
@@ -506,34 +524,14 @@ class RouterStore:
             result = {"ok": False, "state": "failed", "answer": "", "error": err, "session_id": None}
 
         now = time.time()
-        state = str(result.get("state") or ("done" if result.get("ok") else "failed"))
         with self.lock:
-            cur = self._conn.execute("SELECT state FROM runs WHERE id=?", (call_id,)).fetchone()
-            if cur is not None and cur["state"] == "running":
-                def _s_int(val) -> int:
-                    return min(val, (1 << 63) - 1) if type(val) is int and val >= 0 else 0
-
-                err_redacted, ans_text = redact_log_text(str(result.get("error") or "")), str(result.get("answer") or "")
-                self._conn.execute(
-                    "UPDATE runs SET state=?, answer=?, error=?, session_id=?, input_tokens=?, output_tokens=?, cache_read_tokens=?, tool_calls=?, tool_errors=?, trace_path=COALESCE(?, trace_path), updated_at=?, finished_at=? WHERE id=?",
-                    (
-                        state, ans_text, err_redacted, result.get("session_id"),
-                        _s_int(result.get("input_tokens")), _s_int(result.get("output_tokens")), _s_int(result.get("cache_read_tokens")),
-                        _s_int(result.get("tool_calls")), _s_int(result.get("tool_errors")), result.get("trace_path"), now, now, call_id,
-                    ),
-                )
-                resilience.record_run_outcome(
-                    self._conn, lane_key=lane.key, login_key=auth_gate.login_scope_key(lane.client),
-                    state=state, err_redacted=err_redacted, ans_text=ans_text,
-                    auth_mtime=(auth_gate.auth_file_mtime(lane.client, self.auth_check_home) if self.auth_check_home is not None else None),
-                    now=now,
-                )
-                if "workspace_patch" in result:
-                    self._conn.execute(
-                        "INSERT OR REPLACE INTO run_workspace_artifacts (run_id, base_sha, changed_files_json, patch, patch_sha256) VALUES (?, ?, ?, ?, ?)",
-                        (call_id, result.get("workspace_base_sha"), json.dumps(result.get("changed_files") or []), str(result.get("workspace_patch") or ""), result.get("workspace_patch_sha256")),
-                    )
-            ev = self._events.pop(call_id, None)
-            if ev is not None:
+            resilience.finalize_run_row(
+                self._conn, call_id=call_id, lane_key=lane.key, login_key=auth_gate.login_scope_key(lane.client),
+                result=result, redact_fn=redact_log_text, now=now,
+                auth_mtime=(auth_gate.auth_file_mtime(lane.client, self.auth_check_home) if self.auth_check_home is not None else None),
+            )
+            self._active_workers.discard(call_id)
+            if (ev := self._events.pop(call_id, None)) is not None:
                 ev.set()
             self._threads.discard(threading.current_thread())
+            self._slot_cond.notify_all()

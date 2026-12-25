@@ -258,7 +258,7 @@ class AuthGateTests(unittest.TestCase):
         finally:
             store.close()
 
-    def test_codex_per_login_concurrency_cap_defaults_to_one(self) -> None:
+    def test_codex_per_login_concurrency_cap_from_config(self) -> None:
         import threading
 
         _write(
@@ -277,13 +277,13 @@ class AuthGateTests(unittest.TestCase):
             LaneSpec(client="codex", service="openai-sub", model="gpt-model-a", workers=2),
             LaneSpec(client="codex", service="openai-sub", model="gpt-model-b", workers=2),
         ]
-        store = RouterStore(":memory:", lanes, executor=slow_exec, auth_check_home=self.home)
+        store = RouterStore(":memory:", lanes, executor=slow_exec, auth_check_home=self.home, login_workers={"codex": 1})
         try:
             code, row = store.submit_call("caller", "first", select={"model": "gpt-model-a"}, wait_s=0.0)
             self.assertEqual(code, 202)
             self.assertTrue(entered.wait(timeout=2.0))
-            # Even though model B has workers=2 free, login:codex cap=1 blocks a 2nd concurrent call.
-            with self.assertRaises(LookupError):
+            # Even though model B has workers=2 free, configured login:codex cap=1 blocks a 2nd concurrent call.
+            with self.assertRaises(auth_gate.LoginBusyError):
                 store.submit_call("caller", "second", select={"model": "gpt-model-b"}, wait_s=0.0)
             release.set()
             deadline = time.time() + 3.0
@@ -479,8 +479,8 @@ class AuthGateTests(unittest.TestCase):
 
         from sov_agent_lite import resilience
 
-        self.assertEqual(auth_gate.normalize_login_workers(None), {"login:codex": 1})
-        self.assertEqual(auth_gate.normalize_login_workers({"grok": 2, "login:claude": 3}), {"login:codex": 1, "login:grok": 2, "login:claude": 3})
+        self.assertEqual(auth_gate.normalize_login_workers(None), {})
+        self.assertEqual(auth_gate.normalize_login_workers({"grok": 2, "login:claude": 3}), {"login:grok": 2, "login:claude": 3})
         with self.assertRaises(ValueError):
             auth_gate.normalize_login_workers({"codex": True})
         conn = sqlite3.connect(":memory:")

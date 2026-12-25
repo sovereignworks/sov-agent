@@ -9,12 +9,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 from . import __version__
+from .auth_gate import LoginBusyError, validate_queue_wait_s
 from .resilience import DailyCapExceeded
 from .router import RouterStore
 
 _ALLOWED_SUBMIT_KEYS = frozenset({
     "prompt", "select", "input_tiers", "exclude_family", "idempotency_key",
-    "wait_s", "timeout_s", "deadline_s", "resume_session_id", "effort",
+    "wait_s", "queue_wait_s", "timeout_s", "deadline_s", "resume_session_id", "effort",
     "writable_workspace", "target_repo", "target_branch", "story_id",
     "workspace_repo", "workspace_ref", "workspace_repos", "workspace_patch",
     "attachments",
@@ -60,6 +61,8 @@ def _submit(store: RouterStore, caller: str, data: dict) -> tuple[int, dict]:
             val = data[key]
             if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or not 1.0 <= val <= 14400.0:
                 raise ValueError("invalid_timeout")
+    if "queue_wait_s" in data:
+        validate_queue_wait_s(data["queue_wait_s"])
     wait_s = data.get("wait_s", 0.0)
     if isinstance(wait_s, bool) or not isinstance(wait_s, (int, float)) or not math.isfinite(wait_s) or not 0 <= wait_s <= 60.0:
         raise ValueError("invalid_timeout")
@@ -141,8 +144,11 @@ def create_server(
                 payload = json.dumps(result).encode("utf-8")
             except Exception as exc:  # noqa: BLE001
                 status, error = 500, "internal_error"
+                body_obj: dict | None = None
                 if isinstance(exc, _HTTPError):
                     status, error = exc.status, exc.error
+                elif isinstance(exc, LoginBusyError):
+                    status, body_obj = 429, exc.to_payload()
                 elif isinstance(exc, DailyCapExceeded):
                     status, error = 429, "daily_call_cap_exceeded"
                 elif isinstance(exc, PermissionError):
@@ -153,7 +159,7 @@ def create_server(
                     status, error = 400, str(exc) or "invalid_request"
                 elif isinstance(exc, RuntimeError) and str(exc) == "idempotency_conflict":
                     status, error = 409, "idempotency_conflict"
-                payload = json.dumps({"ok": False, "error": error}).encode("utf-8")
+                payload = json.dumps(body_obj if body_obj is not None else {"ok": False, "error": error}).encode("utf-8")
             try:
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")

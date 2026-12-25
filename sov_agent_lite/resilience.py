@@ -272,3 +272,48 @@ def record_run_outcome(
         auth_mtime=auth_mtime,
         now=now,
     )
+
+
+def finalize_run_row(
+    conn: sqlite3.Connection,
+    *,
+    call_id: str,
+    lane_key: str,
+    login_key: str,
+    result: dict,
+    redact_fn,
+    auth_mtime: float | None,
+    now: float,
+) -> None:
+    """Persist final run outcome (or complete a pending cancellation) once worker has exited."""
+    cur = conn.execute("SELECT state FROM runs WHERE id=?", (call_id,)).fetchone()
+    if cur is None:
+        return
+    if cur["state"] == "cancelling":
+        conn.execute("UPDATE runs SET state='cancelled', error='cancelled', updated_at=?, finished_at=? WHERE id=?", (now, now, call_id))
+        return
+    if cur["state"] != "running":
+        return
+
+    def _s_int(val: object) -> int:
+        return min(val, (1 << 63) - 1) if type(val) is int and val >= 0 else 0
+
+    state = str(result.get("state") or ("done" if result.get("ok") else "failed"))
+    err_redacted, ans_text = redact_fn(str(result.get("error") or "")), str(result.get("answer") or "")
+    conn.execute(
+        "UPDATE runs SET state=?, answer=?, error=?, session_id=?, input_tokens=?, output_tokens=?, cache_read_tokens=?, tool_calls=?, tool_errors=?, trace_path=COALESCE(?, trace_path), updated_at=?, finished_at=? WHERE id=?",
+        (
+            state, ans_text, err_redacted, result.get("session_id"),
+            _s_int(result.get("input_tokens")), _s_int(result.get("output_tokens")), _s_int(result.get("cache_read_tokens")),
+            _s_int(result.get("tool_calls")), _s_int(result.get("tool_errors")), result.get("trace_path"), now, now, call_id,
+        ),
+    )
+    record_run_outcome(
+        conn, lane_key=lane_key, login_key=login_key, state=state,
+        err_redacted=err_redacted, ans_text=ans_text, auth_mtime=auth_mtime, now=now,
+    )
+    if "workspace_patch" in result:
+        conn.execute(
+            "INSERT OR REPLACE INTO run_workspace_artifacts (run_id, base_sha, changed_files_json, patch, patch_sha256) VALUES (?, ?, ?, ?, ?)",
+            (call_id, result.get("workspace_base_sha"), json.dumps(result.get("changed_files") or []), str(result.get("workspace_patch") or ""), result.get("workspace_patch_sha256")),
+        )

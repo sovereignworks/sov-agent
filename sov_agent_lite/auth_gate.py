@@ -6,8 +6,10 @@ Never copies, modifies, logs, or returns any credential, token, email, or secret
 from __future__ import annotations
 
 import base64
+import collections
 import fcntl
 import json
+import math
 import re
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -19,7 +21,72 @@ from typing import Any
 CODEX_REFRESH_MAX_AGE_S = 7.95 * 86400.0
 CODEX_RENEW_READY_AGE_S = 8.0 * 86400.0 + 120.0
 DEFAULT_EXPIRY_MARGIN_S = 60.0
+MAX_QUEUE_WAIT_S = 600.0
 DEFAULT_RENEW_LOCK_DIR = Path("/var/lib/sovworks/agent")
+
+
+class LoginBusyError(RuntimeError):
+    """Raised when a login or lane is at capacity and queue_wait_s is exhausted."""
+
+    def __init__(self, login: str, running: int, limit: int, waiting: int = 0) -> None:
+        self.login = login.split(":", 1)[1] if login.startswith("login:") else login
+        self.running = int(running)
+        self.limit = int(limit)
+        self.waiting = int(waiting)
+        super().__init__(f"login_busy:{self.login}:{self.running}/{self.limit}:waiting={self.waiting}")
+
+    def to_payload(self) -> dict[str, object]:
+        msg = f"busy {self.running} of {self.limit}"
+        if self.waiting:
+            msg = f"{msg} ({self.waiting} waiting)"
+        return {
+            "ok": False,
+            "error": "login_busy",
+            "login": self.login,
+            "running": self.running,
+            "limit": self.limit,
+            "waiting": self.waiting,
+            "message": msg,
+        }
+
+
+def validate_queue_wait_s(value: object) -> float:
+    """Validate optional per-login FIFO wait limit (seconds)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 0.0 <= value <= MAX_QUEUE_WAIT_S:
+        raise ValueError("invalid_timeout")
+    return float(value)
+
+
+class LoginWaitQueue:
+    """Per-login FIFO waiter registry guarded by the caller's condition lock."""
+
+    def __init__(self) -> None:
+        self._queues: dict[str, collections.deque[object]] = {}
+
+    def enqueue(self, login_key: str) -> object:
+        ticket = object()
+        self._queues.setdefault(login_key, collections.deque()).append(ticket)
+        return ticket
+
+    def is_head(self, login_key: str, ticket: object) -> bool:
+        q = self._queues.get(login_key)
+        return bool(q) and q[0] is ticket
+
+    def remove(self, login_key: str, ticket: object) -> int:
+        q = self._queues.get(login_key)
+        if not q:
+            return 0
+        try:
+            q.remove(ticket)
+        except ValueError:
+            pass
+        if not q:
+            self._queues.pop(login_key, None)
+            return 0
+        return len(q)
+
+    def waiting(self, login_key: str) -> int:
+        return len(self._queues.get(login_key, ()))
 
 _ISO_FRAC_RE = re.compile(r"(\.\d{6})\d+")
 
@@ -276,8 +343,8 @@ def client_capacity_auth_state(
 
 
 def normalize_login_workers(login_workers: dict[str, int] | None) -> dict[str, int]:
-    """Normalize per-login concurrency caps, defaulting Codex to 1."""
-    out: dict[str, int] = {"login:codex": 1}
+    """Normalize per-login concurrency caps purely from configuration."""
+    out: dict[str, int] = {}
     if not isinstance(login_workers, dict):
         return out
     for k, v in login_workers.items():
@@ -286,6 +353,44 @@ def normalize_login_workers(login_workers: dict[str, int] | None) -> dict[str, i
         key = str(k).strip().lower()
         out[key if key.startswith("login:") else login_scope_key(key)] = v
     return out
+
+
+def wait_for_login_slot(cond, queue: LoginWaitQueue, choose_fn, *, queue_wait_s: float, clock):
+    """Acquire a lane immediately or wait in FIFO order per login until queue_wait_s expires."""
+    ticket: object | None = None
+    wait_login: str | None = None
+    deadline: float | None = None
+    try:
+        while True:
+            try:
+                return choose_fn()
+            except LoginBusyError as busy:
+                if queue_wait_s <= 0.0:
+                    raise
+                if ticket is None:
+                    wait_login = login_scope_key(busy.login)
+                    deadline = clock() + queue_wait_s
+                    ticket = queue.enqueue(wait_login)
+                assert wait_login is not None and deadline is not None
+                remaining = deadline - clock()
+                if remaining <= 0.0:
+                    waiting = queue.remove(wait_login, ticket)
+                    ticket = None
+                    cond.notify_all()
+                    raise LoginBusyError(busy.login, busy.running, busy.limit, waiting) from None
+                cond.wait(timeout=remaining)
+                while not queue.is_head(wait_login, ticket):
+                    remaining = deadline - clock()
+                    if remaining <= 0.0:
+                        waiting = queue.remove(wait_login, ticket)
+                        ticket = None
+                        cond.notify_all()
+                        raise LoginBusyError(busy.login, busy.running, busy.limit, waiting) from None
+                    cond.wait(timeout=remaining)
+    finally:
+        if ticket is not None and wait_login is not None:
+            queue.remove(wait_login, ticket)
+            cond.notify_all()
 
 
 def login_scope_running_count(conn, login_key: str) -> int:
