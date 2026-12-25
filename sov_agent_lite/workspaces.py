@@ -159,9 +159,33 @@ def _resolve_mirror_path(mirror_root: Path, repo: str) -> Path:
     raise FileNotFoundError(f"mirror_not_found:{repo}")
 
 
+_HARDENED_GIT_ARGS = (
+    "-c", f"core.hooksPath={os.devnull}",
+    "-c", "core.fsmonitor=false",
+    "-c", "core.pager=cat",
+    "-c", "core.sshCommand=false",
+    "-c", f"core.attributesFile={os.devnull}",
+    "-c", "diff.external=",
+)
+_TRUSTED_GIT_CONFIG = (
+    "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n"
+    f"\tfsmonitor = false\n\thooksPath = {os.devnull}\n\tattributesFile = {os.devnull}\n"
+    "\tpager = cat\n\tsshCommand = false\n"
+    "[diff]\n\texternal =\n"
+    "[protocol]\n\tallow = never\n"
+)
+_FORBIDDEN_GIT_ENTRIES = (
+    "commondir",
+    "config.worktree",
+    "objects/info/alternates",
+    "info/attributes",
+    "info/grafts",
+)
+
+
 def _run_git(args: list[str], *, cwd: Path | None = None, env: dict[str, str], input_text: str | None = None, timeout_s: float = 120.0) -> str:
     proc = subprocess.run(
-        ["git", "-c", "core.hooksPath=" + os.devnull, *args],
+        ["git", *_HARDENED_GIT_ARGS, *args],
         cwd=str(cwd) if cwd is not None else None,
         env=env,
         input=input_text,
@@ -186,6 +210,8 @@ def _git_env_with_safe_dir(gitconfig_path: Path) -> dict[str, str]:
         "GIT_PAGER": "cat",
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": str(gitconfig_path),
+        "GIT_ATTR_NOSYSTEM": "1",
+        "GIT_NO_REPLACE_OBJECTS": "1",
     }
 
 
@@ -313,24 +339,62 @@ def populate_workspace(
         return {"mode": "single", "repo": spec["repo"], "base_sha": base_sha}
 
 
+def trusted_git_tempdir():
+    return tempfile.TemporaryDirectory(prefix="sov-tgit-")
+
+
+def snapshot_trusted_git_dir(ws_path: Path, dst_parent: Path) -> Path:
+    """Copy initial host-created .git directory outside the sandbox before execution."""
+    src = ws_path / ".git"
+    if src.is_symlink() or not src.is_dir():
+        raise PermissionError("workspace_git_dir_tampered")
+    dst = dst_parent / "trusted.git"
+    shutil.copytree(src, dst, symlinks=True)
+    return dst
+
+
+def _validate_fallback_git_dir(git_dir: Path) -> None:
+    if git_dir.is_symlink() or not git_dir.is_dir():
+        raise PermissionError("workspace_git_dir_tampered")
+    for rel in _FORBIDDEN_GIT_ENTRIES:
+        target = git_dir / rel
+        if target.is_symlink() or target.exists():
+            raise PermissionError(f"workspace_git_entry_forbidden:{rel}")
+    for entry in git_dir.rglob("*"):
+        if entry.is_symlink():
+            raise PermissionError("workspace_git_symlink_forbidden")
+
+
+def _skip_capture_path(rel: str) -> bool:
+    return not rel or rel == ".git" or rel.startswith((".git/", "__pycache__/")) or "/__pycache__/" in rel or rel.endswith(".pyc")
+
+
 def capture_workspace_changes(
     ws_path: Path,
     *,
     base_sha: str,
     max_patch_bytes: int = MAX_WORKSPACE_PATCH_BYTES,
+    trusted_git_dir: Path | None = None,
 ) -> dict:
     root = ws_path.resolve(strict=True)
-    git_dir = root / ".git"
-    if git_dir.is_symlink() or not git_dir.is_dir():
-        raise PermissionError("workspace_git_dir_tampered")
+    if trusted_git_dir is not None:
+        git_dir = trusted_git_dir.resolve(strict=True)
+        if git_dir.is_relative_to(root):
+            raise PermissionError("trusted_git_dir_inside_workspace")
+    else:
+        git_dir = root / ".git"
+        _validate_fallback_git_dir(git_dir)
     git_cfg = git_dir / "config"
     if git_cfg.is_symlink():
         raise PermissionError("workspace_git_config_symlink")
-    git_cfg.write_text("[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tfsmonitor = false\n\thooksPath = /dev/null\n", encoding="utf-8")
+    git_cfg.write_text(_TRUSTED_GIT_CONFIG, encoding="utf-8")
+    git_prefix = ["-c", "protocol.allow=never", f"--git-dir={git_dir}", f"--work-tree={root}"]
     with tempfile.TemporaryDirectory(prefix="sov-gitcfg-") as cfg_dir:
         env = _git_env_with_safe_dir(Path(cfg_dir) / "gitconfig")
-        untracked_raw = _run_git(["ls-files", "--others", "--exclude-standard", "-z"], cwd=root, env=env)
-        untracked = [p for p in untracked_raw.split("\x00") if p and not p.startswith("__pycache__/") and "/__pycache__/" not in p and not p.endswith(".pyc")]
+        env["GIT_DIR"] = str(git_dir)
+        env["GIT_WORK_TREE"] = str(root)
+        untracked_raw = _run_git([*git_prefix, "ls-files", "--others", "--exclude-standard", "-z"], cwd=root, env=env)
+        untracked = [p for p in untracked_raw.split("\x00") if not _skip_capture_path(p)]
         for rel in untracked:
             candidate = root / rel
             if candidate.is_symlink():
@@ -338,11 +402,11 @@ def capture_workspace_changes(
             if not candidate.resolve().is_relative_to(root):
                 raise PermissionError(f"workspace_path_escape:{rel}")
         if untracked:
-            _run_git(["add", "-N", "--", *untracked], cwd=root, env=env)
-        names_raw = _run_git(["diff", "--no-renames", "--name-only", "-z", base_sha], cwd=root, env=env)
+            _run_git([*git_prefix, "add", "-N", "--", *untracked], cwd=root, env=env)
+        names_raw = _run_git([*git_prefix, "diff", "--no-renames", "--name-only", "-z", base_sha], cwd=root, env=env)
         changed = []
         for rel in names_raw.split("\x00"):
-            if not rel or rel.startswith("__pycache__/") or "/__pycache__/" in rel or rel.endswith(".pyc"):
+            if _skip_capture_path(rel):
                 continue
             cand = root / rel
             if cand.is_symlink():
@@ -350,7 +414,7 @@ def capture_workspace_changes(
             changed.append(rel)
         if not changed:
             return {"base_sha": base_sha, "changed_files": [], "patch": "", "patch_sha256": hashlib.sha256(b"").hexdigest()}
-        patch = _run_git(["diff", "--no-renames", "--no-ext-diff", "--no-textconv", base_sha, "--", *changed], cwd=root, env=env)
+        patch = _run_git([*git_prefix, "diff", "--no-renames", "--no-ext-diff", "--no-textconv", base_sha, "--", *changed], cwd=root, env=env)
         patch_bytes = patch.encode("utf-8")
         if len(patch_bytes) > max_patch_bytes:
             raise ValueError("workspace_patch_too_large")

@@ -500,18 +500,19 @@ class RouterStore:
         result: dict = {"ok": False, "state": "failed", "answer": "", "error": "uninitialized", "session_id": None}
         try:
             if self.workspace_root is not None:
-                with workspaces.create_author_workspace(self.workspace_root, call_id, caller_policy=policy, writable=writable_workspace) as ws_path:
-                    ws_meta = None
+                with workspaces.create_author_workspace(self.workspace_root, call_id, caller_policy=policy, writable=writable_workspace) as ws_path, workspaces.trusted_git_tempdir() as tgit_dir:
+                    ws_meta = trusted_git = None
                     if workspace_spec is not None:
                         if self.mirror_root is None:
                             raise RuntimeError("mirror_root_not_configured")
                         ws_meta = workspaces.populate_workspace(ws_path, workspace_spec, mirror_root=self.mirror_root, writable=writable_workspace)
+                        trusted_git = workspaces.snapshot_trusted_git_dir(ws_path, Path(tgit_dir)) if (writable_workspace and ws_meta.get("base_sha")) else None
                     ws_mode = ("writable" if writable_workspace else "read_only") if (workspace_spec is not None or writable_workspace) else None
                     result = invoke(ws_path, ws_mode)
                     if not isinstance(result, dict):
                         result = {"ok": True, "state": "done", "answer": str(result)}
                     if writable_workspace and ws_meta and ws_meta.get("base_sha") and result.get("state", "done" if result.get("ok") else "failed") == "done":
-                        cap = workspaces.capture_workspace_changes(ws_path, base_sha=ws_meta["base_sha"])
+                        cap = workspaces.capture_workspace_changes(ws_path, base_sha=ws_meta["base_sha"], trusted_git_dir=trusted_git)
                         result = {**result, "workspace_base_sha": cap["base_sha"], "changed_files": cap["changed_files"], "workspace_patch": cap["patch"], "workspace_patch_sha256": cap["patch_sha256"]}
             else:
                 result = invoke(None, None)
