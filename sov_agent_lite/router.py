@@ -318,7 +318,7 @@ class RouterStore:
         if row is None:
             return None
         fields = ("id", "caller", "lane_key", "family", "review_tier", "state", "answer", "error", "session_id", "target_repo", "target_branch", "story_id", "created_at", "updated_at", "finished_at", "input_tokens", "output_tokens", "cache_read_tokens", "tool_calls", "tool_errors", "trace_path", "resolved_alias")
-        data = {k: row[k] for k in fields}
+        data = {k: (redact_log_text(str(row[k] or "")) if k == "answer" else row[k]) for k in fields}
         if (art := self._conn.execute("SELECT base_sha, changed_files_json, patch, patch_sha256 FROM run_workspace_artifacts WHERE run_id=?", (row["id"],)).fetchone()) is not None:
             data.update(workspace_base_sha=art["base_sha"], changed_files=json.loads(art["changed_files_json"] or "[]"), workspace_patch=art["patch"], workspace_patch_sha256=art["patch_sha256"])
         return data
@@ -328,13 +328,14 @@ class RouterStore:
             row = self._conn.execute("SELECT * FROM runs WHERE id=?", (call_id,)).fetchone()
             return None if (row is None or (caller is not None and row["caller"] != caller)) else self._row_to_dict(row)
 
-    def get_run_attestation(self, call_id: str) -> dict | None:
+    def get_run_attestation(self, call_id: str, *, caller: str | None = None) -> dict | None:
+        allow_any = caller is None or bool((self.caller_policies.get(caller) or {}).get("allow_attestation_read"))
         with self.lock:
             row = self._conn.execute(
                 "SELECT id, caller, state, lane_key, family, review_tier, resolved_alias, target_repo, target_branch, story_id, created_at, finished_at FROM runs WHERE id=?",
                 (call_id,),
             ).fetchone()
-            if row is None:
+            if row is None or (not allow_any and row["caller"] != caller):
                 return None
             att = dict(row)
             if (art := self._conn.execute("SELECT base_sha, patch_sha256 FROM run_workspace_artifacts WHERE run_id=?", (call_id,)).fetchone()) is not None:

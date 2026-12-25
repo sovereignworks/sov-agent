@@ -319,7 +319,7 @@ def finalize_run_row(
         return min(val, (1 << 63) - 1) if type(val) is int and val >= 0 else 0
 
     state = str(result.get("state") or ("done" if result.get("ok") else "failed"))
-    err_redacted, ans_text = redact_fn(str(result.get("error") or "")), str(result.get("answer") or "")
+    err_redacted, ans_text = redact_fn(str(result.get("error") or "")), redact_fn(str(result.get("answer") or ""))
     conn.execute(
         "UPDATE runs SET state=?, answer=?, error=?, session_id=?, input_tokens=?, output_tokens=?, cache_read_tokens=?, tool_calls=?, tool_errors=?, trace_path=COALESCE(?, trace_path), updated_at=?, finished_at=? WHERE id=?",
         (

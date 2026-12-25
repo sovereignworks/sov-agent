@@ -15,7 +15,8 @@ from urllib.parse import urlsplit
 _KNOWN_SECRETS: set[str] = set()
 _REDACT_PATTERNS = (
     re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}"),
-    re.compile(r"\b(?:sk|ghp|gho|ghs|ghu|github_pat)_[A-Za-z0-9_]{10,}\b"),
+    re.compile(r"\b(?:sk[-_]|ghp_|gho_|ghs_|ghu_|github_pat_)[A-Za-z0-9_-]{10,}\b"),
+    re.compile(r"\b(?:AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b"),
 )
 _SAFE_ENV_KEYS = ("PATH", "LANG", "LC_ALL", "TERM", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "TZ")
 
@@ -33,6 +34,7 @@ def redact_log_text(text: str) -> str:
             out = out.replace(secret, "[REDACTED]")
     out = _REDACT_PATTERNS[0].sub(r"\1[REDACTED]", out)
     out = _REDACT_PATTERNS[1].sub("[REDACTED]", out)
+    out = _REDACT_PATTERNS[2].sub("[REDACTED]", out)
     return out
 
 
