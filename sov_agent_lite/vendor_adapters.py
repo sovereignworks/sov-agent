@@ -167,8 +167,7 @@ def build_vendor_argv(
         else:
             tools = "WebSearch,WebFetch,mcp__sov-agile__*" if has_mcp else "WebSearch,WebFetch"
             argv.extend(["--permission-mode", "dontAsk", "--allowedTools", tools])
-        if mcp_config_path:
-            argv.extend(["--mcp-config", mcp_config_path, "--strict-mcp-config"])
+        argv.extend(["--mcp-config", mcp_config_path or '{"mcpServers":{}}', "--strict-mcp-config"])
         argv.extend(model_args)
         if resume_session_id:
             argv.extend(["--resume", resume_session_id])
