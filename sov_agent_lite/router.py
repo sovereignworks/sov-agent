@@ -228,6 +228,10 @@ class RouterStore:
         return tuple(out)
 
     @staticmethod
+    def _selector_matches_lane_fields(lane: LaneSpec, sel: dict[str, str]) -> bool:
+        return not any((v not in lane.capabilities if k == "capability" else getattr(lane, k) != v) for k, v in sel.items())
+
+    @staticmethod
     def _lane_matches_selector(
         lane: LaneSpec, sel: dict[str, str], exclude_family: str | None,
         *, writable_workspace: bool, po_call: bool, has_attachments: bool = False,
@@ -242,7 +246,16 @@ class RouterStore:
             return False
         if exclude_family and lane.family.casefold() == exclude_family.casefold():
             return False
-        return not any((v not in lane.capabilities if k == "capability" else getattr(lane, k) != v) for k, v in sel.items())
+        return RouterStore._selector_matches_lane_fields(lane, sel)
+
+    def _raise_unmatched_lane(self, candidates: tuple[dict[str, str], ...], *, matched_disallowed: bool, matched_allowed: bool) -> None:
+        if matched_allowed:
+            raise _NoCapacity("no_capacity")
+        if matched_disallowed:
+            raise PermissionError("lane_not_allowed_for_caller")
+        if not any(self._selector_matches_lane_fields(lane, sel) for sel in candidates for lane in self.lanes):
+            raise PermissionError("lane_not_configured")
+        raise _NoCapacity("no_capacity")
 
     def _choose_lane(self, candidates: tuple[dict[str, str], ...], exclude_family: str | None, *, caller: str, writable_workspace: bool, po_call: bool = False, has_attachments: bool = False) -> LaneSpec:
         policy = self.caller_policies.get(caller) or {}
@@ -267,9 +280,8 @@ class RouterStore:
                     n = int(self._conn.execute("SELECT count(*) AS n FROM runs WHERE lane_key=? AND state IN ('running', 'cancelling')", (lane.key,)).fetchone()["n"])
                 if n < lane.workers:
                     return lane
-        if matched_disallowed and not matched_allowed:
-            raise PermissionError("lane_not_allowed_for_caller")
-        raise _NoCapacity("no_capacity")
+        self._raise_unmatched_lane(candidates, matched_disallowed=matched_disallowed, matched_allowed=matched_allowed)
+        raise AssertionError("unreachable")
 
     def _row_to_dict(self, row: sqlite3.Row | None) -> dict | None:
         if row is None:
