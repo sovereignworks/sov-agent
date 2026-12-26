@@ -17,7 +17,7 @@ from urllib.parse import urlparse
 
 from . import mcp_inject, resilience, workspaces
 from .adapters import kill_process_group
-from .privacy import redact_log_text, validate_attachments
+from .privacy import redact_log_text, redact_with_count, validate_attachments
 from .vendor_adapters import (
     CLIENT_FAMILY,
     VISION_CLIENTS,
@@ -296,7 +296,11 @@ class RouterStore:
             "target_repo", "target_branch", "story_id", "created_at", "updated_at", "finished_at",
             "input_tokens", "output_tokens", "cache_read_tokens", "tool_calls", "tool_errors", "trace_path", "resolved_alias",
         )
-        data = {k: row[k] for k in fields}
+        raw_ans = row["answer"]
+        ans_clean, red_n = (None, 0) if raw_ans is None else redact_with_count(str(raw_ans))
+        data = {k: (ans_clean if k == "answer" else row[k]) for k in fields}
+        if red_n:
+            data["redacted"] = red_n
         art = self._conn.execute("SELECT base_sha, changed_files_json, patch, patch_sha256 FROM run_workspace_artifacts WHERE run_id=?", (row["id"],)).fetchone()
         if art is not None:
             data.update(workspace_base_sha=art["base_sha"], changed_files=json.loads(art["changed_files_json"] or "[]"), workspace_patch=art["patch"], workspace_patch_sha256=art["patch_sha256"])
@@ -307,13 +311,14 @@ class RouterStore:
             row = self._conn.execute("SELECT * FROM runs WHERE id=?", (call_id,)).fetchone()
             return None if (row is None or (caller is not None and row["caller"] != caller)) else self._row_to_dict(row)
 
-    def get_run_attestation(self, call_id: str) -> dict | None:
+    def get_run_attestation(self, call_id: str, *, caller: str | None = None) -> dict | None:
+        allow_any = caller is None or (isinstance(self.caller_policies.get(caller), dict) and self.caller_policies[caller].get("allow_attestation_read") is True)
         with self.lock:
             row = self._conn.execute(
                 "SELECT id, caller, state, lane_key, family, review_tier, resolved_alias, target_repo, target_branch, story_id, created_at, finished_at FROM runs WHERE id=?",
                 (call_id,),
             ).fetchone()
-            if row is None:
+            if row is None or (not allow_any and row["caller"] != caller):
                 return None
             att = dict(row)
             art = self._conn.execute("SELECT base_sha, patch_sha256 FROM run_workspace_artifacts WHERE run_id=?", (call_id,)).fetchone()
@@ -434,7 +439,7 @@ class RouterStore:
         def on_spawn(pid: int, pgid: int, ticks: str | None) -> None:
             with self.lock:
                 cur = self._conn.execute("SELECT state FROM runs WHERE id=?", (call_id,)).fetchone()
-                if cur is not None and cur["state"] == "cancelled":
+                if cur is None or cur["state"] != "running":
                     kill_process_group(pgid, grace_s=0.1, expected_ticks=ticks, force_group=True)
                     return
                 self._conn.execute("UPDATE runs SET child_pid=?, child_pgid=?, child_start_ticks=?, updated_at=? WHERE id=?", (pid, pgid, ticks, time.time(), call_id))
@@ -442,8 +447,9 @@ class RouterStore:
         def invoke(ws_path: Path | None, ws_mode: str | None) -> dict:
             with self.lock:
                 cur = self._conn.execute("SELECT state FROM runs WHERE id=?", (call_id,)).fetchone()
-                if cur is not None and cur["state"] == "cancelled":
-                    return {"ok": False, "state": "cancelled", "answer": "", "error": "cancelled", "session_id": None}
+                if cur is None or cur["state"] != "running":
+                    st = str(cur["state"]) if cur is not None else "in_doubt"
+                    return {"ok": False, "state": st, "answer": "", "error": "cancelled" if st == "cancelled" else "lease_expired_before_invoke", "session_id": None}
             params = inspect.signature(self.executor).parameters
             has_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
             if writable_workspace and not (has_kw or "writable_workspace" in params):
@@ -489,22 +495,28 @@ class RouterStore:
                 def _s_int(val) -> int:
                     return min(val, (1 << 63) - 1) if type(val) is int and val >= 0 else 0
 
-                err_redacted, ans_text = redact_log_text(str(result.get("error") or "")), str(result.get("answer") or "")
-                self._conn.execute(
-                    "UPDATE runs SET state=?, answer=?, error=?, session_id=?, input_tokens=?, output_tokens=?, cache_read_tokens=?, tool_calls=?, tool_errors=?, trace_path=COALESCE(?, trace_path), updated_at=?, finished_at=? WHERE id=?",
-                    (
-                        state, ans_text, err_redacted, result.get("session_id"),
-                        _s_int(result.get("input_tokens")), _s_int(result.get("output_tokens")), _s_int(result.get("cache_read_tokens")),
-                        _s_int(result.get("tool_calls")), _s_int(result.get("tool_errors")), result.get("trace_path"), now, now, call_id,
-                    ),
-                )
-                if state != "done" and (backoff_s := resilience.classify_quota_backoff_s(err_redacted, ans_text)):
-                    resilience.record_lane_backoff(self._conn, lane.key, backoff_s, now=now)
-                if "workspace_patch" in result:
+                err_redacted, ans_text = redact_log_text(str(result.get("error") or "")), redact_log_text(str(result.get("answer") or ""))
+                self._conn.execute("BEGIN IMMEDIATE")
+                try:
                     self._conn.execute(
-                        "INSERT OR REPLACE INTO run_workspace_artifacts (run_id, base_sha, changed_files_json, patch, patch_sha256) VALUES (?, ?, ?, ?, ?)",
-                        (call_id, result.get("workspace_base_sha"), json.dumps(result.get("changed_files") or []), str(result.get("workspace_patch") or ""), result.get("workspace_patch_sha256")),
+                        "UPDATE runs SET state=?, answer=?, error=?, session_id=?, input_tokens=?, output_tokens=?, cache_read_tokens=?, tool_calls=?, tool_errors=?, trace_path=COALESCE(?, trace_path), updated_at=?, finished_at=? WHERE id=?",
+                        (
+                            state, ans_text, err_redacted, result.get("session_id"),
+                            _s_int(result.get("input_tokens")), _s_int(result.get("output_tokens")), _s_int(result.get("cache_read_tokens")),
+                            _s_int(result.get("tool_calls")), _s_int(result.get("tool_errors")), result.get("trace_path"), now, now, call_id,
+                        ),
                     )
+                    if state != "done" and (backoff_s := resilience.classify_quota_backoff_s(err_redacted, ans_text or "")):
+                        resilience.record_lane_backoff(self._conn, lane.key, backoff_s, now=now)
+                    if "workspace_patch" in result:
+                        self._conn.execute(
+                            "INSERT OR REPLACE INTO run_workspace_artifacts (run_id, base_sha, changed_files_json, patch, patch_sha256) VALUES (?, ?, ?, ?, ?)",
+                            (call_id, result.get("workspace_base_sha"), json.dumps(result.get("changed_files") or []), str(result.get("workspace_patch") or ""), result.get("workspace_patch_sha256")),
+                        )
+                    self._conn.execute("COMMIT")
+                except BaseException:
+                    self._conn.execute("ROLLBACK")
+                    raise
             ev = self._events.pop(call_id, None)
             if ev is not None:
                 ev.set()
