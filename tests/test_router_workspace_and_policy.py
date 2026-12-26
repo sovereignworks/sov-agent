@@ -194,12 +194,16 @@ class TestRouterWorkspaceAndPolicy(unittest.TestCase):
                 self.assertEqual(fable_run["changed_files"], ["mod.txt"])
                 self.assertEqual(len(fable_run["workspace_patch_sha256"]), 64)
 
-                # 3. Attestation exposes broker-verified family + base_sha + patch_sha256
-                att = get("tok-council", f"/v1/calls/{fable_run['id']}/attestation")
-                self.assertEqual(att["family"], "anthropic")
-                self.assertEqual(att["target_branch"], "story/game1")
-                self.assertEqual(att["workspace_base_sha"], fable_run["workspace_base_sha"])
-                self.assertEqual(att["workspace_patch_sha256"], fable_run["workspace_patch_sha256"])
+                # 3. Attestation is scoped to owner (or literal allow_attestation_read: True)
+                with self.assertRaises(HTTPError) as ctx:
+                    get("tok-council", f"/v1/calls/{fable_run['id']}/attestation")
+                self.assertEqual(ctx.exception.code, 404)
+                att = get("tok-author", f"/v1/calls/{fable_run['id']}/attestation")
+                self.assertEqual((att["family"], att["target_branch"], att["workspace_base_sha"], att["workspace_patch_sha256"]), ("anthropic", "story/game1", fable_run["workspace_base_sha"], fable_run["workspace_patch_sha256"]))
+                store.caller_policies["council"] = {**(store.caller_policies.get("council") or {}), "allow_attestation_read": 1}
+                self.assertIsNone(store.get_run_attestation(fable_run["id"], caller="council"))
+                store.caller_policies["council"]["allow_attestation_read"] = True
+                self.assertEqual(store.get_run_attestation(fable_run["id"], caller="council")["id"], fable_run["id"])
 
                 # 4. Council multi-repo read-only works on Opus
                 c_run = post("tok-council", {
