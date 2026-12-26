@@ -12,7 +12,11 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from sov_agent_lite.cli import _load_config, _store
-from sov_agent_lite.privacy import redact_log_text, register_process_secrets
+from sov_agent_lite.privacy import (
+    redact_log_text,
+    redact_with_count,
+    register_process_secrets,
+)
 from sov_agent_lite.router import LaneSpec, RouterStore
 from sov_agent_lite.server import create_server
 from sov_agent_lite.vendor_adapters import (
@@ -216,6 +220,13 @@ class TestRouterWorkspaceAndPolicy(unittest.TestCase):
                 self.assertNotIn("super-secret-xyz999", bad_run["error"])
                 self.assertIn("[REDACTED]", bad_run["error"])
                 self.assertIn("[REDACTED]", redact_log_text("Bearer abcdefgh12345678"))
+                self.assertEqual(redact_with_count("ok sk-my-long-feature-branch-name")[1], 0)
+                self.assertEqual(redact_with_count("k=sk-proj-abc123def456ghi789jkl012")[1], 1)
+                self.assertEqual(redact_with_count("t=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.abcdefghijkl")[1], 1)
+                self.assertEqual(redact_with_count("g=ghp_" + "A" * 36)[1], 1)
+                store._conn.execute("UPDATE runs SET answer=? WHERE id=?", ("leaked Bearer secret123456", bad_run["id"]))
+                r_clean = store.get_run(bad_run["id"])
+                self.assertEqual((r_clean["answer"], r_clean["redacted"]), ("leaked Bearer [REDACTED]", 1))
             finally:
                 srv.shutdown()
                 srv.server_close()
