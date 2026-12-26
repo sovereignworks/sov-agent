@@ -115,6 +115,9 @@ class TestSandboxAndMcp(unittest.TestCase):
             normalize_ro_bind_paths(["/home/sovagent/cursor-lane-home/.config/cursor"])
         self.assertNotIn("--always-approve", " ".join(build_vendor_argv("grok", "grok-4.7", workspace_mode="none", mcp_enabled=False)))
         self.assertIn("mcp__sov-agile__*", " ".join(build_vendor_argv("claude", "claude-opus-5-5", workspace_mode="none", mcp_enabled=True)))
+        for mode, cfg, want in (("none", None, '{"mcpServers":{}}'), ("read_only", None, '{"mcpServers":{}}'), ("writable", None, '{"mcpServers":{}}'), ("writable", "/tmp/m.json", "/tmp/m.json")):
+            a = build_vendor_argv("claude", "claude-opus-5-5", workspace_mode=mode, mcp_config_path=cfg)
+            self.assertEqual((a[a.index("--mcp-config") + 1], "--strict-mcp-config" in a), (want, True))
         self.assertIn("mcp_servers.sov_agile.url", " ".join(build_vendor_argv("codex", "gpt-6.2-sol", workspace_mode="none", mcp_url="http://127.0.0.1:18780/mcp", mcp_enabled=True)))
 
         # Fail-fast caller policy validation at RouterStore init.
