@@ -49,9 +49,8 @@ def render_code_png(code: str, *, scale: int = 8, pad: int = 16) -> bytes:
         from PIL import Image, ImageDraw, ImageFont
 
         im = Image.new("RGB", (len(code) * 52 + pad * 2, 72 + pad * 2), (255, 255, 255))
-        draw = ImageDraw.Draw(im)
         font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 52)
-        draw.text((pad + 6, pad + 8), code, fill=(17, 17, 17), font=font)
+        ImageDraw.Draw(im).text((pad + 6, pad + 8), code, fill=(17, 17, 17), font=font)
         buf = io.BytesIO()
         im.save(buf, format="PNG")
         return buf.getvalue()
@@ -59,21 +58,18 @@ def render_code_png(code: str, *, scale: int = 8, pad: int = 16) -> bytes:
         pass
     glyph_w, glyph_h, gap = 5, 7, 2
     cols = len(code) * glyph_w + max(0, len(code) - 1) * gap
-    width = cols * scale + pad * 2
-    height = glyph_h * scale + pad * 2
+    width, height = cols * scale + pad * 2, glyph_h * scale + pad * 2
     rows = [bytearray([255, 255, 255] * width) for _ in range(height)]
     for idx, ch in enumerate(code):
-        bitmap = _FONT_5X7[ch]
         ox = pad + idx * (glyph_w + gap) * scale
-        for r, line in enumerate(bitmap):
+        for r, line in enumerate(_FONT_5X7[ch]):
             for c, px in enumerate(line):
                 if px != "#":
                     continue
                 for dy in range(scale):
                     y = pad + r * scale + dy
                     for dx in range(scale):
-                        x = ox + c * scale + dx
-                        rows[y][x * 3 : x * 3 + 3] = b"\x11\x11\x11"
+                        rows[y][(ox + c * scale + dx) * 3 : (ox + c * scale + dx) * 3 + 3] = b"\x11\x11\x11"
     raw = b"".join(b"\x00" + bytes(r) for r in rows)
 
     def _chunk(tag: bytes, data: bytes) -> bytes:
@@ -86,20 +82,11 @@ def probe_lane(url: str, token: str, client: str, model: str, *, timeout_s: floa
     code = "".join(secrets.choice(_ALPHABET) for _ in range(5))
     png_b64 = base64.b64encode(render_code_png(code)).decode("ascii")
     body = {
-        "schema_version": 1,
+        "schema_version": 1, "select": {"client": client, "model": model}, "timeout_s": timeout_s, "wait_s": 45.0,
         "prompt": "Read the exact 5-letter uppercase code drawn in the attached image. Reply with ONLY those 5 uppercase letters.",
-        "select": {"client": client, "model": model},
-        "attachments": [{"mime": "image/png", "data_b64": png_b64}],
-        "timeout_s": timeout_s,
-        "wait_s": 45.0,
-        "idempotency_key": f"vision-smoke-{client}-{model}-{code}",
+        "attachments": [{"mime": "image/png", "data_b64": png_b64}], "idempotency_key": f"vision-smoke-{client}-{model}-{code}",
     }
-    req = urllib.request.Request(
-        f"{url.rstrip('/')}/v1/calls",
-        data=json.dumps(body).encode("utf-8"),
-        method="POST",
-        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-    )
+    req = urllib.request.Request(f"{url.rstrip('/')}/v1/calls", data=json.dumps(body).encode("utf-8"), method="POST", headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=60.0) as resp:
         res = json.loads(resp.read().decode("utf-8"))
     cid = res.get("id")
@@ -108,12 +95,10 @@ def probe_lane(url: str, token: str, client: str, model: str, *, timeout_s: floa
         gr = urllib.request.Request(f"{url.rstrip('/')}/v1/calls/{cid}", headers={"Authorization": f"Bearer {token}"})
         with urllib.request.urlopen(gr, timeout=30.0) as resp:
             res = json.loads(resp.read().decode("utf-8"))
-    answer = str(res.get("answer") or "").strip().upper()
-    tool_calls = int(res.get("tool_calls") or 0)
-    ok = res.get("state") == "done" and answer == code and tool_calls == 0
+    answer, tool_calls = str(res.get("answer") or "").strip().upper(), int(res.get("tool_calls") or 0)
     return {
-        "ok": ok, "client": client, "model": model, "id": cid, "state": res.get("state"),
-        "expected": code, "answer": answer[:32], "tool_calls": tool_calls, "error": res.get("error") or "",
+        "ok": res.get("state") == "done" and answer == code and tool_calls == 0, "client": client, "model": model,
+        "id": cid, "state": res.get("state"), "expected": code, "answer": answer[:32], "tool_calls": tool_calls, "error": res.get("error") or "",
     }
 
 
