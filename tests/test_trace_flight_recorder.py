@@ -76,7 +76,7 @@ class TestTraceFlightRecorder(unittest.TestCase):
             "print(json.dumps({'type':'item.started','item':{'id':'i1','type':'command_execution','command':'curl -H Bearer "
             + secret
             + " http://x'}}), flush=True)\n"
-            "print(json.dumps({'type':'item.completed','item':{'id':'i1','type':'command_execution','exit_code':1,'aggregated_output':'fail ghp_abcdefghij123456'}}), flush=True)\n"
+            "print(json.dumps({'type':'item.completed','item':{'id':'i1','type':'command_execution','exit_code':1,'aggregated_output':'fail ghp_abcdefghij1234567890abcdefghij123456'}}), flush=True)\n"
             "print(json.dumps({'type':'turn.completed','usage':{'input_tokens':500,'output_tokens':90,'cached_input_tokens':200}}), flush=True)\n"
             "time.sleep(5)\n"
         )
@@ -91,7 +91,7 @@ class TestTraceFlightRecorder(unittest.TestCase):
             self.assertEqual(summary["input_tokens"], 500)
             raw = tp.read_text(encoding="utf-8")
             self.assertNotIn(secret, raw)
-            self.assertNotIn("ghp_abcdefghij123456", raw)
+            self.assertNotIn("ghp_abcdefghij1234567890abcdefghij123456", raw)
             self.assertIn("[REDACTED]", raw)
             events = [json.loads(x) for x in raw.splitlines()]
             self.assertEqual(events[-1]["event"], "call.end")

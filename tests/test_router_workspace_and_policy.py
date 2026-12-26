@@ -12,7 +12,11 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from sov_agent_lite.cli import _load_config, _store
-from sov_agent_lite.privacy import redact_log_text, register_process_secrets
+from sov_agent_lite.privacy import (
+    redact_log_text,
+    redact_with_count,
+    register_process_secrets,
+)
 from sov_agent_lite.router import LaneSpec, RouterStore
 from sov_agent_lite.server import create_server
 from sov_agent_lite.vendor_adapters import (
@@ -212,14 +216,14 @@ class TestRouterWorkspaceAndPolicy(unittest.TestCase):
                     "workspace_repos": ["app-one", "app-two"],
                     "wait_s": 5.0,
                 })
-                self.assertEqual(c_run["answer"], "VAL = 1 | OTHER = 2")
-
-                # 5. Worker errors fail the run cleanly and redact known secrets
                 bad_run = post("tok-author", {"prompt": "FORCE_BOOM", "writable_workspace": True, "workspace_repo": "app-one", "wait_s": 5.0})
-                self.assertEqual(bad_run["state"], "failed")
-                self.assertNotIn("super-secret-xyz999", bad_run["error"])
-                self.assertIn("[REDACTED]", bad_run["error"])
+                self.assertEqual((c_run["answer"], bad_run["state"]), ("VAL = 1 | OTHER = 2", "failed"))
+                self.assertTrue("[REDACTED]" in bad_run["error"] and "super-secret-xyz999" not in bad_run["error"])
                 self.assertIn("[REDACTED]", redact_log_text("Bearer abcdefgh12345678"))
+                self.assertEqual([redact_with_count(x)[1] for x in ("ok sk-my-long-feature-branch-name", "k=sk-proj-abc123def456ghi789jkl012", "t=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.abcdefghijkl", "g=ghp_" + "A" * 36)], [0, 1, 1, 1])
+                store._conn.execute("UPDATE runs SET answer=? WHERE id=?", ("leaked Bearer secret123456", bad_run["id"]))
+                r_clean = store.get_run(bad_run["id"])
+                self.assertEqual((r_clean["answer"], r_clean["redacted"]), ("leaked Bearer [REDACTED]", 1))
             finally:
                 srv.shutdown()
                 srv.server_close()
