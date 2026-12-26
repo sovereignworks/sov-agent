@@ -164,17 +164,16 @@ def _run_git(args: list[str], *, cwd: Path | None = None, env: dict[str, str], i
         ["git", "-c", "core.hooksPath=" + os.devnull, *args],
         cwd=str(cwd) if cwd is not None else None,
         env=env,
-        input=input_text,
-        text=True,
+        input=input_text.encode("utf-8") if input_text is not None else None,
         capture_output=True,
         check=False,
         timeout=timeout_s,
     )
     if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()[:400]
+        detail = (proc.stderr or proc.stdout or b"").decode("utf-8", errors="replace").strip()[:400]
         cmd_label = " ".join(args[:3])
         raise RuntimeError(f"git_failed: {cmd_label}: {detail}")
-    return proc.stdout
+    return proc.stdout.decode("utf-8", errors="surrogateescape")
 
 
 def _git_env_with_safe_dir(gitconfig_path: Path) -> dict[str, str]:
