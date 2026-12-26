@@ -291,10 +291,11 @@ class RouterStore:
             "target_repo", "target_branch", "story_id", "created_at", "updated_at", "finished_at",
             "input_tokens", "output_tokens", "cache_read_tokens", "tool_calls", "tool_errors", "trace_path", "resolved_alias",
         )
-        ans_clean, red_n = redact_with_count(str(row["answer"] or ""))
+        raw_ans = row["answer"]
+        ans_clean, red_n = (None, 0) if raw_ans is None else redact_with_count(str(raw_ans))
         data = {k: (ans_clean if k == "answer" else row[k]) for k in fields}
-        if red_n or "[REDACTED]" in ans_clean:
-            data["redacted"] = red_n or ans_clean.count("[REDACTED]")
+        if red_n:
+            data["redacted"] = red_n
         art = self._conn.execute("SELECT base_sha, changed_files_json, patch, patch_sha256 FROM run_workspace_artifacts WHERE run_id=?", (row["id"],)).fetchone()
         if art is not None:
             data.update(workspace_base_sha=art["base_sha"], changed_files=json.loads(art["changed_files_json"] or "[]"), workspace_patch=art["patch"], workspace_patch_sha256=art["patch_sha256"])
@@ -500,7 +501,7 @@ class RouterStore:
                             _s_int(result.get("tool_calls")), _s_int(result.get("tool_errors")), result.get("trace_path"), now, now, call_id,
                         ),
                     )
-                    if state != "done" and (backoff_s := resilience.classify_quota_backoff_s(err_redacted, ans_text)):
+                    if state != "done" and (backoff_s := resilience.classify_quota_backoff_s(err_redacted, ans_text or "")):
                         resilience.record_lane_backoff(self._conn, lane.key, backoff_s, now=now)
                     if "workspace_patch" in result:
                         self._conn.execute(

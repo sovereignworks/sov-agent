@@ -210,20 +210,21 @@ class TestRouterWorkspaceAndPolicy(unittest.TestCase):
                 self.assertEqual(store.get_run_attestation(fable_run["id"], caller="council")["id"], fable_run["id"])
 
                 # 4. Council multi-repo read-only works on Opus
-                c_run = post("tok-council", {
-                    "prompt": "inspect",
-                    "select": {"model": "claude-opus-5-5"},
-                    "workspace_repos": ["app-one", "app-two"],
-                    "wait_s": 5.0,
-                })
+                c_run = post("tok-council", {"prompt": "inspect", "select": {"model": "claude-opus-5-5"}, "workspace_repos": ["app-one", "app-two"], "wait_s": 5.0})
                 bad_run = post("tok-author", {"prompt": "FORCE_BOOM", "writable_workspace": True, "workspace_repo": "app-one", "wait_s": 5.0})
                 self.assertEqual((c_run["answer"], bad_run["state"]), ("VAL = 1 | OTHER = 2", "failed"))
                 self.assertTrue("[REDACTED]" in bad_run["error"] and "super-secret-xyz999" not in bad_run["error"])
                 self.assertIn("[REDACTED]", redact_log_text("Bearer abcdefgh12345678"))
                 self.assertEqual([redact_with_count(x)[1] for x in ("ok sk-my-long-feature-branch-name", "k=sk-proj-abc123def456ghi789jkl012", "t=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.abcdefghijkl", "g=ghp_" + "A" * 36)], [0, 1, 1, 1])
-                store._conn.execute("UPDATE runs SET answer=? WHERE id=?", ("leaked Bearer secret123456", bad_run["id"]))
-                r_clean = store.get_run(bad_run["id"])
-                self.assertEqual((r_clean["answer"], r_clean["redacted"]), ("leaked Bearer [REDACTED]", 1))
+                self.assertEqual(store._row_to_dict({**dict(store._conn.execute("SELECT * FROM runs WHERE id=?", (bad_run["id"],)).fetchone()), "answer": None})["answer"], None)
+                store._conn.execute("UPDATE runs SET answer='literal [REDACTED]' WHERE id=?", (bad_run["id"],))
+                self.assertNotIn("redacted", store.get_run(bad_run["id"]))
+                store._conn.execute("UPDATE runs SET state='running', answer='' WHERE id=?", (bad_run["id"],))
+                old_ex, store.executor = store.executor, (lambda *a, **kw: {"ok": True, "state": "done", "answer": "hi Bearer abcdefgh123456"})
+                store._run_worker(bad_run["id"], store.lanes[0], "p", 5, None, None, False, None, None, None, None, {}); store.executor = old_ex
+                self.assertEqual(store._conn.execute("SELECT answer FROM runs WHERE id=?", (bad_run["id"],)).fetchone()[0], "hi Bearer [REDACTED]")
+                store._conn.execute("UPDATE runs SET answer='leaked Bearer secret123456' WHERE id=?", (bad_run["id"],))
+                self.assertEqual((store.get_run(bad_run["id"])["answer"], store.get_run(bad_run["id"])["redacted"]), ("leaked Bearer [REDACTED]", 1))
             finally:
                 srv.shutdown()
                 srv.server_close()
