@@ -1,0 +1,17 @@
+[Unit]
+Description=SovWorks sovagent Sandbox Egress Firewall (nftables inet sovagent_egress)
+After=network-online.target tailscaled.service nftables.service
+Wants=network-online.target
+PartOf=nftables.service
+ReloadPropagatedFrom=nftables.service
+Before=sovworks-agent.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/nftables.d/sovagent-egress.nft
+ExecReload=/usr/sbin/nft -f /etc/nftables.d/sovagent-egress.nft
+
+[Install]
+WantedBy=multi-user.target
+RequiredBy=sovworks-agent.service

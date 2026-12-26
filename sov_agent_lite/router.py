@@ -1,23 +1,51 @@
-"""Router store."""
+"""SQLite-backed multi-vendor router with canonical family enforcement and broker attestations."""
+from __future__ import annotations
+
 import hashlib
 import inspect
 import json
 import math
-import shlex
+import re
+import sqlite3
+import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from dataclasses import dataclass
-from .adapters import kill_process_group, pid_matches, run_local_http_adapter, run_subprocess_adapter
-from .db_backend import open_backend
-from .http_adapters import run_ollama_http_adapter, run_openai_http_adapter
-from .privacy import PRIVACY_ORDER, contains_sensitive_data, effective_privacy_tier, is_verified_loopback_url, redact_text
-from .quota import QuotaTracker, QuotaWindow
-from .router_lifecycle import RouterLifecycleMixin, _classify_returncode
-from .vendor_adapters import SESSION_ID_RE, VENDOR_SPECS, execute_vendor_lane, validate_session_id
+from pathlib import Path
+from urllib.parse import urlparse
+
+from . import mcp_inject, resilience, workspaces
+from .adapters import kill_process_group
+from .privacy import redact_log_text, validate_attachments
+from .vendor_adapters import (
+    CLIENT_FAMILY,
+    VISION_CLIENTS,
+    canonical_family,
+    execute_vendor_lane,
+)
+
+VALID_REVIEW_TIERS = frozenset({"top", "standard", "smoke_only"})
+_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?$")
+_BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+_STORY_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS runs (
+    id TEXT PRIMARY KEY, caller TEXT NOT NULL, idempotency_key TEXT, request_hash TEXT NOT NULL,
+    lane_key TEXT NOT NULL, family TEXT, review_tier TEXT, state TEXT NOT NULL, attempt_id TEXT NOT NULL,
+    lease_until REAL NOT NULL, child_pid INTEGER, child_pgid INTEGER, child_start_ticks TEXT,
+    cost_micros INTEGER NOT NULL DEFAULT 0, cost_reserved_micros INTEGER NOT NULL DEFAULT 0,
+    cost_actual_micros INTEGER NOT NULL DEFAULT 0, answer TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT '', session_id TEXT, failure_kind TEXT,
+    privacy_tier TEXT NOT NULL DEFAULT 'standard', created_at REAL NOT NULL, updated_at REAL NOT NULL,
+    target_repo TEXT, target_branch TEXT, story_id TEXT, finished_at REAL, UNIQUE(caller, idempotency_key)
+);
+CREATE INDEX IF NOT EXISTS idx_runs_lane_state ON runs (lane_key, state);
+CREATE TABLE IF NOT EXISTS run_workspace_artifacts (
+    run_id TEXT PRIMARY KEY, base_sha TEXT, changed_files_json TEXT NOT NULL DEFAULT '[]',
+    patch TEXT NOT NULL DEFAULT '', patch_sha256 TEXT
+);
+"""
 
 
 @dataclass(frozen=True)
@@ -25,373 +53,454 @@ class LaneSpec:
     client: str
     service: str
     model: str
-    family: str
-    is_local: bool = False
-    cost_mode: str = 'subscription'
-    cost_per_call_micros: int = 0
+    family: str = ""
     workers: int = 1
-    endpoint_url: str = ''
-    binary: str = ''
-    adapter_kind: str = ''
-    allowed_hosts: tuple[str, ...] = ()
-    def __post_init__(self):
-        if type(self.cost_per_call_micros) is not int or self.cost_per_call_micros < 0:
-            raise ValueError('invalid cost_per_call_micros')
-        if type(self.workers) is not int or self.workers < 1:
-            raise ValueError('invalid workers')
-        if self.cost_mode not in ('subscription', 'metered', 'free'):
-            raise ValueError('invalid cost_mode')
-        if not isinstance(self.adapter_kind, str) or self.adapter_kind not in ('', 'cli', 'openai-http', 'ollama-http', 'stub'):
-            raise ValueError('invalid adapter_kind')
-        if isinstance(self.allowed_hosts, list):
-            object.__setattr__(self, 'allowed_hosts', tuple(self.allowed_hosts))
-        if not isinstance(self.allowed_hosts, tuple) or not all(isinstance(host, str) for host in self.allowed_hosts):
-            raise ValueError('invalid allowed_hosts')
-        if self.is_local and not (bool(self.endpoint_url) and (is_verified_loopback_url(self.endpoint_url) or (bool(self.allowed_hosts) and self.adapter_kind in ('openai-http', 'ollama-http')))):
-            raise PermissionError('is_local requires verified loopback endpoint_url')
+    binary: str = ""
+    endpoint: str = ""
+    review_tier: str = "standard"
+    capabilities: tuple[str, ...] = ()
+    allowed_roles: tuple[str, ...] = ()
+    credential_env: tuple[tuple[str, str], ...] = ()
+
+    def __post_init__(self) -> None:
+        client = str(self.client or "").strip().lower()
+        object.__setattr__(self, "client", client)
+        expected_family = canonical_family(client, self.model)
+        declared = str(self.family or "").strip().lower()
+        if declared and declared != expected_family:
+            raise ValueError(f"lane_family_mismatch:{client}:{declared}!={expected_family}")
+        object.__setattr__(self, "family", expected_family)
+        if self.review_tier not in VALID_REVIEW_TIERS:
+            raise ValueError("invalid_review_tier")
+        if self.review_tier == "smoke_only" and "review" in self.allowed_roles:
+            raise ValueError("smoke_only_cannot_review")
+        for attr in ("capabilities", "allowed_roles"):
+            if isinstance(getattr(self, attr), list):
+                object.__setattr__(self, attr, tuple(getattr(self, attr)))
+        if isinstance(self.credential_env, dict):
+            object.__setattr__(self, "credential_env", tuple((str(k), str(v)) for k, v in self.credential_env.items()))
+        if not isinstance(self.workers, int) or self.workers < 1:
+            raise ValueError("invalid_workers")
+        ep = str(self.endpoint or "").strip()
+        object.__setattr__(self, "endpoint", ep)
+        if client == "local":
+            p = urlparse(ep)
+            if p.scheme not in ("http", "https") or not p.hostname or p.username or p.password:
+                raise ValueError("invalid_local_endpoint")
+        elif ep:
+            raise ValueError("endpoint_only_for_local_client")
+
     @property
-    def key(self):
-        return '/'.join((self.client, self.service, self.model))
+    def key(self) -> str:
+        return f"{self.client}/{self.service}/{self.model}"
 
-def _default_executor(lane, prompt, timeout_s, on_spawn, on_cancel_hook=None, resume_session_id=None):
-    if lane.adapter_kind == 'openai-http':
-        return run_openai_http_adapter(lane.endpoint_url, lane.model, prompt, timeout_s=timeout_s, allowed_hosts=lane.allowed_hosts, on_cancel_hook=on_cancel_hook)
-    if lane.adapter_kind == 'ollama-http':
-        return run_ollama_http_adapter(lane.endpoint_url, lane.model, prompt, timeout_s=timeout_s, allowed_hosts=lane.allowed_hosts, on_cancel_hook=on_cancel_hook)
-    if lane.adapter_kind == '' and lane.is_local and lane.endpoint_url:
-        return run_local_http_adapter(lane.endpoint_url, lane.model, prompt, timeout_s=timeout_s, on_cancel_hook=on_cancel_hook)
-    tokens = shlex.split(lane.binary) if lane.binary else []
-    if "--continue" in tokens:
-        raise ValueError("blind_continue_forbidden")
-    if lane.client in VENDOR_SPECS:
-        return execute_vendor_lane(lane, prompt, timeout_s=timeout_s, resume_session_id=resume_session_id, on_spawn=on_spawn, on_cancel_hook=on_cancel_hook)
-    return run_subprocess_adapter(tokens, prompt, timeout_s=timeout_s, on_spawn=on_spawn)
 
-def _validate_bounds(wait_s, deadline_s):
-    if isinstance(wait_s, bool) or not isinstance(wait_s, (int, float)) or not math.isfinite(wait_s) or not 0 <= wait_s <= 60.0:
-        raise ValueError("invalid_timeout")
-    if isinstance(deadline_s, bool) or not isinstance(deadline_s, (int, float)) or not math.isfinite(deadline_s) or not 1.0 <= deadline_s <= 14400.0:
-        raise ValueError("invalid_timeout")
+def _default_executor(lane: LaneSpec, prompt: str, timeout_s: float, on_spawn, **kw) -> dict:
+    ws = kw.pop("workspace_dir", None)
+    return execute_vendor_lane(lane, prompt, timeout_s=timeout_s, on_spawn=on_spawn, cwd=str(ws) if ws is not None else None, **kw)
+
 
 class _NoCapacity(LookupError, RuntimeError):
-    def __init__(self, message='no_capacity_or_budget', busy=False):
-        super().__init__(message)
-        self.busy = busy
+    pass
 
-class RouterStore(RouterLifecycleMixin):
-    def __init__(self, db_path, lanes, *, aliases=None, budget_cap_micros=0, executor=None, max_workers=4, lease_s=120.0, privacy_floor='external_ok', auto_migrate=True, caller_policies=None, in_doubt_release_s: float = 3600.0):
-        if privacy_floor not in PRIVACY_ORDER or lease_s <= 0:
-            raise ValueError('invalid privacy floor or lease')
-        if type(budget_cap_micros) is not int or budget_cap_micros < 0:
-            raise ValueError('invalid budget cap')
-        if isinstance(in_doubt_release_s, bool) or not isinstance(in_doubt_release_s, (int, float)) or not math.isfinite(in_doubt_release_s) or in_doubt_release_s <= 0:
-            raise ValueError('invalid in_doubt_release_s')
-        self.in_doubt_release_s = float(in_doubt_release_s)
+
+_SELECTOR_KEYS = frozenset({"client", "service", "model", "family", "review_tier", "capability"})
+
+
+def _validate_selector_dict(raw: object) -> dict[str, str]:
+    if not isinstance(raw, dict) or (set(raw) - _SELECTOR_KEYS) or any(not isinstance(k, str) or not isinstance(v, str) or not v.strip() for k, v in raw.items()):
+        raise ValueError("invalid_selector")
+    return {str(k): str(v).strip() for k, v in raw.items()}
+
+
+def _normalize_aliases(raw: object) -> dict[str, tuple[dict[str, str], ...]]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("invalid_alias_config")  # noqa: TRY004
+    normalized: dict[str, tuple[dict[str, str], ...]] = {}
+    for name, spec in raw.items():
+        if not isinstance(name, str) or not name.strip() or name.strip() in normalized:
+            raise ValueError("invalid_alias_config")
+        items = [spec] if isinstance(spec, dict) else list(spec) if isinstance(spec, (list, tuple)) else []
+        if not items:
+            raise ValueError("invalid_alias_config")
+        try:
+            normalized[name.strip()] = tuple(_validate_selector_dict(item) for item in items)
+        except ValueError as exc:
+            raise ValueError("invalid_alias_config") from exc
+    return normalized
+
+
+class RouterStore:
+    def __init__(
+        self, db_path: str | Path, lanes: list[LaneSpec], *, executor=None,
+        workspace_root: str | Path | None = None, mirror_root: str | Path | None = None,
+        caller_policies: dict | None = None, agile_mcp: dict | None = None,
+        ro_binds: tuple[str, ...] | list[str] | None = None, aliases: dict | None = None,
+    ) -> None:
+        self.db_path = str(db_path)
         self.lanes = list(lanes)
-        if len({lane.key for lane in self.lanes}) != len(self.lanes):
-            raise ValueError('duplicate lane')
-        self.aliases = dict(aliases or {})
-        self.caller_policies = dict(caller_policies or {})
-        self.quota_tracker = QuotaTracker()
-        self.quota = self.quota_tracker
-        self.lease_s, self.privacy_floor = lease_s, privacy_floor
         self.executor = executor or _default_executor
-        signature = inspect.signature(self.executor)
-        self._accepts_cancel_hook = False
-        self._accepts_resume = 'resume_session_id' in signature.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in signature.parameters.values())
-        try:
-            signature.bind(None, '', 60.0, None, on_cancel_hook=None)
-            self.legacy = False
-            self._accepts_cancel_hook = True
-        except TypeError:
-            try:
-                signature.bind(None, '', 60.0, None)
-                self.legacy = False
-            except TypeError:
-                signature.bind(None, '')
-                self.legacy = True
+        self.workspace_root = Path(workspace_root) if workspace_root else None
+        self.mirror_root = Path(mirror_root) if mirror_root else None
+        self.caller_policies = dict(caller_policies or {})
+        for pol in self.caller_policies.values():
+            mcp_inject.validate_caller_agile_policy(pol if isinstance(pol, dict) else None)
+        self.agile_mcp = mcp_inject.normalize_agile_mcp_config(agile_mcp)
+        self.ro_bind_paths = mcp_inject.normalize_ro_bind_paths(ro_binds)
+        self.aliases = _normalize_aliases(aliases)
         self.lock = threading.RLock()
-        self._events = {}
-        self.events = self._events
-        self._cancel_hooks: dict[str, Callable[[], None]] = {}
-        self.closed = False
-        self.db_path = db_path
-        self.backend = open_backend(db_path, auto_migrate=auto_migrate)
-        self.db = self.backend
-        with self._transaction() as cur:
-            self.backend.execute(cur, 'INSERT INTO budget (id, cap_micros, spent_micros, reserved_micros) VALUES (?, ?, 0, 0) ON CONFLICT(id) DO UPDATE SET cap_micros = excluded.cap_micros', (1, budget_cap_micros))
-        self._load_persisted_quota()
-        self.pool = ThreadPoolExecutor(max_workers=max_workers)
-    @contextmanager
-    def _transaction(self):
+        self._events: dict[str, threading.Event] = {}
+        self._threads: set[threading.Thread] = set()
+        if self.db_path != ":memory:":
+            Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(self.db_path, check_same_thread=False, isolation_level=None)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA busy_timeout=5000")
         with self.lock:
-            with self.backend.tx() as cur:
-                yield cur
-    def _greatest(self, left, right):
-        return self.backend.greatest(left, right)
-    def _load_persisted_quota(self):
-        with self._transaction() as cur:
-            windows = self.backend.fetchall(cur, 'SELECT service, "window" AS window_name, used, quota_limit, resets_at, observed_at, confidence FROM quota_windows')
-            backoffs = self.backend.fetchall(cur, 'SELECT service, backoff_until FROM service_backoffs')
-        for row in windows:
-            try:
-                self.quota_tracker.record(QuotaWindow(row['service'], row['window_name'], row['used'], row['quota_limit'], row['resets_at'], row['observed_at'], row['confidence']))
-            except Exception:
-                continue
-        for row in backoffs:
-            try:
-                self.quota_tracker._backoff_until[row['service']] = float(row['backoff_until'])
-            except Exception:
-                continue
-    def record_quota_window(self, window: QuotaWindow):
-        with self._transaction() as cur:
-            self.backend.execute(cur, 'INSERT INTO quota_windows (service, "window", used, quota_limit, resets_at, observed_at, confidence) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(service, "window") DO UPDATE SET used=excluded.used, quota_limit=excluded.quota_limit, resets_at=excluded.resets_at, observed_at=excluded.observed_at, confidence=excluded.confidence', (window.service, window.window, window.used, window.limit, window.resets_at, window.observed_at, window.confidence))
-        self.quota_tracker.record(window)
-    def record_service_rate_limit(self, service: str, backoff_s: float):
+            self._conn.executescript(_SCHEMA_SQL)
+            cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(run_workspace_artifacts)")}
+            if "patch_sha256" not in cols:
+                self._conn.execute("ALTER TABLE run_workspace_artifacts ADD COLUMN patch_sha256 TEXT")
+            run_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(runs)")}
+            for col, ddl in (
+                ("input_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                ("output_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                ("cache_read_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                ("tool_calls", "INTEGER NOT NULL DEFAULT 0"),
+                ("tool_errors", "INTEGER NOT NULL DEFAULT 0"),
+                ("trace_path", "TEXT"),
+                ("resolved_alias", "TEXT"),
+            ):
+                if col not in run_cols:
+                    self._conn.execute(f"ALTER TABLE runs ADD COLUMN {col} {ddl}")
+            resilience.ensure_resilience_tables(self._conn)
+            self._last_sweep_at = 0.0
+
+    def close(self) -> None:
+        with self.lock:
+            threads = list(self._threads)
+        for t in threads:
+            t.join(timeout=5.0)
+        with self.lock:
+            self._conn.close()
+
+    def reap_orphans(self, *, force_all: bool = False) -> int:
         now = time.time()
-        self.quota_tracker.record_rate_limit(service, backoff_s, now=now)
-        until = now + float(backoff_s)
-        sql = f"INSERT INTO service_backoffs (service, backoff_until, updated_at) VALUES (?, ?, ?) ON CONFLICT(service) DO UPDATE SET backoff_until={self._greatest('service_backoffs.backoff_until', 'excluded.backoff_until')}, updated_at=excluded.updated_at"
-        with self._transaction() as cur:
-            self.backend.execute(cur, sql, (service, until, now))
-    def _prune_events(self):
         with self.lock:
-            if len(self._events) > 256:
-                for call_id, event in list(self._events.items()):
-                    if event.is_set():
-                        self._events.pop(call_id, None)
-                    if len(self._events) <= 256:
-                        break
-    def _set_event(self, call_id):
-        with self.lock:
-            self._cancel_hooks.pop(call_id, None)
-            event = self._events.get(call_id)
-            if event is not None:
-                event.set()
-            self._prune_events()
-    def resolve_select(self, select: dict | None) -> dict | None:
-        if select is None:
-            return None
+            reaped = resilience.reap_expired_running(self._conn, now=now, on_kill=lambda pgid, ticks: kill_process_group(pgid, grace_s=0.1, expected_ticks=ticks), force_all=force_all)
+            return reaped + resilience.sweep_stale_in_doubt(self._conn, now=now)
+
+    @staticmethod
+    def validate_call_binding(target_repo, target_branch, story_id) -> None:
+        if target_repo is not None and (not isinstance(target_repo, str) or not 1 <= len(target_repo) <= 128 or _REPO_RE.fullmatch(target_repo) is None or any(s in (".", "..") for s in target_repo.split("/"))):
+            raise ValueError("invalid_target_repo")
+        if target_branch is not None and (not isinstance(target_branch, str) or not 1 <= len(target_branch) <= 128 or _BRANCH_RE.fullmatch(target_branch) is None or target_branch.startswith(("-", "/", ".")) or target_branch.endswith(("/", ".", ".lock")) or any(bad in target_branch for bad in ("..", "//", "/.", ".lock/"))):
+            raise ValueError("invalid_target_branch")
+        if story_id is not None and (not isinstance(story_id, str) or not 1 <= len(story_id) <= 64 or _STORY_RE.fullmatch(story_id) is None):
+            raise ValueError("invalid_story_id")
+
+    def resolve_select_candidates(self, select: dict | None) -> tuple[dict[str, str], ...]:
+        if not select:
+            return ({},)
         if not isinstance(select, dict):
-            raise ValueError('invalid selector')
-        for value in select.values():
-            if isinstance(value, (list, dict)):
-                raise ValueError('invalid selector')
-        result, seen = dict(select), set()
-        while 'alias' in result or result.get('client') in self.aliases:
-            name = result.pop('alias') if 'alias' in result else result.pop('client')
-            if not isinstance(name, str) or name in seen or name not in self.aliases:
-                raise ValueError('unknown or cyclic alias')
-            seen.add(name)
-            target = self.aliases[name]
-            result = {**({'alias': target} if isinstance(target, str) else dict(target)), **result}
-        if set(result) - {'client', 'service', 'model', 'family', 'is_local'}:
-            raise ValueError('invalid selector')
-        for key, value in result.items():
-            if key != 'is_local' and not isinstance(value, str):
-                raise ValueError('invalid selector')
-        return result
-    def _choose(self, cur, select, tier, exclude_family, now, allowed_lane_key=None, caller=None):
-        budget = self.backend.fetchone(cur, 'SELECT * FROM budget WHERE id=1')
-        allowed_clients = None
-        policy = self.caller_policies.get(caller) if caller is not None else None
-        if isinstance(policy, dict) and policy.get('allowed_clients') is not None:
-            allowed_clients = list(policy['allowed_clients'])
-            if select and isinstance(select.get('client'), str) and select['client'] not in allowed_clients:
-                raise PermissionError('lane_not_allowed_for_caller')
-        for backoff_row in self.backend.fetchall(cur, 'SELECT service, backoff_until FROM service_backoffs WHERE backoff_until > ?', (now,)):
-            try:
-                service_name = backoff_row['service']
-                until_value = float(backoff_row['backoff_until'])
-                current_until = self.quota_tracker._backoff_until.get(service_name, 0)
-                if until_value > float(current_until or 0):
-                    self.quota_tracker._backoff_until[service_name] = until_value
-            except Exception:
+            raise ValueError("invalid_selector")  # noqa: TRY004
+        res = dict(select)
+        alias = res.pop("alias", None)
+        overrides = _validate_selector_dict(res)
+        if alias is None:
+            return (overrides,)
+        if not isinstance(alias, str):
+            raise ValueError("unknown_alias")  # noqa: TRY004
+        alias_key = alias.strip()
+        if alias_key not in self.aliases:
+            raise ValueError("unknown_alias")
+        out: list[dict[str, str]] = []
+        seen: set[tuple[tuple[str, str], ...]] = set()
+        for cand in self.aliases[alias_key]:
+            merged = _validate_selector_dict({**cand, **overrides})
+            sig = tuple(sorted(merged.items()))
+            if sig not in seen:
+                seen.add(sig)
+                out.append(merged)
+        return tuple(out)
+
+    @staticmethod
+    def _selector_matches_lane_fields(lane: LaneSpec, sel: dict[str, str]) -> bool:
+        return not any((v not in lane.capabilities if k == "capability" else getattr(lane, k) != v) for k, v in sel.items())
+
+    @staticmethod
+    def _lane_matches_selector(
+        lane: LaneSpec, sel: dict[str, str], exclude_family: str | None,
+        *, writable_workspace: bool, po_call: bool, has_attachments: bool = False,
+    ) -> bool:
+        if has_attachments and lane.client not in VISION_CLIENTS:
+            return False
+        if lane.client == "local" and (writable_workspace or po_call):
+            return False
+        if po_call and "po" not in lane.allowed_roles:
+            return False
+        if not po_call and writable_workspace and lane.allowed_roles and "author" not in lane.allowed_roles:
+            return False
+        if exclude_family and lane.family.casefold() == exclude_family.casefold():
+            return False
+        return RouterStore._selector_matches_lane_fields(lane, sel)
+
+    def _raise_unmatched_lane(self, candidates: tuple[dict[str, str], ...], *, matched_disallowed: bool, matched_allowed: bool) -> None:
+        if matched_allowed:
+            raise _NoCapacity("no_capacity")
+        if matched_disallowed:
+            raise PermissionError("lane_not_allowed_for_caller")
+        if not any(self._selector_matches_lane_fields(lane, sel) for sel in candidates for lane in self.lanes):
+            raise PermissionError("lane_not_configured")
+        raise _NoCapacity("no_capacity")
+
+    def _choose_lane(self, candidates: tuple[dict[str, str], ...], exclude_family: str | None, *, caller: str, writable_workspace: bool, po_call: bool = False, has_attachments: bool = False) -> LaneSpec:
+        policy = self.caller_policies.get(caller) or {}
+        allowed_clients, allowed_models = policy.get("allowed_clients"), policy.get("allowed_models")
+        backoffs = resilience.active_lane_backoffs(self._conn)
+        matched_disallowed = matched_allowed = False
+        for sel in candidates:
+            if (allowed_clients is not None and sel.get("client") and sel["client"] not in allowed_clients) or (allowed_models is not None and sel.get("model") and sel["model"] not in allowed_models):
+                matched_disallowed = True
                 continue
-        for quota_row in self.backend.fetchall(cur, 'SELECT service, "window" AS window_name, used, quota_limit, resets_at, observed_at, confidence FROM quota_windows'):
-            try:
-                self.quota_tracker.record(QuotaWindow(quota_row['service'], quota_row['window_name'], quota_row['used'], quota_row['quota_limit'], quota_row['resets_at'], quota_row['observed_at'], quota_row['confidence']))
-            except Exception:
-                continue
-        busy = False
-        for lane in self.lanes:
-            if allowed_lane_key is not None and lane.key != allowed_lane_key:
-                continue
-            if allowed_clients is not None and lane.client not in allowed_clients:
-                continue
-            if (tier == 'local_only' and not lane.is_local) or lane.family == exclude_family:
-                continue
-            if any(getattr(lane, key) != value for key, value in (select or {}).items()):
-                continue
-            if self.backend.fetchone(cur, 'SELECT 1 AS one FROM lane_holds WHERE lane_key=? AND held_until>?', (lane.key, now)):
-                continue
-            if not self.quota_tracker.score_lane(lane.service)["allow_dispatch"]:
-                continue
-            row = self.backend.fetchone(cur, "SELECT count(*) AS n FROM runs WHERE lane_key=? AND state IN ('running', 'cancelling')", (lane.key,))
-            if int(row['n']) >= lane.workers:
-                busy = True
-                continue
-            if budget['spent_micros'] + budget['reserved_micros'] + lane.cost_per_call_micros > budget['cap_micros']:
-                continue
-            return lane
-        raise _NoCapacity('no_capacity_or_budget', busy=busy)
-    def submit_call(self, caller, prompt, *, select=None, input_tiers=('local_only',), exclude_family=None, idempotency_key=None, wait_s=0.0, timeout_s=60.0, deadline_s=None, resume_session_id: str | None = None, effort=None) -> tuple[int, dict]:
-        if deadline_s is not None:
-            timeout_s = deadline_s
-        _validate_bounds(wait_s, timeout_s)
-        if effort is not None and not isinstance(effort, str):
-            raise ValueError('invalid effort')
-        select = self.resolve_select(select)
-        tier = effective_privacy_tier(input_tiers, floor=self.privacy_floor)
-        if resume_session_id is not None:
-            if not isinstance(resume_session_id, str):
-                raise ValueError("invalid_session_id")
-            try:
-                validate_session_id(resume_session_id)
-            except Exception:
-                raise ValueError("invalid_session_id") from None
-            if not SESSION_ID_RE.fullmatch(resume_session_id):
-                raise ValueError("invalid_session_id")
-        request = json.dumps([prompt, select, tier, exclude_family, timeout_s, resume_session_id], sort_keys=True, separators=(',', ':'))
-        digest = hashlib.sha256(request.encode()).hexdigest()
-        fresh = False
-        queue_wait_s = min(float(wait_s), 5.0) if wait_s and float(wait_s) > 0 else 0.0
-        poll_deadline = time.monotonic() + queue_wait_s
-        event = None
-        call_id = attempt = None
-        lane = None
-        while True:
-            now = time.time()
-            lease_until = now + self.lease_s
-            try:
-                with self._transaction() as cur:
-                    if self.closed:
-                        raise RuntimeError('store_closed')
-                    row = self.backend.fetchone(cur, 'SELECT * FROM runs WHERE caller=? AND idempotency_key=?', (caller, idempotency_key)) if idempotency_key is not None else None
-                    if row is not None:
-                        if row['request_hash'] != digest:
-                            raise RuntimeError('idempotency_conflict')
-                        call_id = row['id']
-                        lane = next(item for item in self.lanes if item.key == row['lane_key'])
-                    else:
-                        allowed_lane_key = None
-                        if resume_session_id is not None:
-                            session_row = self.backend.fetchone(cur, 'SELECT caller, lane_key, privacy_tier FROM sessions WHERE session_id = ?', (resume_session_id,))
-                            if session_row is None or session_row['caller'] != caller:
-                                raise PermissionError("session_not_owned")
-                            allowed_lane_key = session_row['lane_key']
-                        lane = self._choose(cur, select, tier, exclude_family, now, allowed_lane_key=allowed_lane_key, caller=caller)
-                        if not lane.is_local and contains_sensitive_data(prompt):
-                            raise PermissionError('sensitive_prompt_external_forbidden')
-                        call_id, attempt = uuid.uuid4().hex, uuid.uuid4().hex
-                        cost = lane.cost_per_call_micros
-                        self.backend.execute(cur, 'UPDATE budget SET reserved_micros=reserved_micros+? WHERE id=1', (cost,))
-                        self.backend.execute(cur, "INSERT INTO runs (id, caller, idempotency_key, request_hash, lane_key, family, state, attempt_id, lease_until, cost_micros, cost_reserved_micros, cost_actual_micros, answer, error, privacy_tier, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, 0, '', '', ?, ?, ?)", (call_id, caller, idempotency_key, digest, lane.key, lane.family, attempt, lease_until, cost, cost, tier, now, now))
-                        self._events[call_id] = threading.Event()
-                        self._prune_events()
-                        fresh = True
-                    event = self._events.get(call_id)
-                break
-            except _NoCapacity as exc:
-                if not exc.busy or queue_wait_s <= 0 or time.monotonic() >= poll_deadline:
-                    raise _NoCapacity('no_capacity_or_budget') from None
-                time.sleep(0.1)
-        if fresh:
-            try:
-                self.pool.submit(self._execute, call_id, attempt, lane, prompt, timeout_s, resume_session_id)
-            except Exception as exc:
-                self._finish(call_id, attempt, {'state': 'failed', 'error': str(exc)})
-        if wait_s > 0 and event is not None:
-            event.wait(wait_s)
-        row = self.get_run(call_id, caller=caller)
-        return (202 if row['state'] == 'running' else 200), row
-    def _execute(self, call_id, attempt, lane, prompt, timeout_s, resume_session_id=None):
-        def on_spawn(pid, pgid, ticks):
-            with self._transaction() as cur:
-                changed = self.backend.execute(cur, "UPDATE runs SET child_pid=?, child_pgid=?, child_start_ticks=? WHERE id=? AND attempt_id=? AND state='running'", (pid, pgid, ticks, call_id, attempt)).rowcount
-            if not changed:
-                kill_process_group(pgid, expected_ticks=ticks)
-                raise RuntimeError('attempt_no_longer_running')
-        def on_cancel_hook(hook):
-            if not callable(hook):
-                raise TypeError('invalid cancel hook')
-            with self.lock:
-                with self._transaction() as cur:
-                    row = self.backend.fetchone(cur, "SELECT 1 AS one FROM runs WHERE id=? AND attempt_id=? AND state='running'", (call_id, attempt))
-                if row is not None:
-                    self._cancel_hooks[call_id] = hook
-                    return
-            hook()
-            raise RuntimeError('attempt_no_longer_running')
-        stop_hb = threading.Event()
-        heartbeat = None
-        def renew_lease():
-            interval = max(0.05, min(self.lease_s / 3.0, 15.0))
-            while not stop_hb.wait(interval):
-                try:
-                    with self._transaction() as cur:
-                        if stop_hb.is_set():
-                            return
-                        changed = self.backend.execute(cur, "UPDATE runs SET lease_until=? WHERE id=? AND attempt_id=? AND state='running'", (time.time() + self.lease_s, call_id, attempt)).rowcount
-                    if not changed:
-                        return
-                except Exception:
-                    # A failed renewal leaves the existing lease to expire.
-                    return
-        try:
-            with self._transaction() as cur:
-                active = self.backend.fetchone(cur, "SELECT 1 AS one FROM runs WHERE id=? AND attempt_id=? AND state='running'", (call_id, attempt))
-            if active is None:
-                return
-            heartbeat = threading.Thread(target=renew_lease, daemon=True)
-            heartbeat.start()
-            if self.legacy:
-                result = self.executor(lane, prompt)
-            elif self._accepts_cancel_hook:
-                if self._accepts_resume:
-                    result = self.executor(lane, prompt, timeout_s, on_spawn, on_cancel_hook=on_cancel_hook, resume_session_id=resume_session_id)
-                else:
-                    result = self.executor(lane, prompt, timeout_s, on_spawn, on_cancel_hook=on_cancel_hook)
-            elif self._accepts_resume:
-                result = self.executor(lane, prompt, timeout_s, on_spawn, resume_session_id=resume_session_id)
-            else:
-                result = self.executor(lane, prompt, timeout_s, on_spawn)
-            if not isinstance(result, dict):
-                result = {'ok': True, 'answer': str(result)}
-        except Exception as exc:
-            result = {'state': 'in_doubt', 'error': str(exc)}
-        finally:
-            stop_hb.set()
-            if heartbeat is not None and heartbeat.ident is not None:
-                heartbeat.join()
-        try:
-            self._finish(call_id, attempt, result)
-        except Exception:
-            pass
-        finally:
-            self._set_event(call_id)
-    def dispatch_call(self, caller, prompt, **kwargs):
-        kwargs['wait_s'] = 30.0
-        return self.submit_call(caller, prompt, **kwargs)[1]
-    def get_run(self, call_id, *, caller) -> dict | None:
-        with self._transaction() as cur:
-            row = self.backend.fetchone(cur, 'SELECT * FROM runs WHERE id=? AND caller=?', (call_id, caller))
+            for lane in self.lanes:
+                if not self._lane_matches_selector(lane, sel, exclude_family, writable_workspace=writable_workspace, po_call=po_call, has_attachments=has_attachments):
+                    continue
+                if (allowed_clients is not None and lane.client not in allowed_clients) or (allowed_models is not None and lane.model not in allowed_models):
+                    matched_disallowed = True
+                    continue
+                matched_allowed = True
+                if lane.key in backoffs:
+                    continue
+                n = int(self._conn.execute("SELECT count(*) AS n FROM runs WHERE lane_key=? AND state IN ('running', 'cancelling')", (lane.key,)).fetchone()["n"])
+                if n >= lane.workers and resilience.reap_expired_running(self._conn, on_kill=lambda pgid, ticks: kill_process_group(pgid, grace_s=0.1, expected_ticks=ticks)):
+                    n = int(self._conn.execute("SELECT count(*) AS n FROM runs WHERE lane_key=? AND state IN ('running', 'cancelling')", (lane.key,)).fetchone()["n"])
+                if n < lane.workers:
+                    return lane
+        self._raise_unmatched_lane(candidates, matched_disallowed=matched_disallowed, matched_allowed=matched_allowed)
+        raise AssertionError("unreachable")
+
+    def _row_to_dict(self, row: sqlite3.Row | None) -> dict | None:
+        if row is None:
+            return None
+        fields = (
+            "id", "caller", "lane_key", "family", "review_tier", "state", "answer", "error", "session_id",
+            "target_repo", "target_branch", "story_id", "created_at", "updated_at", "finished_at",
+            "input_tokens", "output_tokens", "cache_read_tokens", "tool_calls", "tool_errors", "trace_path", "resolved_alias",
+        )
+        data = {k: row[k] for k in fields}
+        art = self._conn.execute("SELECT base_sha, changed_files_json, patch, patch_sha256 FROM run_workspace_artifacts WHERE run_id=?", (row["id"],)).fetchone()
+        if art is not None:
+            data.update(workspace_base_sha=art["base_sha"], changed_files=json.loads(art["changed_files_json"] or "[]"), workspace_patch=art["patch"], workspace_patch_sha256=art["patch_sha256"])
+        return data
+
+    def get_run(self, call_id: str, *, caller: str | None = None) -> dict | None:
+        with self.lock:
+            row = self._conn.execute("SELECT * FROM runs WHERE id=?", (call_id,)).fetchone()
+            return None if (row is None or (caller is not None and row["caller"] != caller)) else self._row_to_dict(row)
+
+    def get_run_attestation(self, call_id: str) -> dict | None:
+        with self.lock:
+            row = self._conn.execute(
+                "SELECT id, caller, state, lane_key, family, review_tier, resolved_alias, target_repo, target_branch, story_id, created_at, finished_at FROM runs WHERE id=?",
+                (call_id,),
+            ).fetchone()
             if row is None:
                 return None
-            result = dict(row)
-            if result.get('family') in (None, ''):
-                result['family'] = next((lane.family for lane in self.lanes if lane.key == row['lane_key']), result.get('family'))
-            return result
-    def close(self):
+            att = dict(row)
+            art = self._conn.execute("SELECT base_sha, patch_sha256 FROM run_workspace_artifacts WHERE run_id=?", (call_id,)).fetchone()
+            if art is not None:
+                att["workspace_base_sha"] = art["base_sha"]
+                att["workspace_patch_sha256"] = art["patch_sha256"]
+            return att
+
+    def cancel_run(self, call_id: str, *, caller: str | None = None) -> dict | None:
+        now = time.time()
         with self.lock:
-            if self.closed:
-                return
-            self.closed = True
-        self.pool.shutdown(wait=True)
+            row = self._conn.execute("SELECT * FROM runs WHERE id=?", (call_id,)).fetchone()
+            if row is None or (caller is not None and row["caller"] != caller):
+                return None
+            if row["state"] in ("running", "cancelling"):
+                if row["child_pgid"]:
+                    kill_process_group(row["child_pgid"], grace_s=0.1, expected_ticks=row["child_start_ticks"])
+                self._conn.execute("UPDATE runs SET state='cancelled', error='cancelled', updated_at=?, finished_at=? WHERE id=?", (now, now, call_id))
+                if call_id in self._events:
+                    self._events[call_id].set()
+            return self._row_to_dict(self._conn.execute("SELECT * FROM runs WHERE id=?", (call_id,)).fetchone())
+
+    def capacity_snapshot(self) -> dict:
         with self.lock:
-            self._cancel_hooks.clear()
-            self._events.clear()
+            self._last_sweep_at, daily, backoffs, daily_callers = resilience.sweep_and_collect_metrics(
+                self._conn, self._last_sweep_at, on_kill=lambda pgid, ticks: kill_process_group(pgid, grace_s=0.1, expected_ticks=ticks)
+            )
+            snap = {
+                lane.key: {
+                    "client": lane.client, "family": lane.family, "model": lane.model, "review_tier": lane.review_tier,
+                    "allowed_roles": list(lane.allowed_roles), "workers": lane.workers,
+                    "running": int(self._conn.execute("SELECT count(*) AS n FROM runs WHERE lane_key=? AND state IN ('running', 'cancelling')", (lane.key,)).fetchone()["n"]),
+                    "calls_today": daily.get(lane.key, 0), "paused_until": backoffs.get(lane.key),
+                }
+                for lane in self.lanes
+            }
+            return {
+                "ok": True, "lanes": snap, "aliases": {n: [dict(c) for c in ch] for n, ch in self.aliases.items()},
+                "canonical_families": dict(CLIENT_FAMILY),
+                "caller_usage": resilience.caller_usage_snapshot(self.caller_policies, daily_callers),
+            }
+
+    def submit_call(
+        self, caller: str, prompt: str, *, select: dict | None = None, exclude_family: str | None = None,
+        idempotency_key: str | None = None, wait_s: float = 0.0, timeout_s: float = 60.0,
+        deadline_s: float | None = None, resume_session_id: str | None = None, effort: str | None = None,
+        writable_workspace: bool = False, target_repo: str | None = None, target_branch: str | None = None,
+        story_id: str | None = None, workspace_repo: str | None = None, workspace_ref: str | None = None,
+        workspace_repos: list | None = None, workspace_patch: str | None = None, attachments: list | None = None,
+    ) -> tuple[int, dict]:
+        self.validate_call_binding(target_repo, target_branch, story_id)
+        validated_att = validate_attachments(attachments)
+        if deadline_s is not None:
+            timeout_s = deadline_s
+        if isinstance(wait_s, bool) or not isinstance(wait_s, (int, float)) or not math.isfinite(wait_s) or not 0 <= wait_s <= 60.0:
+            raise ValueError("invalid_timeout")
+        if type(writable_workspace) is not bool:
+            raise ValueError("invalid_writable_workspace")
+        policy = self.caller_policies.get(caller)
+        workspace_spec = workspaces.normalize_workspace_spec(
+            workspace_repo=workspace_repo, workspace_ref=workspace_ref,
+            workspace_repos=workspace_repos, workspace_patch=workspace_patch, writable_workspace=writable_workspace,
+        )
+        if isinstance(policy, dict) and policy.get("allow_workspace") is False and (writable_workspace or workspace_spec is not None):
+            raise PermissionError("workspace_forbidden_for_caller")
+        if writable_workspace and not (isinstance(policy, dict) and policy.get("allow_writable_workspace") is True and self.workspace_root is not None):
+            raise PermissionError("writable_workspace_forbidden")
+        if workspace_spec is not None and (self.workspace_root is None or self.mirror_root is None):
+            raise PermissionError("workspace_not_configured")
+        timeout_s = workspaces.resolve_deadline_s(timeout_s, caller_policy=policy if isinstance(policy, dict) else None)
+        call_agile_mcp = mcp_inject.resolve_call_agile_mcp(self.agile_mcp, policy=policy, writable_workspace=writable_workspace, workspace_spec=workspace_spec)
+        po_call = bool(isinstance(policy, dict) and policy.get("agile_mcp_role") == "po" and policy.get("allow_po_mcp") is True and not (workspace_spec and workspace_spec.get("mode") == "multi"))
+        resolved_candidates = self.resolve_select_candidates(select)
+        resolved_alias = str(select.get("alias") or "").strip() or None if isinstance(select, dict) and select.get("alias") else None
+        hash_select = None if not select else (dict(resolved_candidates[0]) if len(resolved_candidates) == 1 else [dict(c) for c in resolved_candidates])
+        hash_obj: dict = {"p": prompt, "s": hash_select, "w": writable_workspace, "ws": workspace_spec}
+        for hk, hv in (("ef", exclude_family), ("rs", resume_session_id), ("eff", effort), ("tr", target_repo), ("tb", target_branch), ("sid", story_id)):
+            if hv is not None:
+                hash_obj[hk] = hv
+        if validated_att:
+            hash_obj["a"] = [[m, hashlib.sha256(b).hexdigest()] for m, b in validated_att]
+        req_hash = hashlib.sha256(json.dumps(hash_obj, sort_keys=True).encode()).hexdigest()
+
+        now = time.time()
+        with self.lock:
+            if idempotency_key:
+                existing = self._conn.execute("SELECT * FROM runs WHERE caller=? AND idempotency_key=?", (caller, idempotency_key)).fetchone()
+                if existing is not None:
+                    if existing["request_hash"] != req_hash:
+                        raise RuntimeError("idempotency_conflict")
+                    row_dict = self._row_to_dict(existing)
+                    assert row_dict is not None
+                    return 200, row_dict
+            resilience.enforce_caller_daily_cap(self._conn, caller, policy if isinstance(policy, dict) else None, now=now)
+            lane = self._choose_lane(resolved_candidates, exclude_family, caller=caller, writable_workspace=writable_workspace, po_call=po_call, has_attachments=bool(validated_att))
+            call_id, attempt_id = uuid.uuid4().hex, uuid.uuid4().hex
+            is_mem = self.db_path == ":memory:" or "mode=memory" in self.db_path or self.db_path.startswith("file::memory:")
+            trace_path = None if is_mem else str(Path(self.db_path).parent / "traces" / f"{call_id}.jsonl")
+            self._conn.execute(
+                "INSERT INTO runs (id, caller, idempotency_key, request_hash, lane_key, family, review_tier, resolved_alias, state, attempt_id, lease_until, created_at, updated_at, target_repo, target_branch, story_id, trace_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?)",
+                (call_id, caller, idempotency_key, req_hash, lane.key, lane.family, lane.review_tier, resolved_alias, attempt_id, now + timeout_s + 30.0, now, now, target_repo, target_branch, story_id, trace_path),
+            )
+            ev = threading.Event()
+            self._events[call_id] = ev
+            trace_meta = {"call_id": call_id, "caller": caller, "lane_key": lane.key, "resolved_alias": resolved_alias, "story_id": story_id, "target_repo": target_repo, "writable_workspace": writable_workspace, "attachment_count": len(validated_att)}
+            t = threading.Thread(target=self._run_worker, args=(call_id, lane, prompt, timeout_s, resume_session_id, effort, writable_workspace, workspace_spec, policy, call_agile_mcp, trace_path, trace_meta, validated_att), daemon=True)
+            self._threads.add(t)
+            t.start()
+
+        if wait_s > 0:
+            ev.wait(timeout=wait_s)
+        row = self.get_run(call_id)
+        assert row is not None
+        return (200 if row["state"] != "running" else 202), row
+
+    def _run_worker(self, call_id, lane, prompt, timeout_s, resume_session_id, effort, writable_workspace, workspace_spec, policy, call_agile_mcp, trace_path, trace_meta, attachments=()) -> None:
+
+        def on_spawn(pid: int, pgid: int, ticks: str | None) -> None:
+            with self.lock:
+                cur = self._conn.execute("SELECT state FROM runs WHERE id=?", (call_id,)).fetchone()
+                if cur is not None and cur["state"] == "cancelled":
+                    kill_process_group(pgid, grace_s=0.1, expected_ticks=ticks, force_group=True)
+                    return
+                self._conn.execute("UPDATE runs SET child_pid=?, child_pgid=?, child_start_ticks=?, updated_at=? WHERE id=?", (pid, pgid, ticks, time.time(), call_id))
+
+        def invoke(ws_path: Path | None, ws_mode: str | None) -> dict:
+            with self.lock:
+                cur = self._conn.execute("SELECT state FROM runs WHERE id=?", (call_id,)).fetchone()
+                if cur is not None and cur["state"] == "cancelled":
+                    return {"ok": False, "state": "cancelled", "answer": "", "error": "cancelled", "session_id": None}
+            params = inspect.signature(self.executor).parameters
+            has_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if writable_workspace and not (has_kw or "writable_workspace" in params):
+                raise RuntimeError("executor_lacks_writable_workspace")
+            opt = {
+                "resume_session_id": resume_session_id, "workspace_dir": ws_path, "effort": effort,
+                "writable_workspace": writable_workspace, "workspace_mode": ws_mode,
+                "agile_mcp": call_agile_mcp, "ro_bind_paths": self.ro_bind_paths,
+                "trace_path": trace_path, "trace_meta": trace_meta, "attachments": attachments,
+            }
+            return self.executor(lane, prompt, timeout_s, on_spawn, **{k: v for k, v in opt.items() if has_kw or k in params})
+
+        result: dict = {"ok": False, "state": "failed", "answer": "", "error": "uninitialized", "session_id": None}
         try:
-            self.backend.close()
-        except Exception:
-            pass
+            if self.workspace_root is not None:
+                with workspaces.create_author_workspace(self.workspace_root, call_id, caller_policy=policy, writable=writable_workspace) as ws_path:
+                    ws_meta = None
+                    if workspace_spec is not None:
+                        if self.mirror_root is None:
+                            raise RuntimeError("mirror_root_not_configured")
+                        ws_meta = workspaces.populate_workspace(ws_path, workspace_spec, mirror_root=self.mirror_root, writable=writable_workspace)
+                    ws_mode = ("writable" if writable_workspace else "read_only") if (workspace_spec is not None or writable_workspace) else None
+                    result = invoke(ws_path, ws_mode)
+                    if not isinstance(result, dict):
+                        result = {"ok": True, "state": "done", "answer": str(result)}
+                    if writable_workspace and ws_meta and ws_meta.get("base_sha") and result.get("state", "done" if result.get("ok") else "failed") == "done":
+                        cap = workspaces.capture_workspace_changes(ws_path, base_sha=ws_meta["base_sha"])
+                        result = {**result, "workspace_base_sha": cap["base_sha"], "changed_files": cap["changed_files"], "workspace_patch": cap["patch"], "workspace_patch_sha256": cap["patch_sha256"]}
+            else:
+                result = invoke(None, None)
+                if not isinstance(result, dict):
+                    result = {"ok": True, "state": "done", "answer": str(result)}
+        except Exception as exc:  # noqa: BLE001
+            err = redact_log_text(f"{type(exc).__name__}: {exc}")
+            print(f"[sov-agent] worker_error call={call_id} lane={lane.key} err={err}", file=sys.stderr, flush=True)
+            result = {"ok": False, "state": "failed", "answer": "", "error": err, "session_id": None}
+
+        now = time.time()
+        state = str(result.get("state") or ("done" if result.get("ok") else "failed"))
+        with self.lock:
+            cur = self._conn.execute("SELECT state FROM runs WHERE id=?", (call_id,)).fetchone()
+            if cur is not None and cur["state"] == "running":
+                def _s_int(val) -> int:
+                    return min(val, (1 << 63) - 1) if type(val) is int and val >= 0 else 0
+
+                err_redacted, ans_text = redact_log_text(str(result.get("error") or "")), str(result.get("answer") or "")
+                self._conn.execute(
+                    "UPDATE runs SET state=?, answer=?, error=?, session_id=?, input_tokens=?, output_tokens=?, cache_read_tokens=?, tool_calls=?, tool_errors=?, trace_path=COALESCE(?, trace_path), updated_at=?, finished_at=? WHERE id=?",
+                    (
+                        state, ans_text, err_redacted, result.get("session_id"),
+                        _s_int(result.get("input_tokens")), _s_int(result.get("output_tokens")), _s_int(result.get("cache_read_tokens")),
+                        _s_int(result.get("tool_calls")), _s_int(result.get("tool_errors")), result.get("trace_path"), now, now, call_id,
+                    ),
+                )
+                if state != "done" and (backoff_s := resilience.classify_quota_backoff_s(err_redacted, ans_text)):
+                    resilience.record_lane_backoff(self._conn, lane.key, backoff_s, now=now)
+                if "workspace_patch" in result:
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO run_workspace_artifacts (run_id, base_sha, changed_files_json, patch, patch_sha256) VALUES (?, ?, ?, ?, ?)",
+                        (call_id, result.get("workspace_base_sha"), json.dumps(result.get("changed_files") or []), str(result.get("workspace_patch") or ""), result.get("workspace_patch_sha256")),
+                    )
+            ev = self._events.pop(call_id, None)
+            if ev is not None:
+                ev.set()
+            self._threads.discard(threading.current_thread())
