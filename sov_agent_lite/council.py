@@ -110,7 +110,7 @@ def run_council_seat(
         "family": family, "ok": row.get("state") == "done", "state": str(row.get("state") or "unknown"),
         "call_id": call_id, "lane_key": row.get("lane_key"), "error": str(row.get("error") or ""),
         "answer": str(row.get("answer") or ""), "input_tokens": _as_int(row.get("input_tokens")),
-        "output_tokens": _as_int(row.get("output_tokens")), "cache_read_tokens": _as_int(row.get("cache_read_tokens")),
+        "output_tokens": _as_int(row.get("output_tokens")), "cache_read_tokens": _as_int(row.get("cache_read_tokens")), "cache_creation_tokens": _as_int(row.get("cache_creation_tokens")),
         "tool_calls": _as_int(row.get("tool_calls")), "elapsed_s": round(time.monotonic() - t0, 1),
     }
 
@@ -132,7 +132,7 @@ def run_code_council(
         try:
             return run_council_seat(base_url=base_url, token=token, family=fam, prompt=prompt, workspace_repos=workspace_repos, review_tier=review_tier, timeout_s=timeout_s)
         except Exception as exc:  # noqa: BLE001
-            return {"family": fam, "ok": False, "state": "client_error", "call_id": None, "lane_key": None, "error": str(exc)[:300], "answer": "", "input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0, "tool_calls": 0, "elapsed_s": 0.0}
+            return {"family": fam, "ok": False, "state": "client_error", "call_id": None, "lane_key": None, "error": str(exc)[:300], "answer": "", "input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0, "cache_creation_tokens": 0, "tool_calls": 0, "elapsed_s": 0.0}
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         results = list(pool.map(_call, norm_fams))
     return results
