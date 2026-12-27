@@ -145,7 +145,7 @@ class TraceRecorder:
     def _usage_tuple(self, usage: dict) -> tuple[int, int, int, int]:
         inp = _pos_int(usage.get("input_tokens") if usage.get("input_tokens") is not None else usage.get("inputTokens"))
         out = _pos_int(usage.get("output_tokens") if usage.get("output_tokens") is not None else usage.get("outputTokens"))
-        cache = _pos_int(usage.get("cache_read_input_tokens") or usage.get("cached_input_tokens") or usage.get("cacheReadTokens"))
+        cache = _pos_int(usage.get("cache_read_input_tokens") or usage.get("cached_input_tokens") or usage.get("cacheReadTokens") or usage.get("cache_read_tokens"))
         created = _pos_int(usage.get("cache_creation_input_tokens") or usage.get("cacheCreationInputTokens"))
         if self.client == "claude":
             inp += cache + created
@@ -273,9 +273,11 @@ class TraceRecorder:
             self._emit_tool_result(is_error=bool(obj.get("is_error") or obj.get("error")), output=obj.get("output") or obj.get("result") or "")
 
     def _record_generic(self, obj: dict) -> None:
+        kind = str(obj.get("type") or obj.get("event") or "").lower()
         if isinstance(obj.get("usage"), dict):
             self._add_usage(obj["usage"])
-        kind = str(obj.get("type") or obj.get("event") or "").lower()
+        elif kind == "result" and isinstance(obj.get("result"), dict) and isinstance(obj["result"].get("usage"), dict):
+            self._set_usage(obj["result"]["usage"])
         if any(tok in kind for tok in ("tool_use", "tool_call", "command_execution", "function_call")):
             self._emit_tool_call(str(obj.get("name") or obj.get("tool") or kind), obj.get("input") or obj.get("command") or obj)
         elif "tool_result" in kind:
