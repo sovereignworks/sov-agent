@@ -236,11 +236,14 @@ class TestRouterWorkspaceAndPolicy(unittest.TestCase):
             cfg.write_text(json.dumps({
                 "workspace_root": td,
                 "mirror_root": td,
-                "lanes": [{"client": "claude", "service": "anthropic", "model": "claude-opus-5-5", "family": "anthropic", "review_tier": "top"}],
+                "lanes": [{"client": "claude", "service": "anthropic", "model": "claude-opus-5-5", "family": "anthropic", "review_tier": "top", "max_prompt_chars": 12}],
             }), encoding="utf-8")
             lanes, _, _ = _load_config(str(cfg))
-            self.assertEqual(lanes[0].allowed_roles, ("review", "council"))
+            self.assertEqual((lanes[0].allowed_roles, lanes[0].max_prompt_chars), (("review", "council"), 12))
             store = _store(str(Path(td) / "db.sqlite"), str(cfg))
+            self.assertEqual(store.capacity_snapshot()["lanes"][lanes[0].key]["max_prompt_chars"], 12)
+            with self.assertRaisesRegex(ValueError, "prompt_too_long:15>12"):
+                store.submit_call("sovworks-review", "x" * 15, select={"model": "claude-opus-5-5"})
             store.close()
 
             bad = Path(td) / "bad.json"
@@ -296,33 +299,33 @@ class TestRouterWorkspaceAndPolicy(unittest.TestCase):
     def test_exam_lease_artifact_and_crlf(self):
         import sqlite3
         import subprocess
+        from unittest.mock import patch
 
+        from sov_agent_lite.cli import _serve
         from sov_agent_lite.workspaces import capture_workspace_changes
         with tempfile.TemporaryDirectory() as td:
             r = Path(td)
             env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8", "GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@local", "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": "t@local"}
             subprocess.run(["git", "init", "-b", "main"], cwd=r, env=env, check=True, capture_output=True)
-            (r / "a.txt").write_text("base\n", encoding="utf-8")
-            subprocess.run(["git", "add", "."], cwd=r, env=env, check=True, capture_output=True)
-            subprocess.run(["git", "commit", "-m", "i"], cwd=r, env=env, check=True, capture_output=True)
+            (r / "a.txt").write_text("base\n", encoding="utf-8"); (r / "b.bin").write_bytes(b"\x00\x01\x02\x03")
+            subprocess.run(["git", "add", "."], cwd=r, env=env, check=True, capture_output=True); subprocess.run(["git", "commit", "-m", "i"], cwd=r, env=env, check=True, capture_output=True)
             base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=r, env=env, check=True, capture_output=True, text=True).stdout.strip()
-            (r / "crlf.txt").write_bytes(b"one\r\ntwo\r\n")
+            (r / "crlf.txt").write_bytes(b"one\r\ntwo\r\n"); (r / "b.bin").write_bytes(b"\x00\x01\xff\xfe")
             cap = capture_workspace_changes(r, base_sha=base)
-            self.assertIn("+one\r\n+two\r\n", cap["patch"])
-            ran = []
-            st = RouterStore(str(r / "d.sqlite"), [LaneSpec(client="codex", service="s", model="m", family="openai", review_tier="top", workers=1)], executor=lambda *a, **kw: (ran.append(1) or {"ok": True, "state": "done", "answer": "x"}))
+            self.assertTrue("+one\r\n+two\r\n" in cap["patch"] and "GIT binary patch" in cap["patch"])
+            ran, reaped, st = [], [], RouterStore(str(r / "d.sqlite"), [LaneSpec(client="codex", service="s", model="m", family="openai", review_tier="top", workers=1)], executor=lambda *a, **kw: (ran.append(1) or {"ok": True, "state": "done", "answer": "x"}))
             try:
                 st._conn.execute("INSERT INTO runs (id, caller, idempotency_key, request_hash, lane_key, family, review_tier, state, attempt_id, lease_until, created_at, updated_at) VALUES ('c1','k','i1','h','codex/s/m','openai','std','in_doubt','a1',0,0,0)")
-                st._run_worker("c1", st.lanes[0], "p", 5, None, None, False, None, None, None, None, {})
-                self.assertEqual((ran, st.get_run("c1")["state"]), ([], "in_doubt"))
+                st._run_worker("c1", st.lanes[0], "p", 5, None, None, False, None, None, None, None, {}); self.assertEqual((ran, st.get_run("c1")["state"]), ([], "in_doubt"))
                 st._conn.execute("INSERT INTO runs (id, caller, idempotency_key, request_hash, lane_key, family, review_tier, state, attempt_id, lease_until, created_at, updated_at) VALUES ('c2','k','i2','h2','codex/s/m','openai','std','running','a2',9e9,0,0)")
                 st._conn.execute("CREATE TRIGGER fail_art BEFORE INSERT ON run_workspace_artifacts BEGIN SELECT RAISE(ABORT, 'disk_full'); END")
                 st.executor = lambda *a, **kw: {"ok": True, "state": "done", "answer": "ok", "workspace_patch": "p"}
-                with self.assertRaises(sqlite3.IntegrityError):
-                    st._run_worker("c2", st.lanes[0], "p", 5, None, None, False, None, None, None, None, {})
-                self.assertEqual(st.get_run("c2")["state"], "running")
-            finally:
-                st.close()
+                with self.assertRaises(sqlite3.IntegrityError): st._run_worker("c2", st.lanes[0], "p", 5, None, None, False, None, None, None, None, {})
+                self.assertEqual(st.get_run("c2")["state"], "running"); tok = r / "tok"; tok.write_text("tok1=secretvalue123456\n", encoding="utf-8"); tok.chmod(0o600); st.reap_orphans = lambda **kw: reaped.append(kw) or 0
+                ns = type("A", (), {"tokens_file": str(tok), "db": str(r / "d.sqlite"), "config": "c", "host": "127.0.0.1", "port": 1})()
+                with patch("sov_agent_lite.cli.shutil.which", return_value="/usr/bin/bwrap"), patch("sov_agent_lite.cli._store", return_value=st), patch("sov_agent_lite.cli.create_server", side_effect=OSError("in use")), self.assertRaises(OSError): _serve(ns)
+                self.assertEqual(reaped, [])
+            finally: st.close()
 
 
 if __name__ == "__main__":

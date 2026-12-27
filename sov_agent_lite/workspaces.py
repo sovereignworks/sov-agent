@@ -349,7 +349,7 @@ def capture_workspace_changes(
             changed.append(rel)
         if not changed:
             return {"base_sha": base_sha, "changed_files": [], "patch": "", "patch_sha256": hashlib.sha256(b"").hexdigest()}
-        patch = _run_git(["diff", "--no-renames", "--no-ext-diff", "--no-textconv", base_sha, "--", *changed], cwd=root, env=env)
+        patch = _run_git(["diff", "--binary", "--no-renames", "--no-ext-diff", "--no-textconv", base_sha, "--", *changed], cwd=root, env=env)
         patch_bytes = patch.encode("utf-8")
         if len(patch_bytes) > max_patch_bytes:
             raise ValueError("workspace_patch_too_large")

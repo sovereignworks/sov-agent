@@ -61,6 +61,7 @@ class LaneSpec:
     capabilities: tuple[str, ...] = ()
     allowed_roles: tuple[str, ...] = ()
     credential_env: tuple[tuple[str, str], ...] = ()
+    max_prompt_chars: int | None = None
 
     def __post_init__(self) -> None:
         client = str(self.client or "").strip().lower()
@@ -81,6 +82,8 @@ class LaneSpec:
             object.__setattr__(self, "credential_env", tuple((str(k), str(v)) for k, v in self.credential_env.items()))
         if not isinstance(self.workers, int) or self.workers < 1:
             raise ValueError("invalid_workers")
+        if self.max_prompt_chars is not None and (type(self.max_prompt_chars) is not int or self.max_prompt_chars < 1):
+            raise ValueError("invalid_max_prompt_chars")
         ep = str(self.endpoint or "").strip()
         object.__setattr__(self, "endpoint", ep)
         if client == "local":
@@ -169,6 +172,7 @@ class RouterStore:
                 ("input_tokens", "INTEGER NOT NULL DEFAULT 0"),
                 ("output_tokens", "INTEGER NOT NULL DEFAULT 0"),
                 ("cache_read_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                ("cache_creation_tokens", "INTEGER NOT NULL DEFAULT 0"),
                 ("tool_calls", "INTEGER NOT NULL DEFAULT 0"),
                 ("tool_errors", "INTEGER NOT NULL DEFAULT 0"),
                 ("trace_path", "TEXT"),
@@ -248,22 +252,25 @@ class RouterStore:
             return False
         return RouterStore._selector_matches_lane_fields(lane, sel)
 
-    def _raise_unmatched_lane(self, candidates: tuple[dict[str, str], ...], *, matched_disallowed: bool, matched_allowed: bool, matched_no_vision: bool = False) -> None:
+    def _raise_unmatched_lane(self, candidates: tuple[dict[str, str], ...], *, matched_disallowed: bool, matched_allowed: bool, matched_no_vision: bool = False, too_long_msg: str = "") -> None:
         if matched_allowed:
             raise _NoCapacity("no_capacity")
         if matched_no_vision:
             raise ValueError("this lane can't take pictures")
+        if too_long_msg:
+            raise ValueError(too_long_msg)
         if matched_disallowed:
             raise PermissionError("lane_not_allowed_for_caller")
         if not any(self._selector_matches_lane_fields(lane, sel) for sel in candidates for lane in self.lanes):
             raise PermissionError("lane_not_configured")
         raise _NoCapacity("no_capacity")
 
-    def _choose_lane(self, candidates: tuple[dict[str, str], ...], exclude_family: str | None, *, caller: str, writable_workspace: bool, po_call: bool = False, has_attachments: bool = False) -> LaneSpec:
+    def _choose_lane(self, candidates: tuple[dict[str, str], ...], exclude_family: str | None, *, caller: str, writable_workspace: bool, po_call: bool = False, has_attachments: bool = False, prompt_chars: int = 0) -> LaneSpec:
         policy = self.caller_policies.get(caller) or {}
         allowed_clients, allowed_models = policy.get("allowed_clients"), policy.get("allowed_models")
         backoffs = resilience.active_lane_backoffs(self._conn)
         matched_disallowed = matched_allowed = matched_no_vision = False
+        max_fit_chars = 0
         for sel in candidates:
             if (allowed_clients is not None and sel.get("client") and sel["client"] not in allowed_clients) or (allowed_models is not None and sel.get("model") and sel["model"] not in allowed_models):
                 matched_disallowed = True
@@ -277,6 +284,9 @@ class RouterStore:
                 if has_attachments and lane.client not in VISION_CLIENTS:
                     matched_no_vision = True
                     continue
+                if lane.max_prompt_chars is not None and prompt_chars > lane.max_prompt_chars:
+                    max_fit_chars = max(max_fit_chars, lane.max_prompt_chars)
+                    continue
                 matched_allowed = True
                 if lane.key in backoffs:
                     continue
@@ -285,7 +295,8 @@ class RouterStore:
                     n = int(self._conn.execute("SELECT count(*) AS n FROM runs WHERE lane_key=? AND state IN ('running', 'cancelling')", (lane.key,)).fetchone()["n"])
                 if n < lane.workers:
                     return lane
-        self._raise_unmatched_lane(candidates, matched_disallowed=matched_disallowed, matched_allowed=matched_allowed, matched_no_vision=matched_no_vision)
+        too_long = f"prompt_too_long:{prompt_chars}>{max_fit_chars}" if max_fit_chars else ""
+        self._raise_unmatched_lane(candidates, matched_disallowed=matched_disallowed, matched_allowed=matched_allowed, matched_no_vision=matched_no_vision, too_long_msg=too_long)
         raise AssertionError("unreachable")
 
     def _row_to_dict(self, row: sqlite3.Row | None) -> dict | None:
@@ -294,7 +305,7 @@ class RouterStore:
         fields = (
             "id", "caller", "lane_key", "family", "review_tier", "state", "answer", "error", "session_id",
             "target_repo", "target_branch", "story_id", "created_at", "updated_at", "finished_at",
-            "input_tokens", "output_tokens", "cache_read_tokens", "tool_calls", "tool_errors", "trace_path", "resolved_alias",
+            "input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens", "tool_calls", "tool_errors", "trace_path", "resolved_alias",
         )
         raw_ans = row["answer"]
         ans_clean, red_n = (None, 0) if raw_ans is None else redact_with_count(str(raw_ans))
@@ -349,7 +360,7 @@ class RouterStore:
             snap = {
                 lane.key: {
                     "client": lane.client, "family": lane.family, "model": lane.model, "review_tier": lane.review_tier,
-                    "allowed_roles": list(lane.allowed_roles), "workers": lane.workers,
+                    "allowed_roles": list(lane.allowed_roles), "workers": lane.workers, "max_prompt_chars": lane.max_prompt_chars,
                     "running": int(self._conn.execute("SELECT count(*) AS n FROM runs WHERE lane_key=? AND state IN ('running', 'cancelling')", (lane.key,)).fetchone()["n"]),
                     "calls_today": daily.get(lane.key, 0), "paused_until": backoffs.get(lane.key),
                 }
@@ -413,7 +424,7 @@ class RouterStore:
                     assert row_dict is not None
                     return 200, row_dict
             resilience.enforce_caller_daily_cap(self._conn, caller, policy if isinstance(policy, dict) else None, now=now)
-            lane = self._choose_lane(resolved_candidates, exclude_family, caller=caller, writable_workspace=writable_workspace, po_call=po_call, has_attachments=bool(validated_att))
+            lane = self._choose_lane(resolved_candidates, exclude_family, caller=caller, writable_workspace=writable_workspace, po_call=po_call, has_attachments=bool(validated_att), prompt_chars=len(prompt))
             call_id, attempt_id = uuid.uuid4().hex, uuid.uuid4().hex
             is_mem = self.db_path == ":memory:" or "mode=memory" in self.db_path or self.db_path.startswith("file::memory:")
             trace_path = None if is_mem else str(Path(self.db_path).parent / "traces" / f"{call_id}.jsonl")
@@ -499,10 +510,10 @@ class RouterStore:
                 self._conn.execute("BEGIN IMMEDIATE")
                 try:
                     self._conn.execute(
-                        "UPDATE runs SET state=?, answer=?, error=?, session_id=?, input_tokens=?, output_tokens=?, cache_read_tokens=?, tool_calls=?, tool_errors=?, trace_path=COALESCE(?, trace_path), updated_at=?, finished_at=? WHERE id=?",
+                        "UPDATE runs SET state=?, answer=?, error=?, session_id=?, input_tokens=?, output_tokens=?, cache_read_tokens=?, cache_creation_tokens=?, tool_calls=?, tool_errors=?, trace_path=COALESCE(?, trace_path), updated_at=?, finished_at=? WHERE id=?",
                         (
                             state, ans_text, err_redacted, result.get("session_id"),
-                            _s_int(result.get("input_tokens")), _s_int(result.get("output_tokens")), _s_int(result.get("cache_read_tokens")),
+                            _s_int(result.get("input_tokens")), _s_int(result.get("output_tokens")), _s_int(result.get("cache_read_tokens")), _s_int(result.get("cache_creation_tokens")),
                             _s_int(result.get("tool_calls")), _s_int(result.get("tool_errors")), result.get("trace_path"), now, now, call_id,
                         ),
                     )
