@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from sov_agent_lite.adapters import run_subprocess_adapter
+from sov_agent_lite.adapters import limit_hit_counts, resolve_byte_limit, run_subprocess_adapter
 from sov_agent_lite.router import LaneSpec, RouterStore
 from sov_agent_lite.trace import MAX_TRACE_EVENTS, TraceRecorder
 from sov_agent_lite.vendor_adapters import (
@@ -205,8 +205,20 @@ class TestTraceFlightRecorder(unittest.TestCase):
             [json.dumps({"type": "result", "subtype": "error_max_turns", "is_error": False, "session_id": "sess_max_turns"})],
             sub_res={"ok": True, "state": "done", "answer": "", "error": "", "returncode": 0},
         )
-        self.assertFalse(out3["ok"])
+        self.assertEqual((out3["ok"], out3["stdout_truncated"], out3["stderr_truncated"]), (False, False, False))
         self.assertIn("error_max_turns", out3["error"])
+        # Env limit override + bounds validation + hit counter & stderr log line
+        import io, os
+        from contextlib import redirect_stderr
+        with mock.patch.dict(os.environ, {"SOV_AGENT_MAX_STDOUT_BYTES": "4096"}):
+            self.assertEqual(resolve_byte_limit("max_stdout_bytes", "SOV_AGENT_MAX_STDOUT_BYTES"), 4096)
+        for bad in ("2MB", "10", str(128 * 1024 * 1024)):
+            with mock.patch.dict(os.environ, {"SOV_AGENT_MAX_STDOUT_BYTES": bad}), self.assertRaisesRegex(ValueError, "invalid_limit:max_stdout_bytes"):
+                resolve_byte_limit("max_stdout_bytes", "SOV_AGENT_MAX_STDOUT_BYTES")
+        before, err_buf = limit_hit_counts()["max_stdout_bytes"], io.StringIO()
+        with redirect_stderr(err_buf):
+            run_subprocess_adapter([sys.executable, "-c", "print('x'*200)"], "", max_stdout_bytes=64, timeout_s=5.0)
+        self.assertEqual((limit_hit_counts()["max_stdout_bytes"], "[sov-agent] limit_hit name=max_stdout_bytes" in err_buf.getvalue()), (before + 1, True))
 
 
 if __name__ == "__main__":

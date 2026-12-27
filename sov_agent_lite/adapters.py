@@ -68,14 +68,17 @@ def _record_limit_hit(name: str, limit: int) -> int:
     return cnt
 
 
-def _resolve_byte_limit(name: str, env_var: str, explicit: int | None) -> int:
+def resolve_byte_limit(name: str, env_var: str, explicit: int | None = None) -> int:
     if explicit is not None:
         return explicit
     spec = LIMIT_SPECS[name]
     raw = os.environ.get(env_var)
     if not raw:
         return int(spec["default"])
-    val = int(raw)
+    try:
+        val = int(raw.strip())
+    except ValueError:
+        raise ValueError(f"invalid_limit:{name}:{raw}") from None
     if not (spec["min"] <= val <= spec["max"]):
         raise ValueError(f"invalid_limit:{name}:{val}")
     return val
@@ -158,8 +161,8 @@ def run_subprocess_adapter(
     extra_env: dict[str, str] | None = None,
     exact_env: bool = False,
 ) -> dict:
-    max_stdout_bytes = _resolve_byte_limit("max_stdout_bytes", "SOV_AGENT_MAX_STDOUT_BYTES", max_stdout_bytes)
-    max_stderr_bytes = _resolve_byte_limit("max_stderr_bytes", "SOV_AGENT_MAX_STDERR_BYTES", max_stderr_bytes)
+    max_stdout_bytes = resolve_byte_limit("max_stdout_bytes", "SOV_AGENT_MAX_STDOUT_BYTES", max_stdout_bytes)
+    max_stderr_bytes = resolve_byte_limit("max_stderr_bytes", "SOV_AGENT_MAX_STDERR_BYTES", max_stderr_bytes)
     if timeout_s <= 0 or max_stdout_bytes < 0 or max_stderr_bytes < 0:
         raise ValueError("invalid_adapter_limits")
     deadline = time.monotonic() + timeout_s
