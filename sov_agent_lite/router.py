@@ -15,12 +15,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
 
-from . import auth_gate, mcp_inject, resilience, workspaces
+from . import auth_gate, lane_select, mcp_inject, resilience, workspaces
 from .adapters import kill_process_group
+from .lane_select import _NoCapacity
+from .lane_select import validate_selector_dict as _validate_selector_dict
 from .privacy import redact_log_text, redact_with_count, validate_attachments
 from .vendor_adapters import (
     CLIENT_FAMILY,
-    VISION_CLIENTS,
     canonical_family,
     execute_vendor_lane,
 )
@@ -101,19 +102,6 @@ class LaneSpec:
 def _default_executor(lane: LaneSpec, prompt: str, timeout_s: float, on_spawn, **kw) -> dict:
     ws = kw.pop("workspace_dir", None)
     return execute_vendor_lane(lane, prompt, timeout_s=timeout_s, on_spawn=on_spawn, cwd=str(ws) if ws is not None else None, **kw)
-
-
-class _NoCapacity(LookupError, RuntimeError):
-    pass
-
-
-_SELECTOR_KEYS = frozenset({"client", "service", "model", "family", "review_tier", "capability"})
-
-
-def _validate_selector_dict(raw: object) -> dict[str, str]:
-    if not isinstance(raw, dict) or (set(raw) - _SELECTOR_KEYS) or any(not isinstance(k, str) or not isinstance(v, str) or not v.strip() for k, v in raw.items()):
-        raise ValueError("invalid_selector")
-    return {str(k): str(v).strip() for k, v in raw.items()}
 
 
 def _normalize_aliases(raw: object) -> dict[str, tuple[dict[str, str], ...]]:
@@ -223,124 +211,17 @@ class RouterStore:
             raise ValueError("invalid_story_id")
 
     def resolve_select_candidates(self, select: dict | None) -> tuple[dict[str, str], ...]:
-        if not select:
-            return ({},)
-        if not isinstance(select, dict):
-            raise ValueError("invalid_selector")  # noqa: TRY004
-        res = dict(select)
-        alias = res.pop("alias", None)
-        overrides = _validate_selector_dict(res)
-        if alias is None:
-            return (overrides,)
-        if not isinstance(alias, str):
-            raise ValueError("unknown_alias")  # noqa: TRY004
-        alias_key = alias.strip()
-        if alias_key not in self.aliases:
-            raise ValueError("unknown_alias")
-        out: list[dict[str, str]] = []
-        seen: set[tuple[tuple[str, str], ...]] = set()
-        for cand in self.aliases[alias_key]:
-            merged = _validate_selector_dict({**cand, **overrides})
-            sig = tuple(sorted(merged.items()))
-            if sig not in seen:
-                seen.add(sig)
-                out.append(merged)
-        return tuple(out)
+        return lane_select.resolve_select_candidates(self.aliases, select)
 
     @staticmethod
     def _selector_matches_lane_fields(lane: LaneSpec, sel: dict[str, str]) -> bool:
-        return not any((v not in lane.capabilities if k == "capability" else getattr(lane, k) != v) for k, v in sel.items())
-
-    @staticmethod
-    def _lane_matches_selector(
-        lane: LaneSpec, sel: dict[str, str], exclude_family: str | None,
-        *, writable_workspace: bool, po_call: bool, has_attachments: bool = False,
-    ) -> bool:
-        if has_attachments and lane.client not in VISION_CLIENTS:
-            return False
-        if lane.client == "local" and (writable_workspace or po_call):
-            return False
-        if po_call and "po" not in lane.allowed_roles:
-            return False
-        if not po_call and writable_workspace and lane.allowed_roles and "author" not in lane.allowed_roles:
-            return False
-        if exclude_family and lane.family.casefold() == exclude_family.casefold():
-            return False
-        return RouterStore._selector_matches_lane_fields(lane, sel)
-
-    def _raise_unmatched_lane(self, candidates: tuple[dict[str, str], ...], *, matched_disallowed: bool, matched_allowed: bool, matched_no_vision: bool = False, too_long_msg: str = "") -> None:
-        if matched_allowed:
-            raise _NoCapacity("no_capacity")
-        if matched_no_vision:
-            raise ValueError("this lane can't take pictures")
-        if too_long_msg:
-            raise ValueError(too_long_msg)
-        if matched_disallowed:
-            raise PermissionError("lane_not_allowed_for_caller")
-        if not any(self._selector_matches_lane_fields(lane, sel) for sel in candidates for lane in self.lanes):
-            raise PermissionError("lane_not_configured")
-        raise _NoCapacity("no_capacity")
+        return lane_select.selector_matches_lane_fields(lane, sel)
 
     def _choose_lane(self, candidates: tuple[dict[str, str], ...], exclude_family: str | None, *, caller: str, writable_workspace: bool, po_call: bool = False, has_attachments: bool = False, prompt_chars: int = 0, queue_ticket: object | None = None) -> LaneSpec:
-        policy = self.caller_policies.get(caller) or {}
-        allowed_clients, allowed_models = policy.get("allowed_clients"), policy.get("allowed_models")
-        backoffs = resilience.active_lane_backoffs(self._conn)
-        matched_disallowed = matched_allowed = matched_no_vision = False
-        max_fit_chars = 0
-        auth_blocked_reason: str | None = None
-        busy_info: tuple[str, int, int] | None = None
-        reap_cb = lambda pgid, ticks: kill_process_group(pgid, grace_s=0.1, expected_ticks=ticks)
-        total_n = auth_gate.total_running_count(self._conn) if self.max_total_workers is not None else 0
-        if self.max_total_workers is not None and total_n >= self.max_total_workers and resilience.reap_expired_running(self._conn, on_kill=reap_cb):
-            total_n = auth_gate.total_running_count(self._conn)
-        machine_full = self.max_total_workers is not None and (total_n >= self.max_total_workers or not self._login_queue.can_acquire("login:machine", queue_ticket))
-        mem_ok, mem_free, mem_need = self._mem_gate.check(time.monotonic())
-        mem_full = self._mem_gate.min_free_mb is not None and (not mem_ok or not self._login_queue.can_acquire("login:memory", queue_ticket))
-        for sel in candidates:
-            if (allowed_clients is not None and sel.get("client") and sel["client"] not in allowed_clients) or (allowed_models is not None and sel.get("model") and sel["model"] not in allowed_models):
-                matched_disallowed = True
-                continue
-            for lane in self.lanes:
-                if not self._lane_matches_selector(lane, sel, exclude_family, writable_workspace=writable_workspace, po_call=po_call, has_attachments=False):
-                    continue
-                if (allowed_clients is not None and lane.client not in allowed_clients) or (allowed_models is not None and lane.model not in allowed_models):
-                    matched_disallowed = True
-                    continue
-                if has_attachments and lane.client not in VISION_CLIENTS:
-                    matched_no_vision = True
-                    continue
-                if lane.max_prompt_chars is not None and prompt_chars > lane.max_prompt_chars:
-                    max_fit_chars = max(max_fit_chars, lane.max_prompt_chars)
-                    continue
-                matched_allowed = True
-                login_key = auth_gate.login_scope_key(lane.client)
-                ok_auth, auth_err = auth_gate.check_login_admission(
-                    lane.client, conn=self._conn, host_home=self.auth_check_home, lock_dir=self.renew_lock_dir,
-                    refresh_margin_s=self.auth_refresh_margin_s, backoffs=backoffs, clear_hold_fn=resilience.clear_auth_hold_if_renewed,
-                )
-                if not ok_auth:
-                    auth_blocked_reason = auth_blocked_reason or auth_err
-                    continue
-                if lane.key in backoffs or login_key in backoffs:
-                    continue
-                n = int(self._conn.execute("SELECT count(*) AS n FROM runs WHERE lane_key=? AND state IN ('running', 'cancelling')", (lane.key,)).fetchone()["n"])
-                if n >= lane.workers and resilience.reap_expired_running(self._conn, on_kill=reap_cb):
-                    n = int(self._conn.execute("SELECT count(*) AS n FROM runs WHERE lane_key=? AND state IN ('running', 'cancelling')", (lane.key,)).fetchone()["n"])
-                login_cap = self.login_workers.get(login_key)
-                login_n = auth_gate.login_scope_running_count(self._conn, login_key) if login_cap is not None else n
-                if not self._login_queue.can_acquire(login_key, queue_ticket) or (login_cap is not None and n < lane.workers and login_n >= login_cap):
-                    busy_info = busy_info or (login_key, login_n, login_cap if login_cap is not None else lane.workers)
-                    continue
-                if n < lane.workers and not machine_full and not mem_full:
-                    return lane
-                busy_info = busy_info or (("login:memory", mem_free, mem_need) if (n < lane.workers and not machine_full and mem_full) else ("login:machine", total_n, self.max_total_workers) if (n < lane.workers and self.max_total_workers is not None) else (login_key, n, lane.workers))
-        if busy_info is not None:
-            raise auth_gate.LoginBusyError(busy_info[0], busy_info[1], busy_info[2], self._login_queue.waiting(busy_info[0]))
-        if auth_blocked_reason is not None:
-            raise _NoCapacity(f"auth_unavailable:{auth_blocked_reason}")
-        too_long = f"prompt_too_long:{prompt_chars}>{max_fit_chars}" if max_fit_chars else ""
-        self._raise_unmatched_lane(candidates, matched_disallowed=matched_disallowed, matched_allowed=matched_allowed, matched_no_vision=matched_no_vision, too_long_msg=too_long)
-        raise AssertionError("unreachable")
+        return lane_select.choose_lane(
+            self, candidates, exclude_family, caller=caller, writable_workspace=writable_workspace,
+            po_call=po_call, has_attachments=has_attachments, prompt_chars=prompt_chars, queue_ticket=queue_ticket,
+        )
 
     def _row_to_dict(self, row: sqlite3.Row | None) -> dict | None:
         if row is None:
