@@ -61,12 +61,19 @@ def _parse_tokens(raw: str) -> dict[str, str]:
 
 def _store(db: str, config: str | None = None, *, workspace_root: str | None = None, mirror_root: str | None = None) -> RouterStore:
     lanes, aliases, data = _load_config(config)
+    auth_home = None if data.get("auth_gate_enabled") is False else Path(os.path.abspath(os.path.expanduser("~")))
     return RouterStore(
         db, lanes,
         workspace_root=workspace_root if workspace_root is not None else data.get("workspace_root"),
         mirror_root=mirror_root if mirror_root is not None else data.get("mirror_root"),
         caller_policies=data.get("caller_policies"), agile_mcp=data.get("agile_mcp"),
         ro_binds=data.get("ro_bind_paths") or data.get("ro_binds"), aliases=aliases,
+        auth_check_home=auth_home,
+        login_workers=data.get("login_workers"),
+        max_total_workers=data.get("max_total_workers"),
+        min_free_mb=data.get("min_free_mb"),
+        startup_reserve_mb=data.get("startup_reserve_mb", 512),
+        startup_reserve_s=data.get("startup_reserve_s", 15.0),
     )
 
 
