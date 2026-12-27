@@ -1,0 +1,16 @@
+[Unit]
+Description=SovWorks Read-Only Multi-Vendor Auth Expiry and Hold Alarm
+After=network-online.target sovworks-agile.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=sovagent
+Group=sovagent
+WorkingDirectory=/tmp
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadOnlyPaths=/home/sovagent
+ReadWritePaths=/var/lib/sovworks/agent
+ExecStart=/usr/bin/python3 /usr/local/sbin/sov-vendor-auth-alarm
