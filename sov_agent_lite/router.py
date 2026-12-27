@@ -169,6 +169,7 @@ class RouterStore:
                 ("input_tokens", "INTEGER NOT NULL DEFAULT 0"),
                 ("output_tokens", "INTEGER NOT NULL DEFAULT 0"),
                 ("cache_read_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                ("cache_creation_tokens", "INTEGER NOT NULL DEFAULT 0"),
                 ("tool_calls", "INTEGER NOT NULL DEFAULT 0"),
                 ("tool_errors", "INTEGER NOT NULL DEFAULT 0"),
                 ("trace_path", "TEXT"),
@@ -289,7 +290,7 @@ class RouterStore:
         fields = (
             "id", "caller", "lane_key", "family", "review_tier", "state", "answer", "error", "session_id",
             "target_repo", "target_branch", "story_id", "created_at", "updated_at", "finished_at",
-            "input_tokens", "output_tokens", "cache_read_tokens", "tool_calls", "tool_errors", "trace_path", "resolved_alias",
+            "input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens", "tool_calls", "tool_errors", "trace_path", "resolved_alias",
         )
         raw_ans = row["answer"]
         ans_clean, red_n = (None, 0) if raw_ans is None else redact_with_count(str(raw_ans))
@@ -494,10 +495,10 @@ class RouterStore:
                 self._conn.execute("BEGIN IMMEDIATE")
                 try:
                     self._conn.execute(
-                        "UPDATE runs SET state=?, answer=?, error=?, session_id=?, input_tokens=?, output_tokens=?, cache_read_tokens=?, tool_calls=?, tool_errors=?, trace_path=COALESCE(?, trace_path), updated_at=?, finished_at=? WHERE id=?",
+                        "UPDATE runs SET state=?, answer=?, error=?, session_id=?, input_tokens=?, output_tokens=?, cache_read_tokens=?, cache_creation_tokens=?, tool_calls=?, tool_errors=?, trace_path=COALESCE(?, trace_path), updated_at=?, finished_at=? WHERE id=?",
                         (
                             state, ans_text, err_redacted, result.get("session_id"),
-                            _s_int(result.get("input_tokens")), _s_int(result.get("output_tokens")), _s_int(result.get("cache_read_tokens")),
+                            _s_int(result.get("input_tokens")), _s_int(result.get("output_tokens")), _s_int(result.get("cache_read_tokens")), _s_int(result.get("cache_creation_tokens")),
                             _s_int(result.get("tool_calls")), _s_int(result.get("tool_errors")), result.get("trace_path"), now, now, call_id,
                         ),
                     )

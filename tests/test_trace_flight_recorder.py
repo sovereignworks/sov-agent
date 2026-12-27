@@ -47,7 +47,7 @@ class TestTraceFlightRecorder(unittest.TestCase):
                 "is_error": False,
                 "result": "All checks passed.",
                 "session_id": "sess_claude_12345",
-                "usage": {"input_tokens": 1200, "output_tokens": 350, "cache_read_input_tokens": 800},
+                "usage": {"input_tokens": 2, "cache_creation_input_tokens": 7086, "cache_read_input_tokens": 11836, "output_tokens": 4, "output_tokens_details": {"thinking_tokens": 0}},
             }),
         ]
         sid, ans = extract_session_and_answer("claude", "\n".join(lines))
@@ -60,11 +60,7 @@ class TestTraceFlightRecorder(unittest.TestCase):
             for ln in lines:
                 rec.record_line(ln)
             summary = rec.finish(state="done", ok=True)
-            self.assertEqual(summary["tool_calls"], 1)
-            self.assertEqual(summary["tool_errors"], 0)
-            self.assertEqual(summary["input_tokens"], 1200)
-            self.assertEqual(summary["output_tokens"], 350)
-            self.assertEqual(summary["cache_read_tokens"], 800)
+            self.assertEqual((summary["tool_calls"], summary["tool_errors"], summary["input_tokens"], summary["output_tokens"], summary["cache_read_tokens"], summary["cache_creation_tokens"]), (1, 0, 18924, 4, 11836, 7086))
             events = [json.loads(x) for x in tp.read_text(encoding="utf-8").splitlines()]
             self.assertEqual([e["event"] for e in events], ["call.start", "tool.call", "tool.result", "usage", "call.end"])
             self.assertEqual(events[1]["name"], "Bash")
@@ -123,7 +119,7 @@ class TestTraceFlightRecorder(unittest.TestCase):
                     "session_id": "sess_12345678",
                     "input_tokens": 420,
                     "output_tokens": 88,
-                    "cache_read_tokens": 100,
+                    "cache_read_tokens": 100, "cache_creation_tokens": 250,
                     "tool_calls": 3,
                     "tool_errors": 1,
                     "trace_path": str(p),
@@ -133,11 +129,7 @@ class TestTraceFlightRecorder(unittest.TestCase):
             try:
                 status, row = store.submit_call("sovworks-review", "check", story_id="ST-99", wait_s=5.0)
                 self.assertEqual(status, 200)
-                self.assertEqual(row["input_tokens"], 420)
-                self.assertEqual(row["output_tokens"], 88)
-                self.assertEqual(row["cache_read_tokens"], 100)
-                self.assertEqual(row["tool_calls"], 3)
-                self.assertEqual(row["tool_errors"], 1)
+                self.assertEqual((row["input_tokens"], row["output_tokens"], row["cache_read_tokens"], row["cache_creation_tokens"], row["tool_calls"], row["tool_errors"]), (420, 88, 100, 250, 3, 1))
                 self.assertTrue(Path(row["trace_path"]).is_file())
             finally:
                 store.close()

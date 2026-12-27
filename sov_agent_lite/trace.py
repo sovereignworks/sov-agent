@@ -70,7 +70,7 @@ class TraceRecorder:
         self._t0 = time.monotonic()
         self.truncated = False
         self.tool_calls = self.tool_errors = 0
-        self.input_tokens = self.output_tokens = self.cache_read_tokens = 0
+        self.input_tokens = self.output_tokens = self.cache_read_tokens = self.cache_creation_tokens = 0
         self.terminal_result: dict | None = None
         self.grok_refused_tools: list[str] = []
         self._grok_tools: dict[str, str] = {}
@@ -142,30 +142,34 @@ class TraceRecorder:
             rec["name"] = name
         self._emit(rec)
 
-    def _usage_tuple(self, usage: dict) -> tuple[int, int, int]:
+    def _usage_tuple(self, usage: dict) -> tuple[int, int, int, int]:
         inp = _pos_int(usage.get("input_tokens") if usage.get("input_tokens") is not None else usage.get("inputTokens"))
         out = _pos_int(usage.get("output_tokens") if usage.get("output_tokens") is not None else usage.get("outputTokens"))
         cache = _pos_int(usage.get("cache_read_input_tokens") or usage.get("cached_input_tokens") or usage.get("cacheReadTokens"))
-        return inp, out, cache
+        created = _pos_int(usage.get("cache_creation_input_tokens") or usage.get("cacheCreationInputTokens"))
+        if self.client == "claude":
+            inp += cache + created
+        return inp, out, cache, created
 
     def _add_usage(self, usage: dict) -> None:
-        inp, out, cache = self._usage_tuple(usage)
-        if not (inp or out or cache):
+        inp, out, cache, created = self._usage_tuple(usage)
+        if not (inp or out or cache or created):
             return
         self.input_tokens += inp
         self.output_tokens += out
         self.cache_read_tokens += cache
-        self._emit({"event": "usage", "input_tokens": inp, "output_tokens": out, "cache_read_tokens": cache})
+        self.cache_creation_tokens += created
+        self._emit({"event": "usage", "input_tokens": inp, "output_tokens": out, "cache_read_tokens": cache, "cache_creation_tokens": created})
 
     def _set_usage(self, usage: dict) -> None:
         """Replace totals with an authoritative cumulative summary (avoids 2x double-count)."""
-        inp, out, cache = self._usage_tuple(usage)
-        if not (inp or out or cache):
+        inp, out, cache, created = self._usage_tuple(usage)
+        if not (inp or out or cache or created):
             return
-        changed = (inp, out, cache) != (self.input_tokens, self.output_tokens, self.cache_read_tokens)
-        self.input_tokens, self.output_tokens, self.cache_read_tokens = inp, out, cache
+        changed = (inp, out, cache, created) != (self.input_tokens, self.output_tokens, self.cache_read_tokens, self.cache_creation_tokens)
+        self.input_tokens, self.output_tokens, self.cache_read_tokens, self.cache_creation_tokens = inp, out, cache, created
         if changed:
-            self._emit({"event": "usage", "input_tokens": inp, "output_tokens": out, "cache_read_tokens": cache, "cumulative": True})
+            self._emit({"event": "usage", "input_tokens": inp, "output_tokens": out, "cache_read_tokens": cache, "cache_creation_tokens": created, "cumulative": True})
 
     def _record_claude_block(self, blk: dict) -> None:
         btype = blk.get("type")
@@ -306,6 +310,7 @@ class TraceRecorder:
                 "input_tokens": self.input_tokens,
                 "output_tokens": self.output_tokens,
                 "cache_read_tokens": self.cache_read_tokens,
+                "cache_creation_tokens": self.cache_creation_tokens,
                 "tool_calls": self.tool_calls,
                 "tool_errors": self.tool_errors,
                 "trace_path": str(self.trace_path) if self.trace_path else None,
