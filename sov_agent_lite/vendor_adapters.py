@@ -7,7 +7,12 @@ import re
 import tempfile
 from contextlib import ExitStack
 
-from .adapters import resolve_byte_limit, run_openai_http_adapter, run_subprocess_adapter
+from .adapters import (
+    LIMIT_SPECS,
+    resolve_byte_limit,
+    run_openai_http_adapter,
+    run_subprocess_adapter,
+)
 from .mcp_inject import prepare_cli_mcp
 from .privacy import materialize_attachments, read_secret_file, redact_log_text
 from .trace import TraceRecorder
@@ -475,7 +480,7 @@ def execute_vendor_lane(
     error = str(result.get("error") or "").encode("utf-8", "replace").decode("utf-8")
     out_trunc = bool(result.get("stdout_truncated") or error == "output_truncated")
     err_trunc = bool(result.get("stderr_truncated"))
-    cap_b = int(result.get("max_stdout_bytes") or resolve_byte_limit("max_stdout_bytes", "SOV_AGENT_MAX_STDOUT_BYTES"))
+    cap_b = int(result.get("max_stdout_bytes") or (resolve_byte_limit("max_stdout_bytes", "SOV_AGENT_MAX_STDOUT_BYTES") if out_trunc else LIMIT_SPECS["max_stdout_bytes"]["default"]))
     trunc_meta = {"stdout_truncated": out_trunc, "stderr_truncated": err_trunc, "max_stdout_bytes": cap_b}
     if error == "output_truncated":
         if term is not None and not structured_err and answer and result.get("returncode") == 0:

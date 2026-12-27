@@ -1,14 +1,21 @@
 """Tests for real-time JSONL trajectory flight recorder, timeout capture, and redaction."""
 from __future__ import annotations
 
+import io
 import json
+import os
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest import mock
 
-from sov_agent_lite.adapters import limit_hit_counts, resolve_byte_limit, run_subprocess_adapter
+from sov_agent_lite.adapters import (
+    limit_hit_counts,
+    resolve_byte_limit,
+    run_subprocess_adapter,
+)
 from sov_agent_lite.router import LaneSpec, RouterStore
 from sov_agent_lite.trace import MAX_TRACE_EVENTS, TraceRecorder
 from sov_agent_lite.vendor_adapters import (
@@ -21,9 +28,7 @@ from sov_agent_lite.vendor_adapters import (
 class TestTraceFlightRecorder(unittest.TestCase):
     def test_claude_stream_json_argv_and_trace_extraction(self) -> None:
         argv = build_vendor_argv("claude", "claude-fable-5-2", workspace="/tmp/ws", workspace_mode="read_only")
-        self.assertIn("--output-format", argv)
-        self.assertIn("stream-json", argv)
-        self.assertIn("--verbose", argv)
+        self.assertTrue({"--output-format", "stream-json", "--verbose"}.issubset(argv))
 
         lines = [
             json.dumps({"type": "system", "subtype": "init", "session_id": "sess_claude_12345"}),
@@ -81,17 +86,11 @@ class TestTraceFlightRecorder(unittest.TestCase):
             rec = TraceRecorder(tp, call_id="c_to", client="codex", meta={"caller": "author", "prompt": "run"}, extra_secrets=(secret,))
             res = run_subprocess_adapter([sys.executable, "-c", script], "", timeout_s=0.5, on_stdout_line=rec.record_line)
             summary = rec.finish(state=res["state"], ok=res["ok"], error=res["error"])
-            self.assertEqual(res["state"], "in_doubt")
-            self.assertEqual(summary["tool_calls"], 1)
-            self.assertEqual(summary["tool_errors"], 1)
-            self.assertEqual(summary["input_tokens"], 500)
+            self.assertEqual((res["state"], summary["tool_calls"], summary["tool_errors"], summary["input_tokens"]), ("in_doubt", 1, 1, 500))
             raw = tp.read_text(encoding="utf-8")
-            self.assertNotIn(secret, raw)
-            self.assertNotIn("ghp_abcdefghij1234567890abcdefghij123456", raw)
-            self.assertIn("[REDACTED]", raw)
+            self.assertTrue(secret not in raw and "ghp_abcdefghij1234567890abcdefghij123456" not in raw and "[REDACTED]" in raw)
             events = [json.loads(x) for x in raw.splitlines()]
-            self.assertEqual(events[-1]["event"], "call.end")
-            self.assertEqual(events[-1]["state"], "in_doubt")
+            self.assertEqual((events[-1]["event"], events[-1]["state"]), ("call.end", "in_doubt"))
 
     def test_trace_enforces_event_cap_and_router_persists_telemetry(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -207,9 +206,6 @@ class TestTraceFlightRecorder(unittest.TestCase):
         )
         self.assertEqual((out3["ok"], out3["stdout_truncated"], out3["stderr_truncated"]), (False, False, False))
         self.assertIn("error_max_turns", out3["error"])
-        # Env limit override + bounds validation + hit counter & stderr log line
-        import io, os
-        from contextlib import redirect_stderr
         with mock.patch.dict(os.environ, {"SOV_AGENT_MAX_STDOUT_BYTES": "4096"}):
             self.assertEqual(resolve_byte_limit("max_stdout_bytes", "SOV_AGENT_MAX_STDOUT_BYTES"), 4096)
         for bad in ("2MB", "10", str(128 * 1024 * 1024)):
