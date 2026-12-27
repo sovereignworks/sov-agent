@@ -57,8 +57,10 @@ def selector_matches_lane_fields(lane: LaneSpec, sel: dict[str, str]) -> bool:
 
 def lane_matches_selector(
     lane: LaneSpec, sel: dict[str, str], exclude_family: str | None,
-    *, writable_workspace: bool, po_call: bool,
+    *, writable_workspace: bool, po_call: bool, has_attachments: bool = False,
 ) -> bool:
+    if has_attachments and lane.client not in VISION_CLIENTS:
+        return False
     if lane.client == "local" and (writable_workspace or po_call):
         return False
     if po_call and "po" not in lane.allowed_roles:
@@ -111,7 +113,7 @@ def choose_lane(
             matched_disallowed = True
             continue
         for lane in store.lanes:
-            if not lane_matches_selector(lane, sel, exclude_family, writable_workspace=writable_workspace, po_call=po_call):
+            if not lane_matches_selector(lane, sel, exclude_family, writable_workspace=writable_workspace, po_call=po_call, has_attachments=False):
                 continue
             if (allowed_clients is not None and lane.client not in allowed_clients) or (allowed_models is not None and lane.model not in allowed_models):
                 matched_disallowed = True

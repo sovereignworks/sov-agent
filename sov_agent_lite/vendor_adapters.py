@@ -53,7 +53,7 @@ def build_vendor_argv(
     effort: str = "medium", prompt_file: str | None = None, workspace: str | None = None,
     timeout_s: float | None = None, workspace_mode: str = "none", mcp_url: str | None = None,
     mcp_config_path: str | None = None, mcp_enabled: bool = False,
-    image_files: list[tuple[str, str]] | None = None,
+    image_files: list[tuple[str, str]] | None = None, prompt_json: str | None = None,
 ) -> list[str]:
     name = str(client or "").strip().lower()
     if name == "local":
@@ -115,7 +115,9 @@ def build_vendor_argv(
             argv.extend(["--settings", json.dumps({"permissions": {"allow": allow_rules, "deny": ["write_file(*)", "edit_file(*)"]}}, separators=(",", ":"))])
     elif name == "muse":
         argv = [bin_name, "exec", "--json", *model_args]
-        if prompt_file:
+        if prompt_json:
+            argv.extend(["--prompt-json", prompt_json])
+        elif prompt_file:
             argv.extend(["--prompt-file", os.fspath(prompt_file)])
         if workspace:
             argv.extend(["--workspace", os.fspath(workspace)])
@@ -137,7 +139,7 @@ def build_vendor_argv(
             argv.extend(["--resume", resume_session_id])
     elif name in ("grok", "grok-build"):
         argv = [bin_name, "--output-format", "streaming-json", *model_args]
-        if workspace and workspace_mode != "none":
+        if workspace and (workspace_mode != "none" or prompt_json):
             argv.extend(["--cwd", os.fspath(workspace)])
         if workspace_mode == "writable":
             argv.extend(["--permission-mode", "bypassPermissions", "--always-approve"])
@@ -146,8 +148,11 @@ def build_vendor_argv(
         elif mcp_enabled:
             argv.extend(["--permission-mode", "bypassPermissions", "--always-approve", "--disallowed-tools", f"{_GROK_ALL_LOCAL_TOOLS},Read,Glob,Grep,Edit,Write,NotebookEdit,Bash"])
         elif workspace_mode == "none":
-            argv.extend(["--permission-mode", "dontAsk", "--disallowed-tools", _GROK_ALL_LOCAL_TOOLS, "--no-memory", "--no-subagents"])
-        if prompt_file:
+            dis = "list_dir,grep_search,write_file,search_replace,run_terminal_cmd,run_terminal_command" if prompt_json else _GROK_ALL_LOCAL_TOOLS
+            argv.extend(["--permission-mode", "dontAsk", "--disallowed-tools", dis, "--no-memory", "--no-subagents"])
+        if prompt_json:
+            argv.extend(["--prompt-json", prompt_json])
+        elif prompt_file:
             argv.extend(["--prompt-file", os.fspath(prompt_file)])
         if resume_session_id:
             argv.extend(["--resume", resume_session_id])
@@ -389,7 +394,7 @@ def execute_vendor_lane(
             raise ValueError("this lane can't take pictures")
         att_dir, image_files = materialize_attachments(attachments, resources) if (attachments and client == "codex") else (None, [])
         argv_images = image_files or ([("", m) for m, _ in attachments] if (client == "claude" and attachments) else [])
-        prompt_file = None
+        prompt_file = prompt_json = None
         if client in ("muse", "grok", "grok-build"):
             folder = resources.enter_context(tempfile.TemporaryDirectory(prefix="provider-prompt-"))
             prompt_file = os.path.join(folder, "prompt.txt")
@@ -408,7 +413,7 @@ def execute_vendor_lane(
             effort=effort or "medium", prompt_file=prompt_file, workspace=run_cwd,
             timeout_s=timeout_s, workspace_mode=effective_mode, mcp_url=mcp_prep["mcp_url"],
             mcp_config_path=mcp_prep["mcp_config_path"], mcp_enabled=mcp_prep["mcp_enabled"],
-            image_files=argv_images,
+            image_files=argv_images, prompt_json=prompt_json,
         )
         guard_env = {"GIT_TERMINAL_PROMPT": "0"} if not writable_workspace and client in ("grok", "grok-build") else {}
         if effective_mode == "none" and not writable_workspace and client in ("grok", "grok-build"):
