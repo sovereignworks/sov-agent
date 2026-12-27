@@ -152,7 +152,7 @@ class TestTraceFlightRecorder(unittest.TestCase):
             res = run_subprocess_adapter([sys.executable, "-c", surrogate_script], "", timeout_s=5.0, max_stdout_bytes=64, on_stdout_line=rec.record_line)
             rec.finish(state="done", ok=True)
             # Even with max_stdout_bytes=64 (truncated head), recorder captured terminal result from stream!
-            self.assertEqual(res["error"], "output_truncated")
+            self.assertEqual((res["error"], res["stdout_truncated"]), ("output_truncated", True))
             self.assertIsNotNone(rec.terminal_result)
             assert rec.terminal_result is not None
             self.assertEqual(rec.terminal_result["result"], "SURVIVED")
@@ -185,22 +185,20 @@ class TestTraceFlightRecorder(unittest.TestCase):
                     out = execute_vendor_lane(lane, "hi", trace_path=str(tp), trace_meta={"call_id": "c_evl"})
                 return out, tp.read_text(encoding="utf-8")
 
-        # Case 1: truncated stdout + valid success terminal result -> ok=True + MCP secret scrubbed
+        # Case 1: truncated stdout + valid success terminal result -> ok=True, flags & marks answer, MCP secret scrubbed
         out1, raw1 = run_case([
             json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"cmd": f"echo {mcp_tok}"}}]}}),
             json.dumps({"type": "result", "subtype": "success", "is_error": False, "session_id": "sess_trunc_ok_1", "result": "FINAL_OK"}),
-        ], sub_res={"ok": False, "state": "failed", "answer": "", "error": "output_truncated", "returncode": 0})
-        self.assertTrue(out1["ok"])
-        self.assertEqual(out1["answer"], "FINAL_OK")
-        self.assertNotIn(mcp_tok, raw1)
+        ], sub_res={"ok": False, "state": "failed", "answer": "", "error": "output_truncated", "returncode": 0, "stdout_truncated": True, "max_stdout_bytes": 2048})
+        self.assertTrue(out1["ok"] and out1["stdout_truncated"] and out1["max_stdout_bytes"] == 2048)
+        self.assertTrue(out1["answer"].startswith("FINAL_OK") and "[stdout_truncated: captured stdout hit max_stdout_bytes=2048]" in out1["answer"] and mcp_tok not in raw1)
 
         # Case 2: truncated stdout + NO terminal result -> fails closed as stdout_truncated_no_result
         out2, _ = run_case(
             [json.dumps({"type": "system", "subtype": "init"})],
-            sub_res={"ok": False, "state": "failed", "answer": "", "error": "output_truncated", "returncode": 0},
+            sub_res={"ok": False, "state": "failed", "answer": "", "error": "output_truncated", "returncode": 0, "stdout_truncated": True},
         )
-        self.assertFalse(out2["ok"])
-        self.assertEqual(out2["error"], "stdout_truncated_no_result")
+        self.assertEqual((out2["ok"], out2["error"], out2["stdout_truncated"]), (False, "stdout_truncated_no_result", True))
 
         # Case 3: subtype=error_max_turns with is_error=False & rc=0 -> fails closed!
         out3, _ = run_case(

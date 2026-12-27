@@ -473,6 +473,10 @@ def execute_vendor_lane(
     ok = bool(result.get("ok"))
     state = str(result.get("state") or ("done" if ok else "failed"))
     error = str(result.get("error") or "").encode("utf-8", "replace").decode("utf-8")
+    out_trunc = bool(result.get("stdout_truncated") or error == "output_truncated")
+    err_trunc = bool(result.get("stderr_truncated"))
+    cap_b = int(result.get("max_stdout_bytes") or 2 * 1024 * 1024)
+    trunc_meta = {"stdout_truncated": out_trunc, "stderr_truncated": err_trunc, "max_stdout_bytes": cap_b} if (out_trunc or err_trunc) else {}
     if error == "output_truncated":
         if term is not None and not structured_err and answer and result.get("returncode") == 0:
             ok, state, error = True, "done", ""
@@ -483,8 +487,10 @@ def execute_vendor_lane(
     if ok and structured_err:
         ok, state, answer, error = False, "failed", "", structured_err
     if ok and state == "done":
+        if out_trunc:
+            answer = f"{answer}\n\n[stdout_truncated: captured stdout hit max_stdout_bytes={cap_b}]"
         telemetry = recorder.finish(state="done", ok=True) if recorder is not None else {}
-        return {"ok": True, "state": "done", "answer": answer, "error": "", "session_id": session_id, **telemetry}
+        return {"ok": True, "state": "done", "answer": answer, "error": "", "session_id": session_id, **trunc_meta, **telemetry}
     if structured_err and (not error.strip() or error.lstrip().startswith("WARNING:")):
         error = structured_err
     if not error.strip():
@@ -492,4 +498,4 @@ def execute_vendor_lane(
         error = fallback[:2000] or f"cli_failed_rc_{result.get('returncode')}"
     redacted_err = redact_log_text(error)
     telemetry = recorder.finish(state=state, ok=False, error=redacted_err) if recorder is not None else {}
-    return {"ok": False, "state": state, "answer": "", "error": redacted_err, "session_id": session_id, **telemetry}
+    return {"ok": False, "state": state, "answer": "", "error": redacted_err, "session_id": session_id, **trunc_meta, **telemetry}
