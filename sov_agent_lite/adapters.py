@@ -47,6 +47,41 @@ def kill_process_group(pgid: int | None, grace_s: float = 0.2, expected_ticks: s
 
 
 _MAX_LINE_BYTES = 2 * 1024 * 1024
+LIMIT_SPECS: dict[str, dict] = {
+    "max_stdout_bytes": {"name": "max_stdout_bytes", "unit": "bytes", "min": 1024, "max": 64 * 1024 * 1024, "default": 2 * 1024 * 1024, "reason": "Bound captured subprocess stdout memory"},
+    "max_stderr_bytes": {"name": "max_stderr_bytes", "unit": "bytes", "min": 1024, "max": 8 * 1024 * 1024, "default": 256 * 1024, "reason": "Bound captured subprocess stderr memory"},
+}
+_LIMIT_LOCK = threading.Lock()
+_LIMIT_HITS: dict[str, int] = {"max_stdout_bytes": 0, "max_stderr_bytes": 0}
+
+
+def limit_hit_counts() -> dict[str, int]:
+    with _LIMIT_LOCK:
+        return dict(_LIMIT_HITS)
+
+
+def _record_limit_hit(name: str, limit: int) -> int:
+    with _LIMIT_LOCK:
+        _LIMIT_HITS[name] = _LIMIT_HITS.get(name, 0) + 1
+        cnt = _LIMIT_HITS[name]
+    print(f"[sov-agent] limit_hit name={name} limit={limit} unit=bytes count={cnt}", file=sys.stderr, flush=True)
+    return cnt
+
+
+def resolve_byte_limit(name: str, env_var: str, explicit: int | None = None) -> int:
+    if explicit is not None:
+        return explicit
+    spec = LIMIT_SPECS[name]
+    raw = os.environ.get(env_var)
+    if not raw:
+        return int(spec["default"])
+    try:
+        val = int(raw.strip())
+    except ValueError:
+        raise ValueError(f"invalid_limit:{name}:{raw}") from None
+    if not (spec["min"] <= val <= spec["max"]):
+        raise ValueError(f"invalid_limit:{name}:{val}")
+    return val
 
 
 def _drain(pipe, buf: bytearray, remaining: list[int], lock: threading.Lock, truncated: list[bool], on_line=None) -> None:
@@ -118,14 +153,16 @@ def run_subprocess_adapter(
     prompt: str,
     *,
     timeout_s: float = 60.0,
-    max_stdout_bytes: int = 2 * 1024 * 1024,
-    max_stderr_bytes: int = 256 * 1024,
+    max_stdout_bytes: int | None = None,
+    max_stderr_bytes: int | None = None,
     cwd: str | None = None,
     on_spawn=None,
     on_stdout_line=None,
     extra_env: dict[str, str] | None = None,
     exact_env: bool = False,
 ) -> dict:
+    max_stdout_bytes = resolve_byte_limit("max_stdout_bytes", "SOV_AGENT_MAX_STDOUT_BYTES", max_stdout_bytes)
+    max_stderr_bytes = resolve_byte_limit("max_stderr_bytes", "SOV_AGENT_MAX_STDERR_BYTES", max_stderr_bytes)
     if timeout_s <= 0 or max_stdout_bytes < 0 or max_stderr_bytes < 0:
         raise ValueError("invalid_adapter_limits")
     deadline = time.monotonic() + timeout_s
@@ -169,11 +206,16 @@ def run_subprocess_adapter(
             raise subprocess.TimeoutExpired(argv, timeout_s)
         stdout_text = bytes(out_buf).decode("utf-8", "replace")
         stderr_text = bytes(err_buf).decode("utf-8", "replace")
+        if out_trunc[0]:
+            _record_limit_hit("max_stdout_bytes", max_stdout_bytes)
+        if err_trunc[0]:
+            _record_limit_hit("max_stderr_bytes", max_stderr_bytes)
+        tmeta = {"stdout_truncated": out_trunc[0], "stderr_truncated": err_trunc[0], "max_stdout_bytes": max_stdout_bytes}
         if out_trunc[0] and proc.returncode == 0:
-            return {"ok": False, "state": "failed", "answer": "", "error": "output_truncated", "returncode": proc.returncode, "stderr": redact_log_text(stderr_text)}
+            return {"ok": False, "state": "failed", "answer": "", "error": "output_truncated", "returncode": proc.returncode, "stderr": redact_log_text(stderr_text), **tmeta}
         if proc.returncode == 0:
-            return {"ok": True, "state": "done", "answer": stdout_text, "error": "", "returncode": 0, "stderr": redact_log_text(stderr_text)}
-        return {"ok": False, "state": "failed", "answer": redact_log_text(stdout_text), "error": redact_log_text(stderr_text), "returncode": proc.returncode, "stderr": redact_log_text(stderr_text)}
+            return {"ok": True, "state": "done", "answer": stdout_text, "error": "", "returncode": 0, "stderr": redact_log_text(stderr_text), **tmeta}
+        return {"ok": False, "state": "failed", "answer": redact_log_text(stdout_text), "error": redact_log_text(stderr_text), "returncode": proc.returncode, "stderr": redact_log_text(stderr_text), **tmeta}
     except subprocess.TimeoutExpired:
         if proc is not None:
             kill_process_group(proc.pid, grace_s=0.1, expected_ticks=ticks, force_group=True)
