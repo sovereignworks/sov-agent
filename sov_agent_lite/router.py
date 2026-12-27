@@ -252,11 +252,13 @@ class RouterStore:
             return False
         return RouterStore._selector_matches_lane_fields(lane, sel)
 
-    def _raise_unmatched_lane(self, candidates: tuple[dict[str, str], ...], *, matched_disallowed: bool, matched_allowed: bool, too_long_msg: str = "") -> None:
-        if too_long_msg and not matched_allowed:
-            raise ValueError(too_long_msg)
+    def _raise_unmatched_lane(self, candidates: tuple[dict[str, str], ...], *, matched_disallowed: bool, matched_allowed: bool, matched_no_vision: bool = False, too_long_msg: str = "") -> None:
         if matched_allowed:
             raise _NoCapacity("no_capacity")
+        if matched_no_vision:
+            raise ValueError("this lane can't take pictures")
+        if too_long_msg:
+            raise ValueError(too_long_msg)
         if matched_disallowed:
             raise PermissionError("lane_not_allowed_for_caller")
         if not any(self._selector_matches_lane_fields(lane, sel) for sel in candidates for lane in self.lanes):
@@ -267,17 +269,20 @@ class RouterStore:
         policy = self.caller_policies.get(caller) or {}
         allowed_clients, allowed_models = policy.get("allowed_clients"), policy.get("allowed_models")
         backoffs = resilience.active_lane_backoffs(self._conn)
-        matched_disallowed = matched_allowed = False
+        matched_disallowed = matched_allowed = matched_no_vision = False
         max_fit_chars = 0
         for sel in candidates:
             if (allowed_clients is not None and sel.get("client") and sel["client"] not in allowed_clients) or (allowed_models is not None and sel.get("model") and sel["model"] not in allowed_models):
                 matched_disallowed = True
                 continue
             for lane in self.lanes:
-                if not self._lane_matches_selector(lane, sel, exclude_family, writable_workspace=writable_workspace, po_call=po_call, has_attachments=has_attachments):
+                if not self._lane_matches_selector(lane, sel, exclude_family, writable_workspace=writable_workspace, po_call=po_call, has_attachments=False):
                     continue
                 if (allowed_clients is not None and lane.client not in allowed_clients) or (allowed_models is not None and lane.model not in allowed_models):
                     matched_disallowed = True
+                    continue
+                if has_attachments and lane.client not in VISION_CLIENTS:
+                    matched_no_vision = True
                     continue
                 if lane.max_prompt_chars is not None and prompt_chars > lane.max_prompt_chars:
                     max_fit_chars = max(max_fit_chars, lane.max_prompt_chars)
@@ -291,7 +296,7 @@ class RouterStore:
                 if n < lane.workers:
                     return lane
         too_long = f"prompt_too_long:{prompt_chars}>{max_fit_chars}" if max_fit_chars else ""
-        self._raise_unmatched_lane(candidates, matched_disallowed=matched_disallowed, matched_allowed=matched_allowed, too_long_msg=too_long)
+        self._raise_unmatched_lane(candidates, matched_disallowed=matched_disallowed, matched_allowed=matched_allowed, matched_no_vision=matched_no_vision, too_long_msg=too_long)
         raise AssertionError("unreachable")
 
     def _row_to_dict(self, row: sqlite3.Row | None) -> dict | None:
