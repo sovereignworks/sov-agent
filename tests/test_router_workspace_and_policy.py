@@ -236,11 +236,14 @@ class TestRouterWorkspaceAndPolicy(unittest.TestCase):
             cfg.write_text(json.dumps({
                 "workspace_root": td,
                 "mirror_root": td,
-                "lanes": [{"client": "claude", "service": "anthropic", "model": "claude-opus-5-5", "family": "anthropic", "review_tier": "top"}],
+                "lanes": [{"client": "claude", "service": "anthropic", "model": "claude-opus-5-5", "family": "anthropic", "review_tier": "top", "max_prompt_chars": 12}],
             }), encoding="utf-8")
             lanes, _, _ = _load_config(str(cfg))
-            self.assertEqual(lanes[0].allowed_roles, ("review", "council"))
+            self.assertEqual((lanes[0].allowed_roles, lanes[0].max_prompt_chars), (("review", "council"), 12))
             store = _store(str(Path(td) / "db.sqlite"), str(cfg))
+            self.assertEqual(store.capacity_snapshot()["lanes"][lanes[0].key]["max_prompt_chars"], 12)
+            with self.assertRaisesRegex(ValueError, "prompt_too_long:15>12"):
+                store.submit_call("sovworks-review", "x" * 15, select={"model": "claude-opus-5-5"})
             store.close()
 
             bad = Path(td) / "bad.json"
