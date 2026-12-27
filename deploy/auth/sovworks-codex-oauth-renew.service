@@ -1,5 +1,5 @@
 [Unit]
-Description=SovWorks Host-Side Codex OAuth Renewal (locked, window-gated, outside bwrap)
+Description=SovWorks Host-Side Codex OAuth Renewal (locked, expiry-aware, outside bwrap)
 After=network-online.target sovworks-agile.service
 Wants=network-online.target
 
@@ -9,10 +9,9 @@ User=sovagent
 Group=sovagent
 WorkingDirectory=/tmp
 Environment=HOME=/home/sovagent
-Environment=CODEX_HOME=/home/sovagent/.codex
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ReadWritePaths=/home/sovagent /var/lib/sovworks/agent
-ExecStart=/usr/bin/python3 /usr/local/sbin/sov-vendor-oauth-renew codex
+ExecStart=/usr/bin/python3 /usr/local/sbin/sov-codex-oauth-renew

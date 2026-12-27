@@ -1,11 +1,11 @@
 [Unit]
-Description=Periodic Host-Side Codex OAuth Renewal Check (every 20m, reboot-persistent)
+Description=Periodic Host-Side Codex OAuth Renewal Check (every 1h, reboot-persistent)
 
 [Timer]
-OnBootSec=2min
-OnUnitActiveSec=20min
+OnBootSec=5min
+OnUnitActiveSec=1h
 Persistent=true
-RandomizedDelaySec=30
+RandomizedDelaySec=60
 
 [Install]
 WantedBy=timers.target

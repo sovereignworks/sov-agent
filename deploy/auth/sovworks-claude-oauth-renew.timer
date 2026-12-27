@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodic Host-Side Claude OAuth Renewal Check (every 2m, reboot-persistent)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=2min
+Persistent=true
+RandomizedDelaySec=10
+
+[Install]
+WantedBy=timers.target
