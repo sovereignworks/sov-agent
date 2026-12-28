@@ -188,6 +188,11 @@ class VisionAttachmentsTests(unittest.TestCase):
                 cap = json.loads(r.read().decode())
             self.assertEqual((cap["limits"]["max_attachments"], cap["limits"]["max_inflight_body_bytes"]), (16, 1024))
             self.assertIs(cap["client_capabilities"]["agy"]["web"], True)
+            def _recv_all(sock: socket.socket) -> bytes:
+                chunks: list[bytes] = []
+                while part := sock.recv(4096):
+                    chunks.append(part)
+                return b"".join(chunks)
             # Concurrent upload past max_inflight_body_bytes returns 503 (largest upload NOT exempt).
             s1 = socket.create_connection(("127.0.0.1", port), timeout=5)
             s2 = socket.create_connection(("127.0.0.1", port), timeout=5)
@@ -198,7 +203,7 @@ class VisionAttachmentsTests(unittest.TestCase):
                 s2.sendall(b"POST /v1/calls HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer adm\r\nContent-Type: application/json\r\nContent-Length: 1024\r\n\r\n" + b'{"prompt":"' + b"b" * 589)
                 time.sleep(0.05)
                 s2.sendall(b"b" * 422 + b'"}')
-                resp2 = s2.recv(4096)
+                resp2 = _recv_all(s2)
                 self.assertIn(b"503 ", resp2)
                 self.assertIn(b"too_many_bodies_in_flight", resp2)
             finally:
@@ -225,7 +230,10 @@ class VisionAttachmentsTests(unittest.TestCase):
             try:
                 s.sendall(b"POST /v1/calls HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer adm\r\nContent-Type: application/json\r\nContent-Length: 1024\r\n\r\n{\"prompt\":\"slow\"")
                 time.sleep(0.5)
-                resp = s.recv(4096)
+                chunks: list[bytes] = []
+                while part := s.recv(4096):
+                    chunks.append(part)
+                resp = b"".join(chunks)
                 self.assertIn(b"408 ", resp)
                 self.assertIn(b"body_read_timeout", resp)
             finally:
