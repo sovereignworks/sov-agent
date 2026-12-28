@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import fcntl
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import socket
@@ -344,3 +346,26 @@ class ClaudeOAuthGuardTests(unittest.TestCase):
             self.assertEqual(len(seen), 2)
         finally:
             st.close()
+
+    def test_capacity_max_deadline_lifetime_reason_and_log_rate_limit(self) -> None:
+        now = float(int(time.time()))
+        _write_cred(self.home, expires_s=now + 3600.0, refresh_exp_s=now + 86400.0)
+        cap = auth_gate.client_capacity_auth_state("claude", host_home=self.home, lock_dir=None, auth_holds={}, now=now)
+        self.assertTrue(cap["auth_ready"])
+        self.assertEqual(cap["auth_expires_in_s"], 3600)
+        self.assertEqual(cap["auth_max_deadline_s"], 2700)
+
+        # Deadline exceeding login lifetime gives a distinct reason (not too_close).
+        ok_lt, reason_lt = auth_gate.check_lane_auth_ready("claude", host_home=self.home, now=now, call_deadline_s=8 * 3600)
+        self.assertFalse(ok_lt)
+        self.assertTrue(reason_lt.startswith("deadline_exceeds_login_lifetime:"), reason_lt)
+
+        # Repeated identical refusals inside the interval emit only one log line.
+        _write_cred(self.home, expires_s=now + 300.0, refresh_exp_s=now + 86400.0)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            for dt in (0, 5, 10):
+                auth_gate.check_lane_auth_ready("claude", host_home=self.home, now=now + dt, call_deadline_s=60)
+            auth_gate.check_lane_auth_ready("claude", host_home=self.home, now=now + 70, call_deadline_s=60)
+        lines = [ln for ln in buf.getvalue().splitlines() if "refusing claude call" in ln]
+        self.assertEqual(len(lines), 2, lines)

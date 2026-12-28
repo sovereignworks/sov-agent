@@ -16,6 +16,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from . import claude_auth
+
 # Codex CLI (rust-v0.177.1 proactive_refresh_reason): tokens with JWT exp refresh at exp - 5m;
 # the 8-day TOKEN_REFRESH_INTERVAL fallback applies only to tokens without an exp claim.
 CODEX_REFRESH_MAX_AGE_S = 7.95 * 86400.0
@@ -23,8 +25,8 @@ CODEX_RENEW_READY_AGE_S = 8.0 * 86400.0 + 120.0
 CODEX_MAX_CALL_S = 3600.0
 CODEX_EXP_STOP_BEFORE_S = CODEX_MAX_CALL_S + 600.0  # stop new calls at exp - (max_call + 10m)
 CODEX_EXP_RENEW_BEFORE_S = 240.0  # host-side renewer runs from exp - 4m onward
-DEFAULT_EXPIRY_MARGIN_S = 60.0
-CLAUDE_EXPIRY_SAFETY_MARGIN_S = 900.0
+DEFAULT_EXPIRY_MARGIN_S, CLAUDE_EXPIRY_SAFETY_MARGIN_S = claude_auth.DEFAULT_EXPIRY_MARGIN_S, claude_auth.CLAUDE_EXPIRY_SAFETY_MARGIN_S
+CLAUDE_LOGIN_LIFETIME_S, CLAUDE_REFUSAL_LOG_INTERVAL_S = claude_auth.CLAUDE_LOGIN_LIFETIME_S, claude_auth.CLAUDE_REFUSAL_LOG_INTERVAL_S
 MAX_QUEUE_WAIT_S = 600.0
 DEFAULT_RENEW_LOCK_DIR = Path("/var/lib/sovworks/agent")
 
@@ -257,23 +259,8 @@ def _check_grok(data: dict[str, Any], now: float, margin_s: float) -> tuple[bool
     return True, "ok"
 
 
-def _check_claude(data: dict[str, Any], now: float, margin_s: float) -> tuple[bool, str]:
-    oa = data.get("claudeAiOauth")
-    if not isinstance(oa, dict):
-        return False, "claude_missing_oauth"
-    exp = _epoch_ms_or_s(oa.get("expiresAt"))
-    if exp is None:
-        return False, "claude_missing_expires_at"
-    if exp <= now + DEFAULT_EXPIRY_MARGIN_S:
-        return False, "claude_access_expired"
-    if exp <= now + margin_s:
-        rem, need = int(max(exp - now, 0)), int(margin_s)
-        print(f"auth_gate: refusing claude call remaining_s={rem} need_s={need}", flush=True)
-        return False, f"claude_expiry_too_close:remaining_s={rem}:need_s={need}"
-    rexp = _epoch_ms_or_s(oa.get("refreshTokenExpiresAt"))
-    if rexp is not None and rexp <= now:
-        return False, "claude_refresh_expired"
-    return True, "ok"
+def _check_claude(data: dict[str, Any], now: float, margin_s: float, *, call_deadline_s: float = 0.0, safety_margin_s: float = CLAUDE_EXPIRY_SAFETY_MARGIN_S) -> tuple[bool, str]:
+    return claude_auth.check_claude_oauth(data, now, margin_s, epoch_fn=_epoch_ms_or_s, call_deadline_s=call_deadline_s, safety_margin_s=safety_margin_s)
 
 
 def _check_cursor(data: dict[str, Any], now: float, margin_s: float) -> tuple[bool, str]:
@@ -330,7 +317,7 @@ def check_lane_auth_ready(
     if name in ("grok", "grok-build"):
         return _check_grok(data, ts, refresh_margin_s)
     if name == "claude":
-        return _check_claude(data, ts, max(refresh_margin_s, float(call_deadline_s) + float(claude_expiry_margin_s)))
+        return _check_claude(data, ts, max(refresh_margin_s, float(call_deadline_s) + float(claude_expiry_margin_s)), call_deadline_s=call_deadline_s, safety_margin_s=claude_expiry_margin_s)
     if name == "cursor":
         return _check_cursor(data, ts, refresh_margin_s)
     if name == "muse":
@@ -355,13 +342,11 @@ def client_capacity_auth_state(
         return {"auth_ready": False, "auth_reason": "auth_failure_hold"}
     if host_home is None:
         return {"auth_ready": True}
-    ok, reason = check_lane_auth_ready(
-        client, host_home=host_home, now=now, refresh_margin_s=refresh_margin_s,
-        claude_expiry_margin_s=claude_expiry_margin_s,
-    )
+    ok, reason = check_lane_auth_ready(client, host_home=host_home, now=now, refresh_margin_s=refresh_margin_s, claude_expiry_margin_s=claude_expiry_margin_s)
+    extra = claude_auth.claude_capacity_extras(auth_file_path("claude", host_home), now, epoch_fn=_epoch_ms_or_s, ok=ok, claude_expiry_margin_s=claude_expiry_margin_s) if str(client or "").strip().lower() == "claude" else {}
     if ok:
-        return {"auth_ready": True}
-    out: dict[str, object] = {"auth_ready": False, "auth_reason": reason}
+        return {"auth_ready": True, **extra}
+    out: dict[str, object] = {"auth_ready": False, "auth_reason": reason, **extra}
     if "back_at=" in reason:
         out["auth_back_at"] = reason.split("back_at=", 1)[1].strip()
     return out
