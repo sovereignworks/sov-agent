@@ -45,3 +45,10 @@ class CodexDisableAppsAndAgyEmptyTests(unittest.TestCase):
         ])
         self.assertFalse(res_long["ok"])
         self.assertLess(len(res_long["error"]), 260)
+
+        res_top = run_events([
+            {"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "tool_name": "search_web", "tool_info": {"error": "timeout"}}},
+            {"event": "result", "result": {"status": "SUCCESS"}, "response": "Completed"},
+        ])
+        self.assertTrue(res_top["ok"])
+        self.assertEqual(res_top["answer"], "Completed")

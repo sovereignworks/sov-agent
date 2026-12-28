@@ -270,8 +270,8 @@ class TraceRecorder:
                     self.agy_last_error = _scrub(str(ti["error"]), self.extra)[:240]
         if str(obj.get("type") or obj.get("event") or "").lower() == "result":
             res = obj.get("result")
-            resp = res.get("response") if isinstance(res, dict) else (res if isinstance(res, str) else obj.get("response"))
-            if not str(resp or "").strip():
+            inner = res.get("response") if isinstance(res, dict) else (res if isinstance(res, str) else "")
+            if not str(inner or "").strip() and not str(obj.get("response") or "").strip():
                 self.agy_saw_empty_result = True
             err = (res.get("error") if isinstance(res, dict) else None) or obj.get("error")
             if err:
