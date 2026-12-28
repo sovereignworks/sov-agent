@@ -217,10 +217,10 @@ class RouterStore:
     def _selector_matches_lane_fields(lane: LaneSpec, sel: dict[str, str]) -> bool:
         return lane_select.selector_matches_lane_fields(lane, sel)
 
-    def _choose_lane(self, candidates: tuple[dict[str, str], ...], exclude_family: str | None, *, caller: str, writable_workspace: bool, po_call: bool = False, has_attachments: bool = False, att_mimes: tuple[str, ...] = (), prompt_chars: int = 0, queue_ticket: object | None = None) -> LaneSpec:
+    def _choose_lane(self, candidates: tuple[dict[str, str], ...], exclude_family: str | None, *, caller: str, writable_workspace: bool, po_call: bool = False, has_attachments: bool = False, att_mimes: tuple[str, ...] = (), prompt_chars: int = 0, queue_ticket: object | None = None, timeout_s: float = 0.0) -> LaneSpec:
         return lane_select.choose_lane(
             self, candidates, exclude_family, caller=caller, writable_workspace=writable_workspace,
-            po_call=po_call, has_attachments=has_attachments, att_mimes=att_mimes, prompt_chars=prompt_chars, queue_ticket=queue_ticket,
+            po_call=po_call, has_attachments=has_attachments, att_mimes=att_mimes, prompt_chars=prompt_chars, queue_ticket=queue_ticket, timeout_s=timeout_s,
         )
 
     def _row_to_dict(self, row: sqlite3.Row | None) -> dict | None:
@@ -346,7 +346,7 @@ class RouterStore:
             att_mimes = tuple(m for m, _ in validated_att)
             lane = auth_gate.wait_for_login_slot(
                 self._slot_cond, self._login_queue,
-                lambda tk: self._choose_lane(resolved_candidates, exclude_family, caller=caller, writable_workspace=writable_workspace, po_call=po_call, has_attachments=bool(validated_att), att_mimes=att_mimes, prompt_chars=len(prompt), queue_ticket=tk),
+                lambda tk: self._choose_lane(resolved_candidates, exclude_family, caller=caller, writable_workspace=writable_workspace, po_call=po_call, has_attachments=bool(validated_att), att_mimes=att_mimes, prompt_chars=len(prompt), queue_ticket=tk, timeout_s=timeout_s),
                 queue_wait_s=queue_wait_s, clock=time.monotonic,
             )
             now = time.time()
@@ -355,10 +355,8 @@ class RouterStore:
             with auth_gate.hold_login_admission_shared(lane.client, self.renew_lock_dir) as acquired:
                 if not acquired:
                     raise _NoCapacity("auth_unavailable:login_renewal_in_progress")
-                ok_auth, auth_err = auth_gate.check_login_admission(
-                    lane.client, conn=self._conn, host_home=self.auth_check_home, lock_dir=None,
-                    refresh_margin_s=self.auth_refresh_margin_s, clear_hold_fn=resilience.clear_auth_hold_if_renewed,
-                )
+                eff_margin = max(self.auth_refresh_margin_s, timeout_s + float(lane_select.os.environ.get("SOV_CLAUDE_RENEW_WINDOW_S", "300"))) if lane.client == "claude" else self.auth_refresh_margin_s
+                ok_auth, auth_err = auth_gate.check_login_admission(lane.client, conn=self._conn, host_home=self.auth_check_home, lock_dir=None, refresh_margin_s=eff_margin, clear_hold_fn=resilience.clear_auth_hold_if_renewed)
                 if not ok_auth:
                     raise _NoCapacity(f"auth_unavailable:{auth_err}")
                 call_id, attempt_id = uuid.uuid4().hex, uuid.uuid4().hex
