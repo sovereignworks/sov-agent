@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
 
-from . import mcp_inject, resilience, workspaces
+from . import mcp_inject, resilience, run_metadata, workspaces
 from .adapters import kill_process_group
 from .privacy import redact_log_text, redact_with_count, validate_attachments
 from .vendor_adapters import (
@@ -29,23 +29,7 @@ VALID_REVIEW_TIERS = frozenset({"top", "standard", "smoke_only"})
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?$")
 _BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
 _STORY_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-_SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS runs (
-    id TEXT PRIMARY KEY, caller TEXT NOT NULL, idempotency_key TEXT, request_hash TEXT NOT NULL,
-    lane_key TEXT NOT NULL, family TEXT, review_tier TEXT, state TEXT NOT NULL, attempt_id TEXT NOT NULL,
-    lease_until REAL NOT NULL, child_pid INTEGER, child_pgid INTEGER, child_start_ticks TEXT,
-    cost_micros INTEGER NOT NULL DEFAULT 0, cost_reserved_micros INTEGER NOT NULL DEFAULT 0,
-    cost_actual_micros INTEGER NOT NULL DEFAULT 0, answer TEXT NOT NULL DEFAULT '',
-    error TEXT NOT NULL DEFAULT '', session_id TEXT, failure_kind TEXT,
-    privacy_tier TEXT NOT NULL DEFAULT 'standard', created_at REAL NOT NULL, updated_at REAL NOT NULL,
-    target_repo TEXT, target_branch TEXT, story_id TEXT, finished_at REAL, UNIQUE(caller, idempotency_key)
-);
-CREATE INDEX IF NOT EXISTS idx_runs_lane_state ON runs (lane_key, state);
-CREATE TABLE IF NOT EXISTS run_workspace_artifacts (
-    run_id TEXT PRIMARY KEY, base_sha TEXT, changed_files_json TEXT NOT NULL DEFAULT '[]',
-    patch TEXT NOT NULL DEFAULT '', patch_sha256 TEXT
-);
-"""
+_SCHEMA_SQL = run_metadata.SCHEMA_SQL
 
 
 @dataclass(frozen=True)
@@ -141,13 +125,23 @@ class RouterStore:
         workspace_root: str | Path | None = None, mirror_root: str | Path | None = None,
         caller_policies: dict | None = None, agile_mcp: dict | None = None,
         ro_binds: tuple[str, ...] | list[str] | None = None, aliases: dict | None = None,
+        max_metadata_rows: int = run_metadata.DEFAULT_MAX_METADATA_ROWS,
+        metadata_allowed_target_callers: tuple[str, ...] | list[str] | frozenset[str] | None = None,
     ) -> None:
+        if type(max_metadata_rows) is not int or not 1 <= max_metadata_rows <= 10000:
+            raise ValueError("invalid_max_metadata_rows")
         self.db_path = str(db_path)
         self.lanes = list(lanes)
         self.executor = executor or _default_executor
         self.workspace_root = Path(workspace_root) if workspace_root else None
         self.mirror_root = Path(mirror_root) if mirror_root else None
         self.caller_policies = dict(caller_policies or {})
+        self.max_metadata_rows = max_metadata_rows
+        self.metadata_allowed_target_callers = (
+            run_metadata.DEFAULT_METADATA_TARGET_CALLERS
+            if metadata_allowed_target_callers is None
+            else frozenset(str(c).strip() for c in metadata_allowed_target_callers if str(c).strip())
+        )
         for pol in self.caller_policies.values():
             mcp_inject.validate_caller_agile_policy(pol if isinstance(pol, dict) else None)
         self.agile_mcp = mcp_inject.normalize_agile_mcp_config(agile_mcp)
@@ -322,21 +316,33 @@ class RouterStore:
             row = self._conn.execute("SELECT * FROM runs WHERE id=?", (call_id,)).fetchone()
             return None if (row is None or (caller is not None and row["caller"] != caller)) else self._row_to_dict(row)
 
+    def _can_read_all_metadata(self, caller: str | None) -> bool:
+        return caller is None or (
+            isinstance(self.caller_policies.get(caller), dict)
+            and self.caller_policies[caller].get("allow_attestation_read") is True
+        )
+
     def get_run_attestation(self, call_id: str, *, caller: str | None = None) -> dict | None:
-        allow_any = caller is None or (isinstance(self.caller_policies.get(caller), dict) and self.caller_policies[caller].get("allow_attestation_read") is True)
         with self.lock:
-            row = self._conn.execute(
-                "SELECT id, caller, state, lane_key, family, review_tier, resolved_alias, target_repo, target_branch, story_id, created_at, finished_at FROM runs WHERE id=?",
-                (call_id,),
-            ).fetchone()
-            if row is None or (not allow_any and row["caller"] != caller):
-                return None
-            att = dict(row)
-            art = self._conn.execute("SELECT base_sha, patch_sha256 FROM run_workspace_artifacts WHERE run_id=?", (call_id,)).fetchone()
-            if art is not None:
-                att["workspace_base_sha"] = art["base_sha"]
-                att["workspace_patch_sha256"] = art["patch_sha256"]
-            return att
+            return run_metadata.get_run_attestation_meta(
+                self._conn, call_id, caller=caller,
+                allow_cross_caller=self._can_read_all_metadata(caller),
+                allowed_target_callers=self.metadata_allowed_target_callers,
+            )
+
+    def list_runs_metadata(
+        self, *, caller: str, target_caller: str, target_repo: str,
+        window_start_ts: float, window_end_ts: float, limit: int | None = None,
+    ) -> dict:
+        with self.lock:
+            return run_metadata.list_runs_metadata_rows(
+                self._conn, caller=caller,
+                allow_cross_caller=self._can_read_all_metadata(caller),
+                allowed_target_callers=self.metadata_allowed_target_callers,
+                max_metadata_rows=self.max_metadata_rows,
+                target_caller=target_caller, target_repo=target_repo,
+                window_start_ts=window_start_ts, window_end_ts=window_end_ts, limit=limit,
+            )
 
     def cancel_run(self, call_id: str, *, caller: str | None = None) -> dict | None:
         now = time.time()

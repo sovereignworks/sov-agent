@@ -160,6 +160,7 @@ class TestRouterWorkspaceAndPolicy(unittest.TestCase):
                 workspace_root=ws_root,
                 mirror_root=mirrors,
                 caller_policies={"author": {"allow_writable_workspace": True}, "council": {}},
+                metadata_allowed_target_callers=("author", "sovworks-author", "sovworks-review"),
             )
             srv = create_server(store, {"tok-author": "author", "tok-council": "council"})
             threading.Thread(target=srv.serve_forever, daemon=True).start()
