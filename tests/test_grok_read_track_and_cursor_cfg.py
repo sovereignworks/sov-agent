@@ -44,6 +44,18 @@ class TestGrokReadTrackAndCursorCfg(unittest.TestCase):
         va._note_tool_read("grok", json.dumps({"type": "tool_call_update", "status": "completed", "locations": [{"path": "img_0.png"}]}), wanted, "/tmp/att", seen_d)
         self.assertEqual(seen_d, {"/tmp/att/img_0.png"})
 
+        # Non-read_file tool_call (e.g., list_dir) must NOT credit attachment read.
+        pending_nr: dict[str, list[str]] = {}
+        seen_nr: set[str] = set()
+        for ev in (
+            {"type": "tool_call", "toolCallId": "tc3", "toolName": "list_dir", "status": "pending"},
+            {"type": "tool_call_update", "toolCallId": "tc3", "status": None, "locations": [{"path": "img_0.png"}]},
+            {"type": "tool_call_update", "toolCallId": "tc3", "status": "completed", "locations": [{"path": "img_0.png"}]},
+        ):
+            va._note_tool_read("grok", json.dumps(ev), wanted, "/tmp/att", seen_nr, pending_reads=pending_nr)
+        self.assertEqual(seen_nr, set())
+        self.assertEqual(pending_nr, {})
+
     def test_cursor_sandbox_sets_cursor_config_dir_and_capability(self) -> None:
         self.assertTrue(va.CLIENT_CAPABILITIES["cursor"]["web"])
         self.assertIn("WebFetch", str(va.CLIENT_CAPABILITIES["cursor"]["web_note"]))
