@@ -280,11 +280,11 @@ def _check_claude(data: dict[str, Any], now: float, margin_s: float) -> tuple[bo
     exp = _epoch_ms_or_s(oa.get("expiresAt"))
     if exp is None:
         return False, "claude_missing_expires_at"
-    if exp <= now + margin_s:
-        return False, "claude_access_expired"
     rexp = _epoch_ms_or_s(oa.get("refreshTokenExpiresAt"))
     if rexp is not None and rexp <= now:
         return False, "claude_refresh_expired"
+    if exp <= now + margin_s:
+        return False, "claude_access_expired"
     return True, "ok"
 
 
@@ -506,7 +506,7 @@ def wait_for_login_slot(cond, queue: LoginWaitQueue, choose_fn, *, queue_wait_s:
                     ticket = None
                     cond.notify_all()
                     raise LoginBusyError(busy.login, busy.running, busy.limit, waiting) from None
-                cond.wait(timeout=min(remaining, 1.0) if wait_login == "login:memory" else remaining)
+                cond.wait(timeout=min(remaining, 1.0))
                 while True:
                     remaining = deadline - clock()
                     if remaining <= 0.0:
@@ -516,7 +516,7 @@ def wait_for_login_slot(cond, queue: LoginWaitQueue, choose_fn, *, queue_wait_s:
                         raise LoginBusyError(busy.login, busy.running, busy.limit, waiting) from None
                     if queue.is_head(wait_login, ticket):
                         break
-                    cond.wait(timeout=min(remaining, 1.0) if wait_login == "login:memory" else remaining)
+                    cond.wait(timeout=min(remaining, 1.0))
     finally:
         if ticket is not None and wait_login is not None:
             queue.remove(wait_login, ticket)

@@ -22,7 +22,7 @@ LEDGER_FILE = Path("/var/lib/sovworks/agent/ledger.sqlite")
 AGILE_URL = "http://127.0.0.1:18780/mcp"
 AGILE_TOKEN_FILE = Path("/etc/sovworks/agile_token_agent_factory")
 CLAUDE_BIN = "/usr/bin/claude"
-REFRESH_MARGIN_S = 60 * 60
+REFRESH_MARGIN_S = max(300, int(os.environ.get("SOV_CLAUDE_REFRESH_MARGIN_S", str(90 * 60))))
 MIN_RENEWED_REMAINING_S = 60 * 60
 EXPIRY_RETRY_GRACE_S = 15.0
 BACKOFF_STEPS_S = (300, 900, 1800, 3600, 21600)
@@ -379,7 +379,8 @@ def _evaluate_step(
 
     # Early CLI success with unchanged expiry is NOT counted as renewed and MUST NOT back off past expiry.
     if ok and before_exp > now:
-        retry_at = before_exp + EXPIRY_RETRY_GRACE_S
+        # Retry inside Claude's 300s refresh window first (T-240s), then right after expiry if unchanged.
+        retry_at = (before_exp - 240.0) if (before_exp - now > 240.0) else (before_exp + EXPIRY_RETRY_GRACE_S)
         st.update({"last_status": "waiting_for_expiry_refresh", "next_retry_at": retry_at, "last_error": ""})
         _maybe_report_proof(st, event="not_renewed_wait_expiry", before_exp=before_exp, after_exp=after["expires_s"], now=now, detail="unchanged", proof_fn=proof_fn)
         return 0, st, {

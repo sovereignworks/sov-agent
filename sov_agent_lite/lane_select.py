@@ -1,6 +1,7 @@
 """Lane selector resolution, capability matching, auth/queue/memory admission, and refusal helpers."""
 from __future__ import annotations
 
+import os
 import time
 from typing import TYPE_CHECKING
 
@@ -92,7 +93,7 @@ def raise_unmatched_lane(
 def choose_lane(
     store: RouterStore, candidates: tuple[dict[str, str], ...], exclude_family: str | None,
     *, caller: str, writable_workspace: bool, po_call: bool = False,
-    has_attachments: bool = False, att_mimes: tuple[str, ...] = (), prompt_chars: int = 0, queue_ticket: object | None = None,
+    has_attachments: bool = False, att_mimes: tuple[str, ...] = (), prompt_chars: int = 0, queue_ticket: object | None = None, timeout_s: float = 0.0,
 ) -> LaneSpec:
     policy = store.caller_policies.get(caller) or {}
     allowed_clients, allowed_models = policy.get("allowed_clients"), policy.get("allowed_models")
@@ -129,12 +130,12 @@ def choose_lane(
                 continue
             matched_allowed = True
             login_key = auth_gate.login_scope_key(lane.client)
-            ok_auth, auth_err = auth_gate.check_login_admission(
-                lane.client, conn=store._conn, host_home=store.auth_check_home, lock_dir=store.renew_lock_dir,
-                refresh_margin_s=store.auth_refresh_margin_s, backoffs=backoffs, clear_hold_fn=resilience.clear_auth_hold_if_renewed,
-            )
+            eff_margin = max(store.auth_refresh_margin_s, timeout_s + float(os.environ.get("SOV_CLAUDE_RENEW_WINDOW_S", "300"))) if lane.client == "claude" else store.auth_refresh_margin_s
+            ok_auth, auth_err = auth_gate.check_login_admission(lane.client, conn=store._conn, host_home=store.auth_check_home, lock_dir=store.renew_lock_dir, refresh_margin_s=eff_margin, backoffs=backoffs, clear_hold_fn=resilience.clear_auth_hold_if_renewed)
             if not ok_auth:
-                auth_blocked_reason = auth_blocked_reason or auth_err
+                is_wait = lane.client == "claude" and auth_err in ("login_renewal_in_progress", "claude_access_expired")
+                busy_info = (busy_info or (login_key, 0, lane.workers)) if is_wait else busy_info
+                auth_blocked_reason = auth_blocked_reason or (None if is_wait else auth_err)
                 continue
             if lane.key in backoffs or login_key in backoffs:
                 continue
