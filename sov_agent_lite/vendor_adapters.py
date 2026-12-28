@@ -479,8 +479,10 @@ def execute_vendor_lane(lane, prompt: str, *, timeout_s: float = 60.0, resume_se
             structured_err = err_from_json
         elif client in ("grok", "grok-build") and recorder is not None and recorder.grok_refused_tools:
             structured_err = "grok_tool_refused:" + ",".join(dict.fromkeys(recorder.grok_refused_tools))
+        elif client == "agy" and recorder is not None and result.get("ok") and (not answer.strip() or (recorder.agy_saw_empty_result and recorder.agy_last_error)):
+            structured_err = recorder.agy_empty_detail()
         elif client in _JSON_OUTPUT_CLIENTS and not answer.strip() and result.get("ok"):
-            structured_err = recorder.agy_empty_detail() if (client == "agy" and recorder is not None) else f"{client}_empty_output"
+            structured_err = f"{client}_empty_output"
         else:
             structured_err = ""
         if not structured_err and client == "cursor" and not result.get("ok"):

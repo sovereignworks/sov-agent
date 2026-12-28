@@ -19,29 +19,29 @@ class CodexDisableAppsAndAgyEmptyTests(unittest.TestCase):
                 self.assertEqual(argv[idx + 1], "apps")
 
     def test_agy_empty_output_includes_tool_error_and_partial_text(self) -> None:
-        from sov_agent_lite.trace import TraceRecorder
+        def run_events(events: list[dict]) -> dict:
+            def fake_agy(_argv, _stdin, **kw):
+                raw = "\n".join(json.dumps(e) for e in events)
+                for line in raw.splitlines():
+                    kw["on_stdout_line"](line)
+                return {"ok": True, "state": "done", "answer": raw, "error": "", "returncode": 0}
+            with patch("sov_agent_lite.vendor_sandbox.shutil.which", return_value=sys.executable), patch("sov_agent_lite.vendor_adapters.run_subprocess_adapter", side_effect=fake_agy):
+                return execute_vendor_lane(LaneSpec(client="agy", service="s", model="gemini-4-neon-high"), "try web")
 
-        def fake_agy(_argv, _stdin, **kw):
-            events = [
-                {"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "tool_name": "read_url_content", "tool_info": {"error": "tool_not_available"}}},
-                {"event": "result", "result": {"status": "SUCCESS", "response": ""}},
-            ]
-            raw = "\n".join(json.dumps(e) for e in events)
-            for line in raw.splitlines():
-                kw["on_stdout_line"](line)
-            return {"ok": True, "state": "done", "answer": raw, "error": "", "returncode": 0}
-
-        with patch("sov_agent_lite.vendor_sandbox.shutil.which", return_value=sys.executable), patch("sov_agent_lite.vendor_adapters.run_subprocess_adapter", side_effect=fake_agy):
-            res = execute_vendor_lane(LaneSpec(client="agy", service="s", model="gemini-4-neon-high"), "try web")
+        res = run_events([
+            {"event": "step_update", "step_update": {"text_delta": "Checking web"}},
+            {"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "tool_name": "search_web", "tool_info": {"error": "timeout"}}},
+            {"event": "result", "result": {"status": "SUCCESS", "response": ""}},
+        ])
         self.assertFalse(res["ok"])
         self.assertIn("agy_empty_output:", res["error"])
-        self.assertIn("last_tool=read_url_content", res["error"])
-        self.assertIn("last_error=tool_not_available", res["error"])
+        self.assertIn("last_tool=search_web", res["error"])
+        self.assertIn("last_error=timeout", res["error"])
+        self.assertIn("partial_text=Checking web", res["error"])
 
-        rec = TraceRecorder(None, call_id="c1", client="agy", meta={})
-        rec.record_line(json.dumps({"event": "step_update", "step_update": {"text_delta": "Checking web"}}))
-        rec.record_line(json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "tool_name": "search_web", "tool_info": {"error": "timeout"}}}))
-        detail = rec.agy_empty_detail()
-        self.assertIn("last_tool=search_web", detail)
-        self.assertIn("last_error=timeout", detail)
-        self.assertIn("partial_text=Checking web", detail)
+        res_long = run_events([
+            {"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "tool_name": "T" * 3000, "tool_info": {"error": "boom"}}},
+            {"event": "result", "result": {"status": "SUCCESS", "response": ""}},
+        ])
+        self.assertFalse(res_long["ok"])
+        self.assertLess(len(res_long["error"]), 260)

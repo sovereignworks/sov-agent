@@ -68,6 +68,7 @@ class TraceRecorder:
         self._grok_tools: dict[str, str] = {}
         self.agy_last_tool = ""
         self.agy_last_error = ""
+        self.agy_saw_empty_result = False
         self.agy_partial_text: list[str] = []
         self._open_file()
         prompt = str(meta.get("prompt") or "")
@@ -264,11 +265,14 @@ class TraceRecorder:
             if isinstance(ti, dict):
                 tname = str(su.get("tool_name") or ti.get("name") or "").strip()
                 if tname:
-                    self.agy_last_tool = tname
+                    self.agy_last_tool = _scrub(tname, self.extra)[:120]
                 if ti.get("error"):
                     self.agy_last_error = _scrub(str(ti["error"]), self.extra)[:240]
         if str(obj.get("type") or obj.get("event") or "").lower() == "result":
             res = obj.get("result")
+            resp = res.get("response") if isinstance(res, dict) else (res if isinstance(res, str) else obj.get("response"))
+            if not str(resp or "").strip():
+                self.agy_saw_empty_result = True
             err = (res.get("error") if isinstance(res, dict) else None) or obj.get("error")
             if err:
                 self.agy_last_error = _scrub(str(err), self.extra)[:240]
