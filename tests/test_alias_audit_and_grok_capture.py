@@ -95,7 +95,7 @@ class TestAliasAuditAndGrokCapture(unittest.TestCase):
             with mock.patch("os.path.expanduser", return_value=str(home)), ExitStack() as st:
                 wargv, env = _sandbox_argv(wr, "cursor", st, str(ws), None, writable_cwd=True, lane_env={"CURSOR_API_KEY": "nope", "GROK_BUILD_API_KEY": "nope"})
                 joined = " ".join(wargv)
-                self.assertTrue(env["CURSOR_CLI_DISABLE_AUTO_UPDATE"] == "1" and "CURSOR_API_KEY" not in env and "GROK_BUILD_API_KEY" not in env and "auth.json" in joined and "grok-switch-background.json" not in joined and "secret.json" not in joined and f"--ro-bind {home / 'cursor-lane-home/.cursor/cli-config.json'}" not in joined and (Path(env["HOME"]) / ".cursor/cli-config.json").is_file())
+                self.assertTrue(env["CURSOR_CLI_DISABLE_AUTO_UPDATE"] == "1" and "CURSOR_API_KEY" not in env and "GROK_BUILD_API_KEY" not in env and f"--bind {home / 'cursor-lane-home/.config/cursor'}" in joined and "grok-switch-background.json" not in joined and "secret.json" not in joined and f"--ro-bind {home / 'cursor-lane-home/.cursor/cli-config.json'}" not in joined and (Path(env["HOME"]) / ".cursor/cli-config.json").is_file())
             lane = LaneSpec(client="cursor", service="cursor-ultra", model="composer-2.5", family="cursor")
             ok_line = json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "OK", "session_id": "51d3ff40-e9cf-4461-8ba6-ea0aa1696cb7", "usage": {"inputTokens": 7479, "outputTokens": 35, "cacheReadTokens": 4608}})
             err_line = json.dumps({"type": "result", "subtype": "error", "is_error": True, "result": "Included limit reached; enable on-demand usage"})

@@ -191,22 +191,21 @@ class TestSandboxAndMcp(unittest.TestCase):
                         "import json, os, pathlib; "
                         "c = pathlib.Path(os.environ['HOME']) / '.codex'; "
                         "auth_ok = (c / 'auth.json').read_text() == '{\"token\":\"host-ok\"}'; "
-                        "ro_blocked = False\n"
+                        "tmp = c / 'auth.json.tmp'; tmp.write_text('{\"token\":\"host-ok\"}'); tmp.replace(c / 'auth.json'); "
+                        "cfg_ro = False\n"
                         "try:\n"
-                        "    (c / 'auth.json').write_text('pwn')\n"
+                        "    (c / 'config.toml').write_text('pwn')\n"
                         "except OSError:\n"
-                        "    ro_blocked = True\n"
-                        "sqlite_skipped = not (c / 'state_5.sqlite').exists(); "
-                        "cache_skipped = not (c / 'models_cache.json').exists(); "
-                        "cfg_skipped = not (c / 'config.toml').exists(); "
+                        "    cfg_ro = True\n"
+                        "sessions_isolated = not (c / 'sessions' / 's1.json').exists(); "
                         "etc_hidden = (not os.path.isdir('/etc/sovworks')) or (len(os.listdir('/etc/sovworks')) == 0); "
-                        "print(json.dumps({'auth_ok': auth_ok, 'ro_blocked': ro_blocked, 'sqlite_skipped': sqlite_skipped, 'cache_skipped': cache_skipped, 'cfg_skipped': cfg_skipped, 'etc_hidden': etc_hidden}))"
+                        "print(json.dumps({'auth_ok': auth_ok, 'cfg_ro': cfg_ro, 'sessions_isolated': sessions_isolated, 'etc_hidden': etc_hidden}))"
                     )
                     for is_rw in (True, False):
                         argv, env = _sandbox_argv([sys.executable, "-c", script], "codex", stack, str(ws), None, writable_cwd=is_rw)
                         res = run_subprocess_adapter(argv, "", timeout_s=15.0, cwd=str(ws), extra_env=env, exact_env=True)
                         self.assertTrue(res["ok"], res)
-                        self.assertEqual(json.loads(res["answer"].strip()), {"auth_ok": True, "ro_blocked": True, "sqlite_skipped": True, "cache_skipped": True, "cfg_skipped": True, "etc_hidden": True})
+                        self.assertEqual(json.loads(res["answer"].strip()), {"auth_ok": True, "cfg_ro": True, "sessions_isolated": True, "etc_hidden": True})
             finally:
                 if old_home is None:
                     os.environ.pop("HOME", None)

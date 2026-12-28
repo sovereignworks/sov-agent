@@ -25,24 +25,12 @@ ALLOWED_BASE_ENV_VARS = (
 
 ALLOWED_GUARD_ENV_VARS = frozenset({"GROK_SANDBOX", "OPENCODE_DISABLE_WRITE", "GIT_TERMINAL_PROMPT"})
 
-_EPHEMERAL_VENDOR_SUBDIRS = frozenset({
-    "log", "logs", "tmp", "cache", "sessions", "session-env", "conversations",
-    "brain", "crashes", "backups", "projects", "plugins", "annotations",
-    "shell_snapshots", "shell-snapshots", "thread-writer-locks", "skills",
-})
-_EPHEMERAL_VENDOR_FILES = frozenset({
-    "config.toml", "mcp_config.json", "history.jsonl", "cli.log",
-    "last_check.timestamp", "models_cache.json", ".sandbox_migration",
-    "installation_id", ".last-cleanup",
-})
-_EPHEMERAL_VENDOR_SUFFIXES = (
-    ".lock", ".db", ".db-shm", ".db-wal",
-    ".sqlite", ".sqlite-shm", ".sqlite-wal", ".sqlite3",
-)
+_EPHEMERAL_VENDOR_SUBDIRS = frozenset({"log", "logs", "tmp", "cache", "sessions", "session-env", "conversations", "brain", "crashes", "backups", "projects", "plugins", "annotations", "shell_snapshots", "shell-snapshots", "thread-writer-locks", "skills", "hooks", "installed-plugins", "memory-v2", "memtrace", "process-records", "upload_queue", "sandbox-bwrap-sentinel", "docs", "bundles", "bundled"})
+_RO_VENDOR_FILES = frozenset({"config.toml", "settings.json", "mcp_config.json", "sandbox.toml", "trusted_folders.toml", "history.jsonl", "cli.log", "last_check.timestamp", "models_cache.json", ".sandbox_migration", "installation_id", ".last-cleanup", "mcp-needs-auth-cache.json"})
 
 
-def _mount_vendor_isolated(host_path: Path, target: Path, wrapped: list[str], *, skip_files: frozenset[str] = frozenset()) -> None:
-    """Mount host vendor auth files read-only inside a fresh ephemeral dir for writable author calls."""
+def _mount_vendor_isolated(host_path: Path, target: Path, wrapped: list[str], *, skip_files: frozenset[str] = frozenset(), resources=None) -> None:
+    """Bind vendor login dirs writable for in-place token renewal; isolate subdirs and lock down config files."""
     if host_path.is_file():
         target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         wrapped.extend(["--ro-bind", str(host_path), str(target)])
@@ -50,21 +38,26 @@ def _mount_vendor_isolated(host_path: Path, target: Path, wrapped: list[str], *,
     if not host_path.is_dir():
         return
     target.mkdir(mode=0o700, parents=True, exist_ok=True)
+    wrapped.extend(["--bind", str(host_path), str(target)])
     for dirpath, dirnames, filenames in os.walk(host_path, followlinks=False):
-        cur = Path(dirpath)
-        dirnames[:] = [
-            d for d in sorted(dirnames)
-            if d not in _EPHEMERAL_VENDOR_SUBDIRS and not (cur / d).is_symlink()
-        ]
-        for filename in sorted(filenames):
-            if filename in _EPHEMERAL_VENDOR_FILES or filename in skip_files or filename.endswith(_EPHEMERAL_VENDOR_SUFFIXES):
-                continue
-            src = cur / filename
+        cur, rel_base = Path(dirpath), Path(dirpath).relative_to(host_path)
+        keep: list[str] = []
+        for d in sorted(dirnames):
+            if not (cur / d).is_symlink():
+                wrapped.extend(["--tmpfs", str(target / rel_base / d)]) if d in _EPHEMERAL_VENDOR_SUBDIRS else keep.append(d)
+        dirnames[:] = keep
+        for fn in sorted(filenames):
+            src = cur / fn
             if src.is_symlink() or not src.is_file():
                 continue
-            dst = target / src.relative_to(host_path)
-            dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            wrapped.extend(["--ro-bind", str(src), str(dst)])
+            if fn in skip_files:
+                stub = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="sov-skip-"))) / fn if resources else Path("/dev/null")
+                if resources:
+                    stub.write_text("{}\n", encoding="utf-8")
+                    os.chmod(stub, 0o444)
+                wrapped.extend(["--ro-bind", str(stub), str(target / rel_base / fn)])
+            elif fn in _RO_VENDOR_FILES:
+                wrapped.extend(["--ro-bind", str(src), str(target / rel_base / fn)])
 
 
 def _coerce_env(source) -> dict[str, str]:
@@ -167,7 +160,7 @@ def _sandbox_argv(argv, client, resources, run_cwd, prompt_file, *, writable_cwd
                 shutil.copyfile(src, dst)
                 os.chmod(dst, 0o600)
             else:
-                _mount_vendor_isolated(src, dst, wrapped)
+                _mount_vendor_isolated(src, dst, wrapped, resources=resources)
     for rel, _ in VENDOR_LOGIN_DIRS.get(client, ()):
         host_path = real_host_home / rel
         _cursor = real_host_home
@@ -176,7 +169,7 @@ def _sandbox_argv(argv, client, resources, run_cwd, prompt_file, *, writable_cwd
             if _cursor.is_symlink():
                 raise PermissionError("symlinked_vendor_login_dir_forbidden: vendor_login_symlink_escapes_home")
         if host_path.exists():
-            _mount_vendor_isolated(host_path, throwaway_home / rel, wrapped, skip_files=skip_vendor_files)
+            _mount_vendor_isolated(host_path, throwaway_home / rel, wrapped, skip_files=skip_vendor_files, resources=resources)
     for src, dst in extra_ro_binds or ():
         wrapped.extend(["--ro-bind", str(src), str(dst)])
     for src, rel_dst in home_ro_binds or ():
