@@ -23,12 +23,21 @@ LEDGER_FILE = Path("/var/lib/sovworks/agent/ledger.sqlite")
 AGILE_URL = "http://127.0.0.1:18780/mcp"
 AGILE_TOKEN_FILE = Path("/etc/sovworks/agile_token_agent_factory")
 CLAUDE_BIN = "/usr/bin/claude"
-REFRESH_MARGIN_S = 60 * 60
+MIN_REFRESH_MARGIN_S = 900.0
+REFRESH_MARGIN_S = float(os.environ.get("CLAUDE_REFRESH_MARGIN_S", str(60 * 60)))
 EARLY_ALARM_REMAINING_S = float(os.environ.get("CLAUDE_EARLY_ALARM_REMAINING_S", "0"))
 REACHABILITY_HOST = os.environ.get("CLAUDE_REACHABILITY_HOST", "api.anthropic.com")
 REACHABILITY_PORT = int(os.environ.get("CLAUDE_REACHABILITY_PORT", "443"))
 REACHABILITY_TIMEOUT_S = float(os.environ.get("CLAUDE_REACHABILITY_TIMEOUT_S", "5.0"))
 NETWORK_RETRY_S = int(os.environ.get("CLAUDE_NETWORK_RETRY_S", "120"))
+if not (MIN_REFRESH_MARGIN_S <= REFRESH_MARGIN_S < float("inf")):
+    raise ValueError(f"claude_refresh_margin_below_floor:{REFRESH_MARGIN_S}<{int(MIN_REFRESH_MARGIN_S)}")
+if not (0.0 <= EARLY_ALARM_REMAINING_S < float("inf")):
+    raise ValueError(f"invalid_early_alarm_remaining_s:{EARLY_ALARM_REMAINING_S}")
+if not (1 <= REACHABILITY_PORT <= 65535) or not (0.0 < REACHABILITY_TIMEOUT_S < float("inf")):
+    raise ValueError("invalid_reachability_config")
+if NETWORK_RETRY_S < 30:
+    raise ValueError(f"invalid_network_retry_s:{NETWORK_RETRY_S}")
 MIN_RENEWED_REMAINING_S = 60 * 60
 EXPIRY_RETRY_GRACE_S = 15.0
 BACKOFF_STEPS_S = (300, 900, 1800, 3600, 21600)
@@ -274,7 +283,7 @@ def _post_alert(status: str, message: str, meta: dict, state: dict, now: float) 
         f"- expires_at_utc: {_iso(meta.get('expires_s')) or 'invalid/cleared'}\n"
         f"- refresh_expires_at_utc: {_iso(meta.get('refresh_expires_s')) or 'unknown'}\n"
         f"- detail: {_redact(message)}\n"
-        "- Owner step (if reauth_required): `sudo -u sovagent -H env HOME=/home/sovagent /usr/bin/claude auth login`.\n"
+        "- Owner step (if reauth_required): `sudo -u sovagent -H flock -x /var/lib/sovworks/agent/claude_oauth_renew.lock env HOME=/home/sovagent /usr/bin/claude auth login`.\n"
         "- Zero secret values logged."
     )
     topic = f"sov-factory Claude OAuth renewal alert: {status}"

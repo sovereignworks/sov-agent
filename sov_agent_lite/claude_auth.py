@@ -9,12 +9,29 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_EXPIRY_MARGIN_S = 60.0
+MIN_CLAUDE_EXPIRY_MARGIN_S = 900.0
 CLAUDE_EXPIRY_SAFETY_MARGIN_S = 900.0
 CLAUDE_LOGIN_LIFETIME_S = float(os.environ.get("CLAUDE_LOGIN_LIFETIME_S", str(8 * 3600)))
 CLAUDE_REFUSAL_LOG_INTERVAL_S = float(os.environ.get("CLAUDE_REFUSAL_LOG_INTERVAL_S", "60"))
+if not (CLAUDE_LOGIN_LIFETIME_S > MIN_CLAUDE_EXPIRY_MARGIN_S):
+    raise ValueError(f"claude_login_lifetime_below_floor:{CLAUDE_LOGIN_LIFETIME_S}<={MIN_CLAUDE_EXPIRY_MARGIN_S}")
+if not (CLAUDE_REFUSAL_LOG_INTERVAL_S > 0.0):
+    raise ValueError(f"invalid_claude_refusal_log_interval:{CLAUDE_REFUSAL_LOG_INTERVAL_S}")
 
 _refusal_log_lock = threading.Lock()
 _refusal_log_state: dict[str, object] = {"reason": "", "at": 0.0}
+
+
+def validate_claude_expiry_margin_s(value: object) -> float:
+    """Reject missing/invalid margins or any value below the 900s safety floor."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("invalid_claude_expiry_margin_s")  # noqa: TRY004
+    val = float(value)
+    if not (0.0 <= val < float("inf")):
+        raise ValueError("invalid_claude_expiry_margin_s")
+    if val < MIN_CLAUDE_EXPIRY_MARGIN_S:
+        raise ValueError(f"claude_expiry_margin_below_floor:{val}<{int(MIN_CLAUDE_EXPIRY_MARGIN_S)}")
+    return val
 
 
 def log_claude_refusal(reason_kind: str, rem: int, need: int, now: float) -> None:

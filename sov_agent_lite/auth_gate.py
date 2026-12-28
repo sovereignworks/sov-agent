@@ -27,6 +27,7 @@ CODEX_EXP_STOP_BEFORE_S = CODEX_MAX_CALL_S + 600.0  # stop new calls at exp - (m
 CODEX_EXP_RENEW_BEFORE_S = 240.0  # host-side renewer runs from exp - 4m onward
 DEFAULT_EXPIRY_MARGIN_S, CLAUDE_EXPIRY_SAFETY_MARGIN_S = claude_auth.DEFAULT_EXPIRY_MARGIN_S, claude_auth.CLAUDE_EXPIRY_SAFETY_MARGIN_S
 CLAUDE_LOGIN_LIFETIME_S, CLAUDE_REFUSAL_LOG_INTERVAL_S = claude_auth.CLAUDE_LOGIN_LIFETIME_S, claude_auth.CLAUDE_REFUSAL_LOG_INTERVAL_S
+validate_claude_expiry_margin_s = claude_auth.validate_claude_expiry_margin_s
 MAX_QUEUE_WAIT_S = 600.0
 DEFAULT_RENEW_LOCK_DIR = Path("/var/lib/sovworks/agent")
 

@@ -369,3 +369,10 @@ class ClaudeOAuthGuardTests(unittest.TestCase):
             auth_gate.check_lane_auth_ready("claude", host_home=self.home, now=now + 70, call_deadline_s=60)
         lines = [ln for ln in buf.getvalue().splitlines() if "refusing claude call" in ln]
         self.assertEqual(len(lines), 2, lines)
+
+        # Floor enforcement: margins below 900s (including 0) refuse to start.
+        for bad in (0, 899, -1, True):
+            with self.assertRaisesRegex(ValueError, "claude_expiry_margin_below_floor|invalid_claude_expiry_margin_s"):
+                RouterStore(":memory:", [], claude_expiry_margin_s=bad)
+        with patch.dict(os.environ, {"CLAUDE_REFRESH_MARGIN_S": "899"}), self.assertRaisesRegex(ValueError, "claude_refresh_margin_below_floor"):
+            _load_renew()
