@@ -66,6 +66,10 @@ class TraceRecorder:
         self.terminal_result: dict | None = None
         self.grok_refused_tools: list[str] = []
         self._grok_tools: dict[str, str] = {}
+        self.agy_last_tool = ""
+        self.agy_last_error = ""
+        self.agy_saw_empty_result = False
+        self.agy_partial_text: list[str] = []
         self._open_file()
         prompt = str(meta.get("prompt") or "")
         self._emit({
@@ -251,6 +255,39 @@ class TraceRecorder:
         elif "tool_result" in kind:
             self._emit_tool_result(is_error=bool(obj.get("is_error") or obj.get("error")), output=obj.get("output") or obj.get("result") or "")
 
+    def _record_agy(self, obj: dict) -> None:
+        self._record_generic(obj)
+        su = obj.get("step_update") if obj.get("event") == "step_update" else None
+        if isinstance(su, dict):
+            if isinstance(su.get("text_delta"), str) and su["text_delta"]:
+                self.agy_partial_text.append(su["text_delta"])
+            ti = su.get("tool_info")
+            if isinstance(ti, dict):
+                tname = str(su.get("tool_name") or ti.get("name") or "").strip()
+                if tname:
+                    self.agy_last_tool = _scrub(tname, self.extra)[:120]
+                if ti.get("error"):
+                    self.agy_last_error = _scrub(str(ti["error"]), self.extra)[:240]
+        if str(obj.get("type") or obj.get("event") or "").lower() == "result":
+            res = obj.get("result")
+            inner = res.get("response") if isinstance(res, dict) else (res if isinstance(res, str) else "")
+            if not str(inner or "").strip() and not str(obj.get("response") or "").strip():
+                self.agy_saw_empty_result = True
+            err = (res.get("error") if isinstance(res, dict) else None) or obj.get("error")
+            if err:
+                self.agy_last_error = _scrub(str(err), self.extra)[:240]
+
+    def agy_empty_detail(self) -> str:
+        parts = []
+        if self.agy_last_tool:
+            parts.append(f"last_tool={self.agy_last_tool}")
+        if self.agy_last_error:
+            parts.append(f"last_error={self.agy_last_error}")
+        text = "".join(self.agy_partial_text).strip()
+        if text:
+            parts.append(f"partial_text={_scrub(text, self.extra)[:240]}")
+        return f"agy_empty_output: {' '.join(parts)}" if parts else "agy_empty_output"
+
     def record_line(self, line: str) -> None:
         with self._lock:
             self._raw_lines += 1
@@ -269,6 +306,8 @@ class TraceRecorder:
                     self._record_cursor(obj)
                 elif self.client in ("grok", "grok-build"):
                     self._record_grok(obj)
+                elif self.client == "agy":
+                    self._record_agy(obj)
                 else:
                     self._record_generic(obj)
             except Exception:  # noqa: BLE001
