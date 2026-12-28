@@ -84,7 +84,7 @@ def note_grok_tool_read(obj: dict, wanted: list[str], cwd: str, seen: set[str], 
     if et == "tool_call_update" and st in ("failed", "error", "cancelled") and pending is not None:
         pending.pop(tid, None)
     elif et == "tool_call_update" and st == "completed":
-        seen.update(n for p in (pending.pop(tid, ()) if pending is not None else locs) if (n := os.path.normpath(p if os.path.isabs(p) else os.path.join(cwd, p))) in wanted)
+        seen.update(n for p in (pending.pop(tid) + locs if pending is not None and tid in pending else (locs if pending is None else ())) if (n := os.path.normpath(p if os.path.isabs(p) else os.path.join(cwd, p))) in wanted)
 
 
 def _sandbox_argv(argv, client, resources, run_cwd, prompt_file, *, writable_cwd: bool = False, lane_env=None, extra_env=None, credential_env=None, ro_bind_paths=(), extra_ro_binds=(), home_ro_binds=(), skip_vendor_files: frozenset[str] = frozenset()):
