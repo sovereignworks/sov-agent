@@ -1,0 +1,17 @@
+[Unit]
+Description=SovWorks Host-Side Claude OAuth Renewal (locked, expiry-aware, outside bwrap)
+After=network-online.target sovworks-agile.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=sovagent
+Group=sovagent
+WorkingDirectory=/tmp
+Environment=HOME=/home/sovagent
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/home/sovagent /var/lib/sovworks/agent
+ExecStart=/usr/bin/python3 /usr/local/sbin/sov-claude-oauth-renew

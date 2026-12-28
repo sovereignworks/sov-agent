@@ -1,0 +1,465 @@
+#!/usr/bin/env python3
+"""Locked, expiry-aware host-side Claude OAuth renewal for sovagent (outside bwrap)."""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import tempfile
+import time
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+CRED_FILE = Path("/home/sovagent/.claude/.credentials.json")
+STATE_FILE = Path("/var/lib/sovworks/agent/claude_oauth_renew_state.json")
+LOCK_FILE = Path("/var/lib/sovworks/agent/claude_oauth_renew.lock")
+LEDGER_FILE = Path("/var/lib/sovworks/agent/ledger.sqlite")
+AGILE_URL = "http://127.0.0.1:18780/mcp"
+AGILE_TOKEN_FILE = Path("/etc/sovworks/agile_token_agent_factory")
+CLAUDE_BIN = "/usr/bin/claude"
+REFRESH_MARGIN_S = 60 * 60
+MIN_RENEWED_REMAINING_S = 60 * 60
+EXPIRY_RETRY_GRACE_S = 15.0
+BACKOFF_STEPS_S = (300, 900, 1800, 3600, 21600)
+ALERT_COOLDOWN_S = 6 * 3600
+REAUTH_ALERT_RECIPIENTS = ("neon", "hq")
+FAILURE_ALERT_RECIPIENTS = ("neon",)
+PROOF_RECIPIENTS = ("hq", "neon")
+REAUTH_HINTS = (
+    "could not be refreshed",
+    "oauth token revoked",
+    "please log in again",
+    "run /login",
+    "not logged in",
+)
+_FORBIDDEN_METERED_ENV = (
+    "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BEDROCK_BASE_URL",
+    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+)
+_REDACT_RE = re.compile(r"(?i)(bearer\s+[A-Za-z0-9._~+/=-]+|sk-[A-Za-z0-9_-]{8,}|eyJ[A-Za-z0-9_-]{10,})")
+
+
+def _iso(epoch_s: float | None) -> str | None:
+    if epoch_s is None or epoch_s <= 0:
+        return None
+    return datetime.fromtimestamp(epoch_s, tz=timezone.utc).isoformat()
+
+
+def _redact(text: str, limit: int = 400) -> str:
+    cleaned = _REDACT_RE.sub("[REDACTED]", str(text or "")).strip()
+    if len(cleaned) > limit:
+        return f"{cleaned[:limit]}... [truncated {len(cleaned) - limit} chars]"
+    return cleaned
+
+
+def _read_cred_meta() -> dict:
+    if not CRED_FILE.exists():
+        return {"exists": False, "mtime": 0.0, "expires_s": 0.0, "refresh_expires_s": 0.0, "has_refresh": False}
+    st = CRED_FILE.stat()
+    raw = json.loads(CRED_FILE.read_text(encoding="utf-8"))
+    oa = raw.get("claudeAiOauth") if isinstance(raw, dict) else None
+    if not isinstance(oa, dict):
+        return {"exists": True, "mtime": st.st_mtime, "expires_s": 0.0, "refresh_expires_s": 0.0, "has_refresh": False}
+    exp = oa.get("expiresAt")
+    rexp = oa.get("refreshTokenExpiresAt")
+    return {
+        "exists": True,
+        "mtime": st.st_mtime,
+        "expires_s": (float(exp) / 1000.0) if isinstance(exp, (int, float)) and not isinstance(exp, bool) else 0.0,
+        "refresh_expires_s": (float(rexp) / 1000.0) if isinstance(rexp, (int, float)) and not isinstance(rexp, bool) else 0.0,
+        "has_refresh": bool(oa.get("refreshToken")),
+    }
+
+
+def _active_claude_runs(ledger_path: Path = LEDGER_FILE) -> tuple[int | None, str]:
+    """Return (count, error_detail). None means ledger could not be checked safely."""
+    if not ledger_path.is_file():
+        return None, "ledger_missing"
+    try:
+        conn = sqlite3.connect(f"file:{ledger_path}?mode=ro", uri=True, timeout=2.0)
+        try:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM runs WHERE lane_key LIKE 'claude/%' AND state IN ('running', 'cancelling')"
+            ).fetchone()
+            return int(row[0] if row else 0), ""
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        return None, _redact(str(exc), limit=160)
+
+
+def _load_state() -> dict:
+    try:
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_state(state: dict) -> None:
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_FILE.with_suffix(".json.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(state, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+    os.replace(tmp, STATE_FILE)
+
+
+def _emit(payload: dict) -> None:
+    print(json.dumps(payload, sort_keys=True), flush=True)
+
+
+def _build_refresh_env() -> dict[str, str]:
+    env = {
+        "HOME": "/home/sovagent",
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "LANG": os.environ.get("LANG", "C.UTF-8"),
+        "NO_PROXY": "127.0.0.1,localhost,::1",
+    }
+    for k in _FORBIDDEN_METERED_ENV:
+        assert k not in env
+    return env
+
+
+def _build_refresh_cmd() -> list[str]:
+    return [
+        CLAUDE_BIN, "-p", "--output-format", "json",
+        "--no-session-persistence", "--strict-mcp-config",
+        "--setting-sources", "", "--disable-slash-commands",
+        "--tools", "", "--system-prompt", "Reply with OK only.",
+        "--max-turns", "1", "OK",
+    ]
+
+
+def _alert_recipients_for_status(status: str) -> tuple[str, ...]:
+    if status == "reauth_required":
+        return REAUTH_ALERT_RECIPIENTS
+    return FAILURE_ALERT_RECIPIENTS
+
+
+def _send_handoff(recipient: str, ref_id: str, topic: str, body: str) -> bool:
+    if not AGILE_TOKEN_FILE.exists():
+        return False
+    try:
+        tok = AGILE_TOKEN_FILE.read_text(encoding="utf-8").strip()
+        rpc = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "post_handoff",
+                "arguments": {
+                    "recipient": recipient,
+                    "ref_id": ref_id,
+                    "topic": topic,
+                    "body": body,
+                },
+            },
+        }
+        req = urllib.request.Request(
+            AGILE_URL,
+            data=json.dumps(rpc).encode("utf-8"),
+            headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json", "Accept": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            if not (200 <= resp.status < 300):
+                return False
+            raw = resp.read().decode("utf-8", errors="replace")
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return False
+        if parsed.get("error"):
+            return False
+        result = parsed.get("result")
+        if isinstance(result, dict) and result.get("isError"):
+            return False
+        return True
+    except OSError:
+        return False
+
+
+def _post_alert(status: str, message: str, meta: dict, state: dict, now: float) -> bool:
+    recipients = _alert_recipients_for_status(status)
+    sent_map = state.get("last_alert_by_recipient")
+    if not isinstance(sent_map, dict):
+        sent_map = {}
+    body_text = (
+        f"Automated host-side Claude OAuth renewal on sov-factory reported `{status}`.\n"
+        f"- expires_at_utc: {_iso(meta.get('expires_s')) or 'invalid/cleared'}\n"
+        f"- refresh_expires_at_utc: {_iso(meta.get('refresh_expires_s')) or 'unknown'}\n"
+        f"- detail: {_redact(message)}\n"
+        "- Owner step (if reauth_required): `sudo -u sovagent -H env HOME=/home/sovagent /usr/bin/claude auth login`.\n"
+        "- Zero secret values logged."
+    )
+    topic = f"sov-factory Claude OAuth renewal alert: {status}"
+    any_ok = False
+    for rcpt in recipients:
+        prev = sent_map.get(rcpt) if isinstance(sent_map.get(rcpt), dict) else {}
+        if prev.get("status") == status and (now - float(prev.get("at") or 0.0)) < ALERT_COOLDOWN_S:
+            continue
+        ok = _send_handoff(rcpt, "claude-login-lost" if status == "reauth_required" else "claude-lane", topic, body_text)
+        if ok:
+            sent_map[rcpt] = {"status": status, "at": now}
+            any_ok = True
+    state["last_alert_by_recipient"] = sent_map
+    if any_ok:
+        state["last_alert_at"] = now
+        state["last_alert_status"] = status
+    return any_ok
+
+
+def _post_proof(topic: str, body: str) -> bool:
+    any_ok = False
+    for rcpt in PROOF_RECIPIENTS:
+        if _send_handoff(rcpt, "claude-login-lost", topic, body):
+            any_ok = True
+    return any_ok
+
+
+def _maybe_report_proof(st: dict, *, event: str, before_exp: float, after_exp: float, now: float, detail: str, proof_fn) -> None:
+    target = float(st.get("proof_target_exp") or 0.0)
+    if target <= 0 or abs(before_exp - target) > 2.0:
+        return
+    if event == "renewed":
+        body = (
+            f"Claude OAuth renewal proof (`{_iso(now)}`):\n"
+            f"- result: **renewed**\n"
+            f"- expires_before_utc: `{_iso(before_exp)}`\n"
+            f"- expires_after_utc: `{_iso(after_exp)}`\n"
+            f"- timing: {'BEFORE expiry' if now < before_exp else 'AFTER expiry (+' + str(int(now - before_exp)) + 's)'}"
+        )
+        proof_fn("Claude OAuth renewal proof: expiresAt moved", body)
+        st.pop("proof_target_exp", None)
+        st.pop("proof_stage", None)
+    elif event == "not_renewed_wait_expiry" and st.get("proof_stage") != "waiting_expiry":
+        body = (
+            f"Claude OAuth renewal proof (pre-expiry check at `{_iso(now)}`):\n"
+            f"- result: **cli_ok_but_expiry_unchanged** (Claude CLI did NOT refresh early at T-60m)\n"
+            f"- expires_before_utc: `{_iso(before_exp)}`\n"
+            f"- expires_after_utc: `{_iso(after_exp)}`\n"
+            f"- next retry: `{_iso(before_exp + EXPIRY_RETRY_GRACE_S)}` (timer runs every 2m; will report again once it moves or fails)."
+        )
+        proof_fn("Claude OAuth renewal proof: T-60m unchanged, waiting for expiry", body)
+        st["proof_stage"] = "waiting_expiry"
+    elif event == "failed":
+        body = (
+            f"Claude OAuth renewal proof (`{_iso(now)}`):\n"
+            f"- result: **failed** ({detail})\n"
+            f"- expires_before_utc: `{_iso(before_exp)}`\n"
+            f"- expires_after_utc: `{_iso(after_exp) or 'invalid/cleared'}`"
+        )
+        proof_fn("Claude OAuth renewal proof: renewal failed", body)
+        st.pop("proof_target_exp", None)
+        st.pop("proof_stage", None)
+
+
+def _run_claude_refresh() -> tuple[bool, str]:
+    env = _build_refresh_env()
+    cmd = _build_refresh_cmd()
+    with tempfile.TemporaryDirectory(prefix="sov-claude-renew-") as empty_cwd:
+        try:
+            proc = subprocess.run(cmd, env=env, cwd=empty_cwd, capture_output=True, text=True, timeout=60, check=False)
+        except subprocess.TimeoutExpired:
+            return False, "claude_refresh_timeout"
+    raw = (proc.stdout or proc.stderr or "").strip()
+    try:
+        parsed = json.loads(raw) if raw.startswith("{") else {}
+    except ValueError:
+        parsed = {}
+    if parsed.get("is_error") or proc.returncode != 0:
+        msg = str(parsed.get("result") or raw or f"rc={proc.returncode}")
+        return False, _redact(msg)
+    return True, "ok"
+
+
+def _evaluate_step(
+    *,
+    now: float,
+    meta: dict,
+    state: dict,
+    force: bool,
+    dry_run: bool,
+    run_refresh,
+    alert_fn,
+    active_runs_fn=lambda: (0, ""),
+    proof_fn=_post_proof,
+) -> tuple[int, dict, dict]:
+    remaining_s = meta["expires_s"] - now
+    st = dict(state)
+    cred_changed = meta["mtime"] != float(st.get("last_cred_mtime") or 0.0)
+    if cred_changed and st.get("last_status") in ("reauth_required", "refresh_failed", "waiting_for_expiry_refresh"):
+        if meta["has_refresh"] or meta["expires_s"] > now:
+            st["consecutive_failures"] = 0
+            st["next_retry_at"] = 0.0
+            st["last_status"] = "cred_updated"
+            st["last_error"] = ""
+
+    if meta["exists"] and remaining_s > REFRESH_MARGIN_S:
+        # If a live Claude call renewed expiresAt while we were waiting, report proof cleanly.
+        target = float(st.get("proof_target_exp") or 0.0)
+        if target > 0 and meta["expires_s"] > target + 2.0 and not dry_run:
+            _maybe_report_proof(st, event="renewed", before_exp=target, after_exp=meta["expires_s"], now=now, detail="auto_renewed_by_call", proof_fn=proof_fn)
+        st.update({
+            "last_status": "healthy",
+            "consecutive_failures": 0,
+            "next_retry_at": 0.0,
+            "last_checked_at": now,
+            "last_expires_at": meta["expires_s"],
+            "last_cred_mtime": meta["mtime"],
+            "last_error": "",
+        })
+        return 0, st, {
+            "action": "skip_healthy",
+            "remaining_s": int(remaining_s),
+            "expires_at_utc": _iso(meta["expires_s"]),
+            "refresh_expires_at_utc": _iso(meta["refresh_expires_s"]),
+        }
+
+    if not force and now < float(st.get("next_retry_at") or 0.0):
+        clean_wait = st.get("last_status") in ("reauth_required", "waiting_for_expiry_refresh")
+        return (0 if clean_wait else 1), st, {
+            "action": "skip_backoff",
+            "last_status": st.get("last_status"),
+            "retry_in_s": int(float(st["next_retry_at"]) - now),
+            "expires_at_utc": _iso(meta["expires_s"]),
+        }
+
+    if not meta["exists"] or not meta["has_refresh"]:
+        status, detail = "reauth_required", "missing_credentials_or_refresh_token"
+        if dry_run:
+            return 1, st, {"action": "would_alert", "status": status, "detail": detail}
+        st.update({
+            "last_status": status,
+            "last_attempt_at": now,
+            "last_checked_at": now,
+            "last_cred_mtime": meta["mtime"],
+            "last_error": detail,
+            "next_retry_at": now + BACKOFF_STEPS_S[-1],
+        })
+        alerted = alert_fn(status, detail, meta, st, now)
+        _maybe_report_proof(st, event="failed", before_exp=meta["expires_s"], after_exp=meta["expires_s"], now=now, detail=detail, proof_fn=proof_fn)
+        return 1, st, {"action": "failed", "status": status, "detail": detail, "alerted": alerted}
+
+    # Never run a refresh beside an active Claude call in ledger.sqlite.
+    active_count, active_err = active_runs_fn()
+    if active_count is None:
+        return 0, st, {"action": "skip_ledger_error", "detail": active_err}
+    if active_count > 0:
+        return 0, st, {"action": "skip_busy", "active_claude_runs": active_count}
+
+    if dry_run:
+        return 0, st, {"action": "would_renew", "expires_before_utc": _iso(meta["expires_s"]), "remaining_s": int(remaining_s)}
+
+    before_exp = meta["expires_s"]
+    ok, detail, after = run_refresh()
+    renewed = ok and after["expires_s"] > max(before_exp, now + MIN_RENEWED_REMAINING_S)
+    st.update({
+        "last_attempt_at": now,
+        "last_checked_at": now,
+        "last_cred_mtime": after["mtime"],
+        "last_expires_at": after["expires_s"],
+    })
+    if renewed:
+        st.update({"last_status": "renewed", "last_success_at": now, "consecutive_failures": 0, "next_retry_at": 0.0, "last_error": ""})
+        _maybe_report_proof(st, event="renewed", before_exp=before_exp, after_exp=after["expires_s"], now=now, detail="ok", proof_fn=proof_fn)
+        return 0, st, {
+            "action": "renewed",
+            "expires_before_utc": _iso(before_exp),
+            "expires_after_utc": _iso(after["expires_s"]),
+            "refresh_expires_at_utc": _iso(after["refresh_expires_s"]),
+        }
+
+    # Early CLI success with unchanged expiry is NOT counted as renewed and MUST NOT back off past expiry.
+    if ok and before_exp > now:
+        retry_at = before_exp + EXPIRY_RETRY_GRACE_S
+        st.update({"last_status": "waiting_for_expiry_refresh", "next_retry_at": retry_at, "last_error": ""})
+        _maybe_report_proof(st, event="not_renewed_wait_expiry", before_exp=before_exp, after_exp=after["expires_s"], now=now, detail="unchanged", proof_fn=proof_fn)
+        return 0, st, {
+            "action": "not_renewed_wait_expiry",
+            "expires_before_utc": _iso(before_exp),
+            "expires_after_utc": _iso(after["expires_s"]),
+            "next_retry_utc": _iso(retry_at),
+        }
+
+    is_reauth = any(hint in detail.lower() for hint in REAUTH_HINTS)
+    fails = int(st.get("consecutive_failures") or 0) + 1
+    backoff_s = BACKOFF_STEPS_S[-1] if is_reauth else BACKOFF_STEPS_S[min(fails - 1, len(BACKOFF_STEPS_S) - 1)]
+    next_retry_at = now + backoff_s
+    if not is_reauth and before_exp > now:
+        next_retry_at = min(next_retry_at, before_exp + EXPIRY_RETRY_GRACE_S)
+    status = "reauth_required" if is_reauth else "refresh_failed"
+    err = _redact(detail if not ok else "cli_ok_but_expiry_not_advanced")
+    st.update({"last_status": status, "consecutive_failures": fails, "next_retry_at": next_retry_at, "last_error": err})
+    alerted = alert_fn(status, err, after, st, now)
+    _maybe_report_proof(st, event="failed", before_exp=before_exp, after_exp=after["expires_s"], now=now, detail=err, proof_fn=proof_fn)
+    return 1, st, {
+        "action": "failed",
+        "status": status,
+        "detail": err,
+        "consecutive_failures": fails,
+        "next_retry_utc": _iso(next_retry_at),
+        "alerted": alerted,
+        "expires_before_utc": _iso(before_exp),
+        "expires_after_utc": _iso(after["expires_s"]),
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--force", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--no-alert", action="store_true")
+    parser.add_argument("--arm-proof", action="store_true", help="Arm one-shot proof report for the current expiresAt cycle.")
+    args = parser.parse_args(argv)
+
+    LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with open(LOCK_FILE, "a+", encoding="utf-8") as lock_fh:
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            _emit({"action": "skip_locked"})
+            return 0
+
+        meta = _read_cred_meta()
+        state = _load_state()
+        if args.arm_proof and meta["expires_s"] > 0:
+            state["proof_target_exp"] = meta["expires_s"]
+            state.pop("proof_stage", None)
+
+        def _do_refresh():
+            ok, msg = _run_claude_refresh()
+            return ok, msg, _read_cred_meta()
+
+        def _do_alert(status, msg, m, st, now):
+            return False if args.no_alert else _post_alert(status, msg, m, st, now)
+
+        def _do_proof(topic, body):
+            return False if args.no_alert else _post_proof(topic, body)
+
+        rc, new_state, payload = _evaluate_step(
+            now=time.time(),
+            meta=meta,
+            state=state,
+            force=args.force,
+            dry_run=args.dry_run,
+            run_refresh=_do_refresh,
+            alert_fn=_do_alert,
+            active_runs_fn=_active_claude_runs,
+            proof_fn=_do_proof,
+        )
+        if not args.dry_run:
+            _save_state(new_state)
+        _emit(payload)
+        return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

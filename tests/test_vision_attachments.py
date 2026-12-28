@@ -130,10 +130,10 @@ class VisionAttachmentsTests(unittest.TestCase):
                 self.assertEqual((code, err["error"]), (400, "this lane can't take pictures"))
             code, err = post_err("pub-tok", {"prompt": "grade", "select": {"alias": "publishing_vision"}, "exclude_family": "openai", "attachments": att1, "wait_s": 5})
             self.assertEqual((code, err["error"]), (400, "this lane can't take pictures"))
-            # Mixed candidates: busy eligible codex beats no-vision grok & too-long claude -> 503; without codex -> 400
+            # Mixed candidates: busy eligible codex beats no-vision grok & too-long claude -> 429 LoginBusyError; without codex -> 400
             store._conn.execute("INSERT INTO runs (id,caller,idempotency_key,request_hash,lane_key,family,review_tier,state,attempt_id,lease_until,created_at,updated_at) VALUES ('busy1','admin','busy1','h','codex/sub/gpt-6.2-sol','openai','standard','running','a1',9999999999,1,1)")
             store._conn.commit()
-            self.assertEqual(post_err("all-tok", {"prompt": "grade this image", "select": {"alias": "publishing_vision"}, "attachments": att1})[0], 503)
+            self.assertEqual(post_err("all-tok", {"prompt": "grade this image", "select": {"alias": "publishing_vision"}, "attachments": att1})[0], 429)
             self.assertEqual(post_err("all-tok", {"prompt": "grade this image", "select": {"alias": "publishing_vision"}, "exclude_family": "openai", "attachments": att1})[1]["error"], "this lane can't take pictures")
             self.assertEqual(post_err("all-tok", {"prompt": "grade this image", "select": {"client": "claude"}})[1]["error"], "prompt_too_long:16>10")
             self.assertEqual(post_err("all-tok", {"prompt": "grade this image", "select": {"client": "claude"}, "attachments": att1})[1]["error"], "prompt_too_long:16>10")
