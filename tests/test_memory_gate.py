@@ -103,58 +103,79 @@ class MemoryGateTests(unittest.TestCase):
             release.set()
             store.close()
 
-    def test_queued_login_waiter_requeues_onto_memory_and_rechecks_periodically(self) -> None:
+    def test_queued_login_waiter_rechecks_memory_and_preserves_fifo(self) -> None:
         avail = [3000]
-        started = threading.Event()
-        release = threading.Event()
+        started: dict[str, threading.Event] = {k: threading.Event() for k in ("a_blk", "b_blk", "waiter_a", "waiter_b")}
+        release_a = threading.Event()
+        release_b = threading.Event()
 
         def exec_fn(lane, prompt, timeout_s, on_spawn, **kw):
-            if prompt == "blocker":
-                started.set()
-                release.wait(timeout=5.0)
+            if prompt in started:
+                started[prompt].set()
+            if prompt == "a_blk":
+                release_a.wait(timeout=5.0)
+            elif prompt == "b_blk":
+                release_b.wait(timeout=5.0)
             return {"ok": True, "state": "done", "answer": f"ok:{prompt}"}
 
-        lanes = [LaneSpec(client="codex", service="openai-sub", model="gpt-6.3-astra", workers=2)]
+        lanes = [
+            LaneSpec(client="codex", service="openai-sub", model="gpt-6.3-astra", workers=1),
+            LaneSpec(client="codex", service="openai-sub", model="gpt-6.2-sol", workers=1),
+        ]
         store = RouterStore(
-            ":memory:", lanes, executor=exec_fn, login_workers={"codex": 1},
+            ":memory:", lanes, executor=exec_fn, login_workers={"codex": 2},
             min_free_mb=2048, startup_reserve_mb=0, startup_reserve_s=0.0, mem_reader=lambda: avail[0],
         )
         try:
-            store.submit_call("c", "blocker", select={"client": "codex"}, wait_s=0.0)
-            self.assertTrue(started.wait(timeout=2.0))
+            store.submit_call("c", "a_blk", select={"client": "codex", "model": "gpt-6.3-astra"}, wait_s=0.0)
+            store.submit_call("c", "b_blk", select={"client": "codex", "model": "gpt-6.2-sol"}, wait_s=0.0)
+            self.assertTrue(started["a_blk"].wait(timeout=2.0) and started["b_blk"].wait(timeout=2.0))
 
-            out: list[tuple[int, dict]] = []
-            errs: list[BaseException] = []
+            out_a: list[tuple[int, dict]] = []
+            out_b: list[tuple[int, dict]] = []
+            errs: list[tuple[str, BaseException]] = []
 
-            def waiter() -> None:
+            def run_waiter(name: str, model: str, out: list[tuple[int, dict]]) -> None:
                 try:
-                    out.append(store.submit_call("c", "queued", select={"client": "codex"}, queue_wait_s=2.5, wait_s=2.5))
+                    out.append(store.submit_call("c", name, select={"client": "codex", "model": model}, queue_wait_s=2.5, wait_s=2.5))
                 except auth_gate.LoginBusyError as exc:
-                    errs.append(exc)
+                    errs.append((name, exc))
 
-            qt = threading.Thread(target=waiter)
-            qt.start()
+            ta = threading.Thread(target=run_waiter, args=("waiter_a", "gpt-6.3-astra", out_a))
+            ta.start()
             deadline = time.time() + 1.0
             while store._login_queue.waiting("login:codex") < 1 and time.time() < deadline:
                 time.sleep(0.005)
             self.assertEqual(store._login_queue.waiting("login:codex"), 1)
 
-            # Drop memory before releasing the login worker so the waiter hits memory pressure on wakeup.
-            avail[0] = 1000
-            release.set()
+            tb = threading.Thread(target=run_waiter, args=("waiter_b", "gpt-6.2-sol", out_b))
+            tb.start()
             deadline = time.time() + 1.0
-            while store._login_queue.waiting("login:memory") < 1 and time.time() < deadline:
+            while store._login_queue.waiting("login:codex") < 2 and time.time() < deadline:
                 time.sleep(0.005)
-            self.assertEqual(store._login_queue.waiting("login:memory"), 1)
-            self.assertEqual(store._login_queue.waiting("login:codex"), 0)
+            self.assertEqual(store._login_queue.waiting("login:codex"), 2)
 
-            # Restore memory without notifying _slot_cond; periodic 1.0s memory recheck must admit before 2.5s deadline.
+            # Drop memory before releasing lane A (lane B stays occupied).
+            # Waiter A must keep its login:codex FIFO head and poll memory periodically without losing priority to B.
+            avail[0] = 1000
+            release_a.set()
             time.sleep(0.15)
+            self.assertEqual(store._login_queue.waiting("login:codex"), 2)
+            self.assertEqual(store._login_queue.waiting("login:memory"), 0)
+
+            # Restore memory without notifying _slot_cond; Waiter A must be admitted before its 2.5s deadline while B is still blocked.
             avail[0] = 3000
-            qt.join(timeout=4.0)
+            ta.join(timeout=4.0)
             self.assertFalse(errs, f"unexpected error: {errs}")
-            self.assertEqual(len(out), 1)
-            self.assertEqual((out[0][0], out[0][1]["answer"]), (200, "ok:queued"))
+            self.assertEqual(len(out_a), 1)
+            self.assertEqual((out_a[0][0], out_a[0][1]["answer"]), (200, "ok:waiter_a"))
+
+            release_b.set()
+            tb.join(timeout=4.0)
+            self.assertFalse(errs, f"unexpected error: {errs}")
+            self.assertEqual(len(out_b), 1)
+            self.assertEqual((out_b[0][0], out_b[0][1]["answer"]), (200, "ok:waiter_b"))
         finally:
-            release.set()
+            release_a.set()
+            release_b.set()
             store.close()
