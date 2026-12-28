@@ -93,6 +93,7 @@ def choose_lane(
     store: RouterStore, candidates: tuple[dict[str, str], ...], exclude_family: str | None,
     *, caller: str, writable_workspace: bool, po_call: bool = False,
     has_attachments: bool = False, prompt_chars: int = 0, queue_ticket: object | None = None,
+    call_deadline_s: float = 0.0,
 ) -> LaneSpec:
     policy = store.caller_policies.get(caller) or {}
     allowed_clients, allowed_models = policy.get("allowed_clients"), policy.get("allowed_models")
@@ -128,7 +129,8 @@ def choose_lane(
             login_key = auth_gate.login_scope_key(lane.client)
             ok_auth, auth_err = auth_gate.check_login_admission(
                 lane.client, conn=store._conn, host_home=store.auth_check_home, lock_dir=store.renew_lock_dir,
-                refresh_margin_s=store.auth_refresh_margin_s, backoffs=backoffs, clear_hold_fn=resilience.clear_auth_hold_if_renewed,
+                refresh_margin_s=store.auth_refresh_margin_s, call_deadline_s=call_deadline_s,
+                claude_expiry_margin_s=store.claude_expiry_margin_s, backoffs=backoffs, clear_hold_fn=resilience.clear_auth_hold_if_renewed,
             )
             if not ok_auth:
                 auth_blocked_reason = auth_blocked_reason or auth_err

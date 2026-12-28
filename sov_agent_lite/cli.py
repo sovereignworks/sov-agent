@@ -10,6 +10,7 @@ import threading
 from dataclasses import fields
 from pathlib import Path
 
+from . import auth_gate
 from .privacy import read_secret_file, register_process_secrets
 from .router import LaneSpec, RouterStore
 from .server import create_server
@@ -69,6 +70,7 @@ def _store(db: str, config: str | None = None, *, workspace_root: str | None = N
         caller_policies=data.get("caller_policies"), agile_mcp=data.get("agile_mcp"),
         ro_binds=data.get("ro_bind_paths") or data.get("ro_binds"), aliases=aliases,
         auth_check_home=auth_home,
+        claude_expiry_margin_s=float(data.get("claude_expiry_margin_s", auth_gate.CLAUDE_EXPIRY_SAFETY_MARGIN_S)),
         login_workers=data.get("login_workers"),
         max_total_workers=data.get("max_total_workers"),
         min_free_mb=data.get("min_free_mb"),

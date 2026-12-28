@@ -131,6 +131,7 @@ class RouterStore:
         ro_binds: tuple[str, ...] | list[str] | None = None, aliases: dict | None = None,
         auth_check_home: str | Path | None = None,
         auth_refresh_margin_s: float = auth_gate.DEFAULT_EXPIRY_MARGIN_S,
+        claude_expiry_margin_s: float = auth_gate.CLAUDE_EXPIRY_SAFETY_MARGIN_S,
         renew_lock_dir: str | Path | None = None,
         login_workers: dict[str, int] | None = None, max_total_workers: int | None = None,
         min_free_mb: int | None = None, startup_reserve_mb: int = 512, startup_reserve_s: float = 15.0, mem_reader=auth_gate.read_mem_available_mb,
@@ -142,6 +143,7 @@ class RouterStore:
         self.mirror_root = Path(mirror_root) if mirror_root else None
         self.auth_check_home = Path(auth_check_home) if auth_check_home is not None else None
         self.auth_refresh_margin_s = float(auth_refresh_margin_s)
+        self.claude_expiry_margin_s = float(claude_expiry_margin_s)
         self.login_workers = auth_gate.normalize_login_workers(login_workers)
         self.max_total_workers = auth_gate.normalize_max_total_workers(max_total_workers)
         self._mem_gate = auth_gate.MemoryGate(min_free_mb, reserve_mb=startup_reserve_mb, reserve_s=startup_reserve_s, mem_reader=mem_reader)
@@ -217,10 +219,10 @@ class RouterStore:
     def _selector_matches_lane_fields(lane: LaneSpec, sel: dict[str, str]) -> bool:
         return lane_select.selector_matches_lane_fields(lane, sel)
 
-    def _choose_lane(self, candidates: tuple[dict[str, str], ...], exclude_family: str | None, *, caller: str, writable_workspace: bool, po_call: bool = False, has_attachments: bool = False, prompt_chars: int = 0, queue_ticket: object | None = None) -> LaneSpec:
+    def _choose_lane(self, candidates: tuple[dict[str, str], ...], exclude_family: str | None, *, caller: str, writable_workspace: bool, po_call: bool = False, has_attachments: bool = False, prompt_chars: int = 0, queue_ticket: object | None = None, call_deadline_s: float = 0.0) -> LaneSpec:
         return lane_select.choose_lane(
             self, candidates, exclude_family, caller=caller, writable_workspace=writable_workspace,
-            po_call=po_call, has_attachments=has_attachments, prompt_chars=prompt_chars, queue_ticket=queue_ticket,
+            po_call=po_call, has_attachments=has_attachments, prompt_chars=prompt_chars, queue_ticket=queue_ticket, call_deadline_s=call_deadline_s,
         )
 
     def _row_to_dict(self, row: sqlite3.Row | None) -> dict | None:
@@ -352,7 +354,7 @@ class RouterStore:
                 return 200, self._row_to_dict(existing)  # type: ignore[return-value]
             lane = auth_gate.wait_for_login_slot(
                 self._slot_cond, self._login_queue,
-                lambda tk: self._choose_lane(resolved_candidates, exclude_family, caller=caller, writable_workspace=writable_workspace, po_call=po_call, has_attachments=bool(validated_att), prompt_chars=len(prompt), queue_ticket=tk),
+                lambda tk: self._choose_lane(resolved_candidates, exclude_family, caller=caller, writable_workspace=writable_workspace, po_call=po_call, has_attachments=bool(validated_att), prompt_chars=len(prompt), queue_ticket=tk, call_deadline_s=timeout_s),
                 queue_wait_s=queue_wait_s, clock=time.monotonic,
             )
             now = time.time()
@@ -363,7 +365,8 @@ class RouterStore:
                     raise _NoCapacity("auth_unavailable:login_renewal_in_progress")
                 ok_auth, auth_err = auth_gate.check_login_admission(
                     lane.client, conn=self._conn, host_home=self.auth_check_home, lock_dir=None,
-                    refresh_margin_s=self.auth_refresh_margin_s, clear_hold_fn=resilience.clear_auth_hold_if_renewed,
+                    refresh_margin_s=self.auth_refresh_margin_s, call_deadline_s=timeout_s,
+                    claude_expiry_margin_s=self.claude_expiry_margin_s, clear_hold_fn=resilience.clear_auth_hold_if_renewed,
                 )
                 if not ok_auth:
                     raise _NoCapacity(f"auth_unavailable:{auth_err}")

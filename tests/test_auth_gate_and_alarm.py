@@ -465,3 +465,16 @@ class AuthGateTests(unittest.TestCase):
         resilience.record_run_outcome(conn, lane_key="codex/s/m", login_key="login:codex", state="failed", err_redacted="429 rate limit", ans_text="", auth_mtime=None, now=self.now)
         self.assertIn("codex/s/m", resilience.active_lane_backoffs(conn, now=self.now))
         conn.close()
+
+    def test_claude_refuses_when_expiry_shorter_than_deadline_plus_margin(self) -> None:
+        _write(self.home / ".claude" / ".credentials.json", {"claudeAiOauth": {"expiresAt": int((time.time() + 600) * 1000)}})
+        _write(self.home / ".grok" / "auth.json", {"xai::acct": {"expires_at": _iso(time.time() + 86400)}})
+        seen: list[str] = []
+        fake_exec = lambda lane, *_a, **_kw: seen.append(lane.client) or (0, "ok", None, None)
+        st = RouterStore(":memory:", [LaneSpec("claude", "a", "m1"), LaneSpec("grok", "x", "m2")], executor=fake_exec, auth_check_home=self.home, caller_policies={"c": {"allow_extended_deadline": True, "max_deadline_s": 1800}})
+        with self.assertRaisesRegex(RuntimeError, "claude_expiry_too_close"):
+            st.submit_call("c", "hi", select={"client": "claude"}, deadline_s=720)
+        self.assertEqual(seen, [])
+        self.assertEqual(st.submit_call("c", "hi", deadline_s=720, wait_s=5)[1]["family"], "xai")
+        self.assertEqual(seen, ["grok"])
+        st.close()
