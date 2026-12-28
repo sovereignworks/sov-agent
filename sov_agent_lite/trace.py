@@ -259,33 +259,20 @@ class TraceRecorder:
         self._record_generic(obj)
         su = obj.get("step_update") if obj.get("event") == "step_update" else None
         if isinstance(su, dict):
-            if isinstance(su.get("text_delta"), str) and su["text_delta"]:
-                self.agy_partial_text.append(su["text_delta"])
+            if isinstance(su.get("text_delta"), str) and su["text_delta"]: self.agy_partial_text.append(su["text_delta"])
             ti = su.get("tool_info")
             if isinstance(ti, dict):
-                tname = str(su.get("tool_name") or ti.get("name") or "").strip()
-                if tname:
-                    self.agy_last_tool = _scrub(tname, self.extra)[:120]
-                if ti.get("error"):
-                    self.agy_last_error = _scrub(str(ti["error"]), self.extra)[:240]
+                if tname := str(su.get("tool_name") or ti.get("name") or "").strip(): self.agy_last_tool = _scrub(tname, self.extra)[:120]
+                if ti.get("error"): self.agy_last_error = _scrub(str(ti["error"]), self.extra)[:240]
         if str(obj.get("type") or obj.get("event") or "").lower() == "result":
             res = obj.get("result")
             inner = res.get("response") if isinstance(res, dict) else (res if isinstance(res, str) else "")
-            if not str(inner or "").strip() and not str(obj.get("response") or "").strip():
-                self.agy_saw_empty_result = True
-            err = (res.get("error") if isinstance(res, dict) else None) or obj.get("error")
-            if err:
-                self.agy_last_error = _scrub(str(err), self.extra)[:240]
+            self.agy_saw_empty_result = self.agy_saw_empty_result or (not str(inner or "").strip() and not str(obj.get("response") or "").strip())
+            if err := ((res.get("error") if isinstance(res, dict) else None) or obj.get("error")): self.agy_last_error = _scrub(str(err), self.extra)[:240]
 
     def agy_empty_detail(self) -> str:
-        parts = []
-        if self.agy_last_tool:
-            parts.append(f"last_tool={self.agy_last_tool}")
-        if self.agy_last_error:
-            parts.append(f"last_error={self.agy_last_error}")
         text = "".join(self.agy_partial_text).strip()
-        if text:
-            parts.append(f"partial_text={_scrub(text, self.extra)[:240]}")
+        parts = [p for p in (f"last_tool={self.agy_last_tool}" if self.agy_last_tool else "", f"last_error={self.agy_last_error}" if self.agy_last_error else "", f"partial_text={_scrub(text, self.extra)[:240]}" if text else "") if p]
         return f"agy_empty_output: {' '.join(parts)}" if parts else "agy_empty_output"
 
     def record_line(self, line: str) -> None:
