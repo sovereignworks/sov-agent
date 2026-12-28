@@ -73,6 +73,19 @@ def _coerce_env(source) -> dict[str, str]:
     return {str(k): str(v) for k, v in (source.items() if isinstance(source, dict) else source)}
 
 
+def note_grok_tool_read(obj: dict, wanted: list[str], cwd: str, seen: set[str], pending: dict[str, list[str]] | None) -> None:
+    et, st, tid = str(obj.get("type") or "").lower(), str(obj.get("status") or "").lower(), str(obj.get("toolCallId") or "")
+    locs = [str(x["path"]) for x in (obj.get("locations") if isinstance(obj.get("locations"), list) else ()) if isinstance(x, dict) and x.get("path")]
+    ri = obj.get("rawInput") if isinstance(obj.get("rawInput"), dict) else {}
+    paths = ([str(ri["target_file"])] if et == "tool_call" and str(obj.get("toolName") or "").lower() == "read_file" and ri.get("target_file") else []) + locs
+    if pending is not None and tid and paths and st != "completed":
+        pending.setdefault(tid, []).extend(paths)
+    if et == "tool_call_update" and st in ("failed", "error", "cancelled") and pending is not None:
+        pending.pop(tid, None)
+    elif et == "tool_call_update" and st == "completed":
+        seen.update(n for p in (*locs, *(pending.pop(tid, ()) if pending is not None else ())) if (n := os.path.normpath(p if os.path.isabs(p) else os.path.join(cwd, p))) in wanted)
+
+
 def _sandbox_argv(argv, client, resources, run_cwd, prompt_file, *, writable_cwd: bool = False, lane_env=None, extra_env=None, credential_env=None, ro_bind_paths=(), extra_ro_binds=(), home_ro_binds=(), skip_vendor_files: frozenset[str] = frozenset()):
     if "SOV_AGENT_SANDBOX" in os.environ:
         val = os.environ["SOV_AGENT_SANDBOX"]
@@ -99,7 +112,7 @@ def _sandbox_argv(argv, client, resources, run_cwd, prompt_file, *, writable_cwd
     if client == "muse":
         sandbox_env["MUSE_NO_AUTO_UPDATE"] = "1"
     if client == "cursor":
-        sandbox_env.update({"CURSOR_CLI_DISABLE_AUTO_UPDATE": "1", "NO_UPDATE_NOTIFIER": "1"})
+        sandbox_env.update({"CURSOR_CLI_DISABLE_AUTO_UPDATE": "1", "NO_UPDATE_NOTIFIER": "1", "CURSOR_CONFIG_DIR": f"{home}/.cursor"})
     # Create .local explicitly so intermediate directories are also private.
     for rel in (".config", ".local", ".local/share", ".local/state", ".cache"):
         directory = throwaway_home / rel
