@@ -4,12 +4,17 @@ from __future__ import annotations
 import hmac
 import json
 import math
+import os
 import socket
+import sys
+import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 from . import __version__
 from .auth_gate import LoginBusyError, validate_queue_wait_s
+from .privacy import MAX_BODY_BYTES
 from .resilience import DailyCapExceeded
 from .router import RouterStore
 
@@ -28,20 +33,77 @@ class _HTTPError(Exception):
         self.error = error
 
 
-def _read_body(handler: BaseHTTPRequestHandler, limit: int) -> dict:
+# limit: drain rejected bodies in bounded chunks so urllib receives JSON 413/503 without BrokenPipe | says: "body_too_large"
+DEFAULT_MAX_DRAIN_BYTES = 256 * 1024 * 1024
+# limit: bound total HTTP request body bytes buffered concurrently to prevent OOM under parallel 20 MiB uploads | says: "too_many_bodies_in_flight"
+DEFAULT_MAX_INFLIGHT_BODY_BYTES = 2 * MAX_BODY_BYTES
+# limit: whole-body upload deadline stops trickling clients from holding slots or stalling readers | says: "body_read_timeout"
+DEFAULT_MAX_BODY_READ_S = 15.0
+
+
+def _drain_body(handler: BaseHTTPRequestHandler, length: int, cap: int, deadline: float) -> None:
+    rem = min(length, cap)
+    while rem > 0:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        handler.connection.settimeout(min(5.0, max(0.05, left)))
+        try:
+            chunk = handler.rfile.read(min(rem, 1 << 20))
+        except OSError:
+            break
+        if not chunk:
+            break
+        rem -= len(chunk)
+
+
+def _read_body(handler: BaseHTTPRequestHandler, limit: int, gate: list, lock: threading.Lock, inflight_cap: int, drain_cap: int, read_s: float) -> dict:
     lengths = handler.headers.get_all("Content-Length", [])
     if len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdigit():
         raise _HTTPError(400, "invalid_content_length")
-    length = int(lengths[0])
+    length, deadline = int(lengths[0]), time.monotonic() + read_s
     if length > limit:
-        raise _HTTPError(413, "body_too_large")
-    raw = handler.rfile.read(length)
-    if len(raw) != length:
-        raise _HTTPError(400, "incomplete_body")
+        print(f"[sov-agent] body_too_large sent={length} limit={limit} unit=bytes", file=sys.stderr, flush=True)
+        _drain_body(handler, length, drain_cap, deadline)
+        raise _HTTPError(413, f"body_too_large:{length}>{limit}")
+    buf, reserved, tid = bytearray(), 0, threading.get_ident()
+    owners = gate[1]
     try:
-        data = json.loads(raw.decode("utf-8"))
-    except (UnicodeError, ValueError):
-        raise _HTTPError(400, "invalid_json") from None
+        while len(buf) < length:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                print(f"[sov-agent] body_read_timeout got={len(buf)} expected={length} limit_s={read_s}", file=sys.stderr, flush=True)
+                raise _HTTPError(408, f"body_read_timeout:{read_s}")
+            handler.connection.settimeout(min(5.0, max(0.05, left)))
+            try:
+                chunk = handler.rfile.read1(min(length - len(buf), 65536)) if hasattr(handler.rfile, "read1") else handler.rfile.read(min(length - len(buf), 65536))
+            except TimeoutError:
+                continue
+            if not chunk:
+                raise _HTTPError(400, "incomplete_body")
+            with lock:
+                if gate[0] > 0 and gate[0] + len(chunk) > inflight_cap and any(v >= reserved for k, v in owners.items() if k != tid):
+                    cur, overflow = gate[0], True
+                    gate[0] -= reserved
+                    owners.pop(tid, None)
+                    reserved = 0
+                else:
+                    gate[0] += len(chunk)
+                    reserved += len(chunk)
+                    owners[tid], overflow = reserved, False
+            if overflow:
+                print(f"[sov-agent] too_many_bodies_in_flight inflight={cur} sent={length} limit={inflight_cap} unit=bytes", file=sys.stderr, flush=True)
+                _drain_body(handler, length - len(buf) - len(chunk), drain_cap, deadline)
+                raise _HTTPError(503, f"too_many_bodies_in_flight:{cur + len(chunk)}>{inflight_cap}")
+            buf.extend(chunk)
+        try:
+            data = json.loads(buf.decode("utf-8"))
+        except (UnicodeError, ValueError):
+            raise _HTTPError(400, "invalid_json") from None
+    finally:
+        with lock:
+            gate[0] -= reserved
+            owners.pop(tid, None)
     if not isinstance(data, dict):
         raise _HTTPError(400, "invalid_request")
     version = data.pop("schema_version", 1)
@@ -73,17 +135,23 @@ def _submit(store: RouterStore, caller: str, data: dict) -> tuple[int, dict]:
     return store.submit_call(caller, **body)
 
 
+DEFAULT_MAX_BODY_BYTES = MAX_BODY_BYTES
+
+
 def create_server(
-    store: RouterStore,
-    tokens: dict[str, str],
-    host: str = "127.0.0.1",
-    port: int = 0,
-    *,
-    allow_non_loopback: bool = False,
-    max_body_bytes: int = 8 * 1024 * 1024,
+    store: RouterStore, tokens: dict[str, str], host: str = "127.0.0.1", port: int = 0, *,
+    allow_non_loopback: bool = False, max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
+    max_inflight_body_bytes: int | None = None, max_drain_bytes: int | None = None,
+    max_body_read_s: float | None = None,
 ) -> ThreadingHTTPServer:
     if host not in ("127.0.0.1", "localhost", "::1") and not (allow_non_loopback and bool(tokens)):
         raise ValueError("non_loopback_bind_refused")
+    inflight_cap = max_inflight_body_bytes if max_inflight_body_bytes is not None else int(os.environ.get("SOV_AGENT_MAX_INFLIGHT_BODY_BYTES") or DEFAULT_MAX_INFLIGHT_BODY_BYTES)
+    drain_cap = max_drain_bytes if max_drain_bytes is not None else int(os.environ.get("SOV_AGENT_MAX_DRAIN_BYTES") or DEFAULT_MAX_DRAIN_BYTES)
+    read_s = max_body_read_s if max_body_read_s is not None else float(os.environ.get("SOV_AGENT_MAX_BODY_READ_S") or DEFAULT_MAX_BODY_READ_S)
+    if inflight_cap < max_body_bytes or drain_cap < 0 or read_s <= 0:
+        raise ValueError("invalid_body_limit_config")
+    body_gate, body_lock = [0, {}], threading.Lock()
     credentials = tuple((tok.encode("utf-8"), caller) for tok, caller in tokens.items())
 
     class Handler(BaseHTTPRequestHandler):
@@ -117,9 +185,11 @@ def create_server(
             if method == "GET" and path == "/v1/me":
                 return 200, {"ok": True, "caller": caller}
             if method == "GET" and path == "/v1/capacity":
-                return 200, store.capacity_snapshot()
+                snap = store.capacity_snapshot()
+                snap.get("limits", {}).update(max_body_bytes=max_body_bytes, max_inflight_body_bytes=inflight_cap, max_body_read_s=read_s)
+                return 200, snap
             if method == "POST" and path == "/v1/calls":
-                return _submit(store, caller, _read_body(self, max_body_bytes))
+                return _submit(store, caller, _read_body(self, max_body_bytes, body_gate, body_lock, inflight_cap, drain_cap, read_s))
             if method == "GET" and path.startswith("/v1/calls/") and path.endswith("/attestation"):
                 cid = path[len("/v1/calls/") : -len("/attestation")]
                 if not cid or "/" in cid:

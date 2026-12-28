@@ -41,7 +41,7 @@ _EPHEMERAL_VENDOR_SUFFIXES = (
 )
 
 
-def _mount_vendor_isolated(host_path: Path, target: Path, wrapped: list[str]) -> None:
+def _mount_vendor_isolated(host_path: Path, target: Path, wrapped: list[str], *, skip_files: frozenset[str] = frozenset()) -> None:
     """Mount host vendor auth files read-only inside a fresh ephemeral dir for writable author calls."""
     if host_path.is_file():
         target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -57,7 +57,7 @@ def _mount_vendor_isolated(host_path: Path, target: Path, wrapped: list[str]) ->
             if d not in _EPHEMERAL_VENDOR_SUBDIRS and not (cur / d).is_symlink()
         ]
         for filename in sorted(filenames):
-            if filename in _EPHEMERAL_VENDOR_FILES or filename.endswith(_EPHEMERAL_VENDOR_SUFFIXES):
+            if filename in _EPHEMERAL_VENDOR_FILES or filename in skip_files or filename.endswith(_EPHEMERAL_VENDOR_SUFFIXES):
                 continue
             src = cur / filename
             if src.is_symlink() or not src.is_file():
@@ -73,7 +73,7 @@ def _coerce_env(source) -> dict[str, str]:
     return {str(k): str(v) for k, v in (source.items() if isinstance(source, dict) else source)}
 
 
-def _sandbox_argv(argv, client, resources, run_cwd, prompt_file, *, writable_cwd: bool = False, lane_env=None, extra_env=None, credential_env=None, ro_bind_paths=(), extra_ro_binds=(), home_ro_binds=()):
+def _sandbox_argv(argv, client, resources, run_cwd, prompt_file, *, writable_cwd: bool = False, lane_env=None, extra_env=None, credential_env=None, ro_bind_paths=(), extra_ro_binds=(), home_ro_binds=(), skip_vendor_files: frozenset[str] = frozenset()):
     if "SOV_AGENT_SANDBOX" in os.environ:
         val = os.environ["SOV_AGENT_SANDBOX"]
         if val.strip().lower() not in ("", "bwrap"):
@@ -162,7 +162,7 @@ def _sandbox_argv(argv, client, resources, run_cwd, prompt_file, *, writable_cwd
             if _cursor.is_symlink():
                 raise PermissionError("symlinked_vendor_login_dir_forbidden: vendor_login_symlink_escapes_home")
         if host_path.exists():
-            _mount_vendor_isolated(host_path, throwaway_home / rel, wrapped)
+            _mount_vendor_isolated(host_path, throwaway_home / rel, wrapped, skip_files=skip_vendor_files)
     for src, dst in extra_ro_binds or ():
         wrapped.extend(["--ro-bind", str(src), str(dst)])
     for src, rel_dst in home_ro_binds or ():

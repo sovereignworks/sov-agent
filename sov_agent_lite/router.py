@@ -19,8 +19,16 @@ from . import auth_gate, lane_select, mcp_inject, resilience, workspaces
 from .adapters import kill_process_group
 from .lane_select import _NoCapacity
 from .lane_select import validate_selector_dict as _validate_selector_dict
-from .privacy import redact_log_text, redact_with_count, validate_attachments
+from .privacy import (
+    MAX_ATT_BYTES,
+    MAX_ATT_COUNT,
+    MAX_BODY_BYTES,
+    redact_log_text,
+    redact_with_count,
+    validate_attachments,
+)
 from .vendor_adapters import (
+    CLIENT_CAPABILITIES,
     CLIENT_FAMILY,
     canonical_family,
     execute_vendor_lane,
@@ -30,23 +38,21 @@ VALID_REVIEW_TIERS = frozenset({"top", "standard", "smoke_only"})
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?$")
 _BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
 _STORY_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-_SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS runs (
-    id TEXT PRIMARY KEY, caller TEXT NOT NULL, idempotency_key TEXT, request_hash TEXT NOT NULL,
-    lane_key TEXT NOT NULL, family TEXT, review_tier TEXT, state TEXT NOT NULL, attempt_id TEXT NOT NULL,
-    lease_until REAL NOT NULL, child_pid INTEGER, child_pgid INTEGER, child_start_ticks TEXT,
-    cost_micros INTEGER NOT NULL DEFAULT 0, cost_reserved_micros INTEGER NOT NULL DEFAULT 0,
-    cost_actual_micros INTEGER NOT NULL DEFAULT 0, answer TEXT NOT NULL DEFAULT '',
-    error TEXT NOT NULL DEFAULT '', session_id TEXT, failure_kind TEXT,
-    privacy_tier TEXT NOT NULL DEFAULT 'standard', created_at REAL NOT NULL, updated_at REAL NOT NULL,
-    target_repo TEXT, target_branch TEXT, story_id TEXT, finished_at REAL, UNIQUE(caller, idempotency_key)
-);
-CREATE INDEX IF NOT EXISTS idx_runs_lane_state ON runs (lane_key, state);
-CREATE TABLE IF NOT EXISTS run_workspace_artifacts (
-    run_id TEXT PRIMARY KEY, base_sha TEXT, changed_files_json TEXT NOT NULL DEFAULT '[]',
-    patch TEXT NOT NULL DEFAULT '', patch_sha256 TEXT
-);
-"""
+_SCHEMA_SQL = (
+    "CREATE TABLE IF NOT EXISTS runs ("
+    "id TEXT PRIMARY KEY, caller TEXT NOT NULL, idempotency_key TEXT, request_hash TEXT NOT NULL, "
+    "lane_key TEXT NOT NULL, family TEXT, review_tier TEXT, state TEXT NOT NULL, attempt_id TEXT NOT NULL, "
+    "lease_until REAL NOT NULL, child_pid INTEGER, child_pgid INTEGER, child_start_ticks TEXT, "
+    "cost_micros INTEGER NOT NULL DEFAULT 0, cost_reserved_micros INTEGER NOT NULL DEFAULT 0, "
+    "cost_actual_micros INTEGER NOT NULL DEFAULT 0, answer TEXT NOT NULL DEFAULT '', "
+    "error TEXT NOT NULL DEFAULT '', session_id TEXT, failure_kind TEXT, "
+    "privacy_tier TEXT NOT NULL DEFAULT 'standard', created_at REAL NOT NULL, updated_at REAL NOT NULL, "
+    "target_repo TEXT, target_branch TEXT, story_id TEXT, finished_at REAL, UNIQUE(caller, idempotency_key));"
+    "CREATE INDEX IF NOT EXISTS idx_runs_lane_state ON runs (lane_key, state);"
+    "CREATE TABLE IF NOT EXISTS run_workspace_artifacts ("
+    "run_id TEXT PRIMARY KEY, base_sha TEXT, changed_files_json TEXT NOT NULL DEFAULT '[]', "
+    "patch TEXT NOT NULL DEFAULT '', patch_sha256 TEXT);"
+)
 
 
 @dataclass(frozen=True)
@@ -172,18 +178,12 @@ class RouterStore:
             if "patch_sha256" not in cols:
                 self._conn.execute("ALTER TABLE run_workspace_artifacts ADD COLUMN patch_sha256 TEXT")
             run_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(runs)")}
-            for col, ddl in (
-                ("input_tokens", "INTEGER NOT NULL DEFAULT 0"),
-                ("output_tokens", "INTEGER NOT NULL DEFAULT 0"),
-                ("cache_read_tokens", "INTEGER NOT NULL DEFAULT 0"),
-                ("cache_creation_tokens", "INTEGER NOT NULL DEFAULT 0"),
-                ("tool_calls", "INTEGER NOT NULL DEFAULT 0"),
-                ("tool_errors", "INTEGER NOT NULL DEFAULT 0"),
-                ("trace_path", "TEXT"),
-                ("resolved_alias", "TEXT"),
-            ):
+            for col in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens", "tool_calls", "tool_errors"):
                 if col not in run_cols:
-                    self._conn.execute(f"ALTER TABLE runs ADD COLUMN {col} {ddl}")
+                    self._conn.execute(f"ALTER TABLE runs ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0")
+            for col in ("trace_path", "resolved_alias"):
+                if col not in run_cols:
+                    self._conn.execute(f"ALTER TABLE runs ADD COLUMN {col} TEXT")
             resilience.ensure_resilience_tables(self._conn)
             self._last_sweep_at = 0.0
 
@@ -217,22 +217,17 @@ class RouterStore:
     def _selector_matches_lane_fields(lane: LaneSpec, sel: dict[str, str]) -> bool:
         return lane_select.selector_matches_lane_fields(lane, sel)
 
-    def _choose_lane(self, candidates: tuple[dict[str, str], ...], exclude_family: str | None, *, caller: str, writable_workspace: bool, po_call: bool = False, has_attachments: bool = False, prompt_chars: int = 0, queue_ticket: object | None = None) -> LaneSpec:
+    def _choose_lane(self, candidates: tuple[dict[str, str], ...], exclude_family: str | None, *, caller: str, writable_workspace: bool, po_call: bool = False, has_attachments: bool = False, att_mimes: tuple[str, ...] = (), prompt_chars: int = 0, queue_ticket: object | None = None) -> LaneSpec:
         return lane_select.choose_lane(
             self, candidates, exclude_family, caller=caller, writable_workspace=writable_workspace,
-            po_call=po_call, has_attachments=has_attachments, prompt_chars=prompt_chars, queue_ticket=queue_ticket,
+            po_call=po_call, has_attachments=has_attachments, att_mimes=att_mimes, prompt_chars=prompt_chars, queue_ticket=queue_ticket,
         )
 
     def _row_to_dict(self, row: sqlite3.Row | None) -> dict | None:
         if row is None:
             return None
-        fields = (
-            "id", "caller", "lane_key", "family", "review_tier", "state", "answer", "error", "session_id",
-            "target_repo", "target_branch", "story_id", "created_at", "updated_at", "finished_at",
-            "input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens", "tool_calls", "tool_errors", "trace_path", "resolved_alias",
-        )
-        raw_ans = row["answer"]
-        ans_clean, red_n = (None, 0) if raw_ans is None else redact_with_count(str(raw_ans))
+        fields = ("id", "caller", "lane_key", "family", "review_tier", "state", "answer", "error", "session_id", "target_repo", "target_branch", "story_id", "created_at", "updated_at", "finished_at", "input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens", "tool_calls", "tool_errors", "trace_path", "resolved_alias")
+        ans_clean, red_n = (None, 0) if row["answer"] is None else redact_with_count(str(row["answer"]))
         data = {k: (ans_clean if k == "answer" else row[k]) for k in fields}
         if red_n:
             data["redacted"] = red_n
@@ -249,14 +244,12 @@ class RouterStore:
     def get_run_attestation(self, call_id: str, *, caller: str | None = None) -> dict | None:
         allow_any = caller is None or (isinstance(self.caller_policies.get(caller), dict) and self.caller_policies[caller].get("allow_attestation_read") is True)
         with self.lock:
-            row = self._conn.execute(
-                "SELECT id, caller, state, lane_key, family, review_tier, resolved_alias, target_repo, target_branch, story_id, created_at, finished_at FROM runs WHERE id=?",
-                (call_id,),
-            ).fetchone()
+            row = self._conn.execute("SELECT id, caller, state, lane_key, family, review_tier, resolved_alias, target_repo, target_branch, story_id, created_at, finished_at FROM runs WHERE id=?", (call_id,)).fetchone()
             if row is None or (not allow_any and row["caller"] != caller):
                 return None
             att = dict(row)
-            if (art := self._conn.execute("SELECT base_sha, patch_sha256 FROM run_workspace_artifacts WHERE run_id=?", (call_id,)).fetchone()) is not None:
+            art = self._conn.execute("SELECT base_sha, patch_sha256 FROM run_workspace_artifacts WHERE run_id=?", (call_id,)).fetchone()
+            if art is not None:
                 att.update(workspace_base_sha=art["base_sha"], workspace_patch_sha256=art["patch_sha256"])
             return att
 
@@ -292,6 +285,7 @@ class RouterStore:
                 lane.key: {
                     "client": lane.client, "family": lane.family, "model": lane.model, "review_tier": lane.review_tier,
                     "allowed_roles": list(lane.allowed_roles), "workers": lane.workers, "max_prompt_chars": lane.max_prompt_chars,
+                    "abilities": {**CLIENT_CAPABILITIES.get(lane.client, {}), "max_prompt_chars": lane.max_prompt_chars},
                     "running": int(self._conn.execute("SELECT count(*) AS n FROM runs WHERE lane_key=? AND state IN ('running', 'cancelling')", (lane.key,)).fetchone()["n"]),
                     "calls_today": daily.get(lane.key, 0), "paused_until": backoffs.get(lane.key),
                     **auth_by_client[lane.client],
@@ -301,6 +295,8 @@ class RouterStore:
             return {
                 "ok": True, "lanes": snap, "aliases": {n: [dict(c) for c in ch] for n, ch in self.aliases.items()},
                 "canonical_families": dict(CLIENT_FAMILY),
+                "client_capabilities": {k: dict(v) for k, v in CLIENT_CAPABILITIES.items()},
+                "limits": {"max_body_bytes": MAX_BODY_BYTES, "max_inflight_body_bytes": 2 * MAX_BODY_BYTES, "max_attachments": MAX_ATT_COUNT, "max_attachment_bytes": MAX_ATT_BYTES, "default_max_deadline_s": workspaces.DEFAULT_MAX_DEADLINE_S, "author_max_deadline_s": workspaces.AUTHOR_MAX_DEADLINE_S, "max_wait_s": 60.0, "max_input_tiers": 16},
                 "caller_usage": resilience.caller_usage_snapshot(self.caller_policies, daily_callers),
             }
 
@@ -322,10 +318,7 @@ class RouterStore:
         if type(writable_workspace) is not bool:
             raise ValueError("invalid_writable_workspace")
         policy = self.caller_policies.get(caller)
-        workspace_spec = workspaces.normalize_workspace_spec(
-            workspace_repo=workspace_repo, workspace_ref=workspace_ref,
-            workspace_repos=workspace_repos, workspace_patch=workspace_patch, writable_workspace=writable_workspace,
-        )
+        workspace_spec = workspaces.normalize_workspace_spec(workspace_repo=workspace_repo, workspace_ref=workspace_ref, workspace_repos=workspace_repos, workspace_patch=workspace_patch, writable_workspace=writable_workspace)
         if isinstance(policy, dict) and policy.get("allow_workspace") is False and (writable_workspace or workspace_spec is not None):
             raise PermissionError("workspace_forbidden_for_caller")
         if writable_workspace and not (isinstance(policy, dict) and policy.get("allow_writable_workspace") is True and self.workspace_root is not None):
@@ -350,9 +343,10 @@ class RouterStore:
             pol = policy if isinstance(policy, dict) else None
             if (existing := resilience.enforce_caller_admission(self._conn, caller=caller, policy=pol, idempotency_key=idempotency_key, req_hash=req_hash, now=time.time())) is not None:
                 return 200, self._row_to_dict(existing)  # type: ignore[return-value]
+            att_mimes = tuple(m for m, _ in validated_att)
             lane = auth_gate.wait_for_login_slot(
                 self._slot_cond, self._login_queue,
-                lambda tk: self._choose_lane(resolved_candidates, exclude_family, caller=caller, writable_workspace=writable_workspace, po_call=po_call, has_attachments=bool(validated_att), prompt_chars=len(prompt), queue_ticket=tk),
+                lambda tk: self._choose_lane(resolved_candidates, exclude_family, caller=caller, writable_workspace=writable_workspace, po_call=po_call, has_attachments=bool(validated_att), att_mimes=att_mimes, prompt_chars=len(prompt), queue_ticket=tk),
                 queue_wait_s=queue_wait_s, clock=time.monotonic,
             )
             now = time.time()
@@ -370,10 +364,7 @@ class RouterStore:
                 call_id, attempt_id = uuid.uuid4().hex, uuid.uuid4().hex
                 is_mem = self.db_path == ":memory:" or "mode=memory" in self.db_path or self.db_path.startswith("file::memory:")
                 trace_path = None if is_mem else str(Path(self.db_path).parent / "traces" / f"{call_id}.jsonl")
-                self._conn.execute(
-                    "INSERT INTO runs (id, caller, idempotency_key, request_hash, lane_key, family, review_tier, resolved_alias, state, attempt_id, lease_until, created_at, updated_at, target_repo, target_branch, story_id, trace_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (call_id, caller, idempotency_key, req_hash, lane.key, lane.family, lane.review_tier, resolved_alias, attempt_id, now + timeout_s + 30.0, now, now, target_repo, target_branch, story_id, trace_path),
-                )
+                self._conn.execute("INSERT INTO runs (id, caller, idempotency_key, request_hash, lane_key, family, review_tier, resolved_alias, state, attempt_id, lease_until, created_at, updated_at, target_repo, target_branch, story_id, trace_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?)", (call_id, caller, idempotency_key, req_hash, lane.key, lane.family, lane.review_tier, resolved_alias, attempt_id, now + timeout_s + 30.0, now, now, target_repo, target_branch, story_id, trace_path))
             ev = threading.Event()
             self._events[call_id] = ev
             trace_meta = {"call_id": call_id, "caller": caller, "lane_key": lane.key, "resolved_alias": resolved_alias, "story_id": story_id, "target_repo": target_repo, "writable_workspace": writable_workspace, "attachment_count": len(validated_att)}

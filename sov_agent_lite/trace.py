@@ -52,15 +52,7 @@ def _pos_int(val) -> int:
 class TraceRecorder:
     """Thread-safe incremental JSONL trajectory writer with redaction and strict size caps."""
 
-    def __init__(
-        self,
-        trace_path: str | Path | None,
-        *,
-        call_id: str,
-        client: str,
-        meta: dict,
-        extra_secrets: tuple[str, ...] = (),
-    ) -> None:
+    def __init__(self, trace_path: str | Path | None, *, call_id: str, client: str, meta: dict, extra_secrets: tuple[str, ...] = ()) -> None:
         self.trace_path = Path(trace_path) if trace_path else None
         self.client = str(client or "").strip().lower()
         self.extra = tuple(sorted({s for s in extra_secrets if isinstance(s, str) and len(s) >= 6}, key=len, reverse=True))
@@ -77,16 +69,10 @@ class TraceRecorder:
         self._open_file()
         prompt = str(meta.get("prompt") or "")
         self._emit({
-            "event": "call.start",
-            "call_id": call_id,
-            "caller": meta.get("caller"),
-            "client": self.client,
-            "lane_key": meta.get("lane_key"),
-            "resolved_alias": meta.get("resolved_alias"),
-            "story_id": meta.get("story_id"),
-            "target_repo": meta.get("target_repo"),
-            "writable_workspace": bool(meta.get("writable_workspace")),
-            "prompt_chars": len(prompt),
+            "event": "call.start", "call_id": call_id, "caller": meta.get("caller"), "client": self.client,
+            "lane_key": meta.get("lane_key"), "resolved_alias": meta.get("resolved_alias"),
+            "story_id": meta.get("story_id"), "target_repo": meta.get("target_repo"),
+            "writable_workspace": bool(meta.get("writable_workspace")), "prompt_chars": len(prompt),
             "prompt_sha256": hashlib.sha256(prompt.encode("utf-8", "replace")).hexdigest()[:16],
         })
 
@@ -129,17 +115,9 @@ class TraceRecorder:
 
     def _emit_tool_result(self, *, is_error: bool, output, call_ref=None, exit_code=None, name: str | None = None) -> None:
         self.tool_errors += int(is_error)
-        rec = {
-            "event": "tool.result",
-            "call_ref": call_ref,
-            "is_error": is_error,
-            "output_chars": len(str(output or "")),
-            "snippet": _compact(output, self.extra),
-        }
-        if exit_code is not None:
-            rec["exit_code"] = exit_code
-        if name:
-            rec["name"] = name
+        rec = {"event": "tool.result", "call_ref": call_ref, "is_error": is_error, "output_chars": len(str(output or "")), "snippet": _compact(output, self.extra)}
+        if exit_code is not None: rec["exit_code"] = exit_code
+        if name: rec["name"] = name
         self._emit(rec)
 
     def _usage_tuple(self, usage: dict) -> tuple[int, int, int, int]:
@@ -179,12 +157,7 @@ class TraceRecorder:
             self._emit_tool_result(is_error=bool(blk.get("is_error")), output=blk.get("content"), call_ref=blk.get("tool_use_id"))
 
     def _record_claude_result(self, obj: dict) -> None:
-        self.terminal_result = {
-            "result": obj.get("result") if isinstance(obj.get("result"), str) else "",
-            "is_error": bool(obj.get("is_error")),
-            "subtype": str(obj.get("subtype") or "").strip().lower(),
-            "session_id": obj.get("session_id") if isinstance(obj.get("session_id"), str) else None,
-        }
+        self.terminal_result = {"result": obj.get("result") if isinstance(obj.get("result"), str) else "", "is_error": bool(obj.get("is_error")), "subtype": str(obj.get("subtype") or "").strip().lower(), "session_id": obj.get("session_id") if isinstance(obj.get("session_id"), str) else None}
         if isinstance(obj.get("usage"), dict):
             self._add_usage(obj["usage"])
 
@@ -220,12 +193,7 @@ class TraceRecorder:
     def _record_cursor(self, obj: dict) -> None:
         kind = str(obj.get("type") or "").lower()
         if kind == "result":
-            self.terminal_result = {
-                "result": obj.get("result") if isinstance(obj.get("result"), str) else "",
-                "is_error": bool(obj.get("is_error")),
-                "subtype": str(obj.get("subtype") or "").strip().lower(),
-                "session_id": obj.get("session_id") if isinstance(obj.get("session_id"), str) else None,
-            }
+            self.terminal_result = {"result": obj.get("result") if isinstance(obj.get("result"), str) else "", "is_error": bool(obj.get("is_error")), "subtype": str(obj.get("subtype") or "").strip().lower(), "session_id": obj.get("session_id") if isinstance(obj.get("session_id"), str) else None}
             if isinstance(obj.get("usage"), dict):
                 self._set_usage(obj["usage"])
             return
@@ -308,28 +276,8 @@ class TraceRecorder:
 
     def finish(self, *, state: str, ok: bool, error: str = "") -> dict:
         with self._lock:
-            summary = {
-                "input_tokens": self.input_tokens,
-                "output_tokens": self.output_tokens,
-                "cache_read_tokens": self.cache_read_tokens,
-                "cache_creation_tokens": self.cache_creation_tokens,
-                "tool_calls": self.tool_calls,
-                "tool_errors": self.tool_errors,
-                "trace_path": str(self.trace_path) if self.trace_path else None,
-            }
-            self._emit(
-                {
-                    "event": "call.end",
-                    "state": state,
-                    "ok": ok,
-                    "elapsed_s": round(time.monotonic() - self._t0, 2),
-                    "error": _scrub(error, self.extra)[:400],
-                    "raw_lines": self._raw_lines,
-                    "truncated": self.truncated,
-                    **summary,
-                },
-                force=True,
-            )
+            summary = {"input_tokens": self.input_tokens, "output_tokens": self.output_tokens, "cache_read_tokens": self.cache_read_tokens, "cache_creation_tokens": self.cache_creation_tokens, "tool_calls": self.tool_calls, "tool_errors": self.tool_errors, "trace_path": str(self.trace_path) if self.trace_path else None}
+            self._emit({"event": "call.end", "state": state, "ok": ok, "elapsed_s": round(time.monotonic() - self._t0, 2), "error": _scrub(error, self.extra)[:400], "raw_lines": self._raw_lines, "truncated": self.truncated, **summary}, force=True)
             if self._fh is not None:
                 try:
                     self._fh.close()

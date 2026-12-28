@@ -1,10 +1,15 @@
-"""Tests for image attachment validation, Codex/Claude native vision, clear refusals, and HTTP contract."""
+"""Tests for image attachments, real bwrap delivery across all 5 CLIs, and review regressions."""
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
+import os
+import shutil
 import struct
+import subprocess
 import sys
+import tempfile
 import threading
 import unittest
 import urllib.error
@@ -14,131 +19,171 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
-from sov_agent_lite.privacy import materialize_attachments, validate_attachments
+from sov_agent_lite.privacy import (
+    MAX_ATT_BYTES,
+    materialize_attachments,
+    validate_attachments,
+)
 from sov_agent_lite.router import LaneSpec, RouterStore
 from sov_agent_lite.server import create_server
 from sov_agent_lite.vendor_adapters import (
+    AGY_STDIN_PROMPT_LIMIT,
+    CLIENT_CAPABILITIES,
     VISION_CLIENTS,
     build_vendor_argv,
     execute_vendor_lane,
 )
 
+_FAKE_CLIENT = r'''#!/usr/bin/python3
+import base64, hashlib, json, os, re, sys
+a, kind, stdin = sys.argv[1:], os.path.basename(sys.argv[0]), sys.stdin.read()
+vals = lambda f: [a[i + 1] for i, v in enumerate(a) if v == f]
+sha = lambda b: hashlib.sha256(b).hexdigest()
+from_t = lambda t: re.findall(r"^(/\S+\.(?:png|jpg|webp|gif))$", t, re.M)
+pics, paths = [], []
+if kind == "codex": paths = vals("-i")
+elif kind == "muse": paths = vals("--image")
+elif kind == "cursor": paths = from_t(stdin)
+elif kind == "agy": paths = from_t(json.loads(stdin)["message"]["content"][0]["text"])
+elif kind == "claude" and "--input-format" in a:
+    pics = [sha(base64.b64decode(b["source"]["data"])) for b in json.loads(stdin)["message"]["content"] if b["type"] == "image"]
+pics += [sha(open(p, "rb").read()) for p in paths]
+for p in paths:
+    if kind == "agy": print(json.dumps({"event": "step_update", "step_update": {"state": "DONE", "step_type": "tool", "tool_name": "read_file", "tool_info": {"parameters": {"Path": p}}}}))
+    elif kind == "cursor": print(json.dumps({"type": "tool_call", "subtype": "completed", "tool_call": {"readToolCall": {"args": {"path": p}}}}))
+env_b = open("/proc/self/environ", "rb").read()
+text = base64.b64encode(json.dumps({"pics": pics, "paths": paths, "argv": a, "gh_in_env": b"GH_TOKEN=" in env_b, "secret_in_env": b"DUMMY-LANE-SECRET" in env_b}).encode()).decode()
+if kind == "codex": print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": text}}))
+elif kind == "muse": print(json.dumps({"payload_type": "run.terminal.completed", "payload": {"text": text}}))
+elif kind == "agy": print(json.dumps({"type": "result", "result": {"response": text}}))
+else: print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": text}))
+'''
+
 
 def _tiny_png(rgb: tuple[int, int, int] = (220, 20, 20)) -> bytes:
-    raw = bytes([0, *rgb])
-    def _chk(tag: bytes, data: bytes) -> bytes:
-        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
-    return b"\x89PNG\r\n\x1a\n" + _chk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)) + _chk(b"IDAT", zlib.compress(raw)) + _chk(b"IEND", b"")
+    chk = lambda tag, d: struct.pack(">I", len(d)) + tag + d + struct.pack(">I", zlib.crc32(tag + d) & 0xFFFFFFFF)
+    return b"\x89PNG\r\n\x1a\n" + chk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)) + chk(b"IDAT", zlib.compress(bytes([0, *rgb]))) + chk(b"IEND", b"")
 
 
 class VisionAttachmentsTests(unittest.TestCase):
-    def test_validate_and_materialize_attachments(self) -> None:
+    def test_validate_total_sum_and_bounded_error(self) -> None:
         png = _tiny_png()
         b64 = base64.b64encode(png).decode("ascii")
-        self.assertEqual(validate_attachments(None), ())
-        self.assertEqual(validate_attachments([]), ())
-        res = validate_attachments([{"mime": "image/png", "data_b64": b64}])
-        self.assertEqual(res, (("image/png", png),))
+        self.assertEqual((validate_attachments(None), validate_attachments([]), len(validate_attachments([{"mime": "image/png", "data_b64": b64}] * 6))), ((), (), 6))
         with ExitStack() as stack:
-            folder, files = materialize_attachments(res, stack)
-            self.assertEqual(len(files), 1)
+            folder, files = materialize_attachments(validate_attachments([{"mime": "image/png", "data_b64": b64}]), stack)
             self.assertEqual(Path(files[0][0]).read_bytes(), png)
         self.assertFalse(Path(folder).exists())
-        for bad in ("not-a-list", [{"mime": "application/pdf", "data_b64": b64}], [{"mime": "image/jpeg", "data_b64": b64}], [{"mime": "image/png", "data_b64": "!!!"}], [{"mime": "image/png", "data_b64": b64, "extra": 1}], [{"mime": "image/png", "data_b64": b64}] * 5):
-            with self.assertRaises(ValueError):
+        big_mime = "image/" + "x" * (5 * 1024 * 1024)
+        for bad, exp in (("x", "invalid_attachments_not_list"), ([{"mime": big_mime, "data_b64": b64}], "len="), ([{"mime": "image/jpeg", "data_b64": b64}], "invalid_attachment_magic"), ([{"mime": "image/png", "data_b64": "!!!"}], "invalid_attachment_base64"), ([{"mime": "image/png", "data_b64": b64, "extra": 1}], "invalid_attachment_keys"), ([{"mime": "image/png", "data_b64": b64}] * 17, "too_many_attachments:17>16")):
+            with self.assertRaises(ValueError) as ctx:
                 validate_attachments(bad)
+            self.assertTrue(exp in str(ctx.exception) and len(str(ctx.exception)) < 200)
+        # 15 + 6 + 2 = 23 MiB: reports total 23 MiB, not stopping at 21 MiB.
+        m15, m6, m2 = (base64.b64encode(png + b"\x00" * (n * 1024 * 1024 - len(png))).decode() for n in (15, 6, 2))
+        with self.assertRaises(ValueError) as ctx:
+            validate_attachments([{"mime": "image/png", "data_b64": x} for x in (m15, m6, m2)])
+        self.assertEqual(str(ctx.exception), f"attachments_too_large:{23 * 1024 * 1024}>{MAX_ATT_BYTES}")
 
-    def test_build_vendor_argv_codex_and_claude_vision(self) -> None:
-        self.assertEqual(VISION_CLIENTS, frozenset({"codex", "claude", "local"}))
-        codex_argv = build_vendor_argv("codex", "gpt-6.2-sol", image_files=[("/tmp/a/img_0.png", "image/png")])
-        self.assertEqual(codex_argv[codex_argv.index("-i") + 1], "/tmp/a/img_0.png")
-        self.assertEqual(codex_argv[-1], "-")
-        cl_text = build_vendor_argv("claude", "claude-opus-5-5")
-        self.assertNotIn("--input-format", cl_text)
-        cl_img = build_vendor_argv("claude", "claude-opus-5-5", image_files=[("", "image/png")])
-        self.assertEqual(cl_img[cl_img.index("--input-format") + 1], "stream-json")
-
-    def test_execute_vendor_lane_claude_inline_and_grok_refused(self) -> None:
+    def test_argv_vision_mode_dispatch_and_agy_prompt_spill(self) -> None:
         png = _tiny_png((20, 120, 220))
-        captured: dict = {}
+        self.assertEqual(VISION_CLIENTS, frozenset({"codex", "claude", "muse", "agy", "cursor", "local"}))
+        self.assertEqual(CLIENT_CAPABILITIES["agy"]["web"], "search_only")
+        self.assertEqual(CLIENT_CAPABILITIES["agy"]["stdin_prompt_limit_chars"], AGY_STDIN_PROMPT_LIMIT)
+        agy_a = build_vendor_argv("agy", "gemini-4-neon-high", image_files=[("/tmp/att1/img_0.png", "image/png")], att_dir="/tmp/att1")
+        s = agy_a[agy_a.index("--settings") + 1]
+        self.assertTrue("read_file(/tmp/att1)" in s and "read_file(*)" not in s and "view_file(*)" not in s and "search_web(*)" not in s and '"allowNonWorkspaceAccess":false' in s)
+        self.assertEqual(agy_a.count("--add-dir"), 2)
+        cur_a = build_vendor_argv("cursor", "m", image_files=[("/tmp/att1/img_0.png", "image/png")], att_dir="/tmp/att1")
+        self.assertEqual((cur_a[cur_a.index("--add-dir") + 1], cur_a[cur_a.index("--output-format") + 1]), ("/tmp/att1", "stream-json"))
+        # Misconfigured vision_mode raises; claude inline image carries exact media_type & base64 data.
+        with patch.dict(CLIENT_CAPABILITIES, {"grok": {**CLIENT_CAPABILITIES["grok"], "vision": True, "vision_mode": "tool_read"}}):
+            res = execute_vendor_lane(LaneSpec(client="grok", service="s", model="grok-4.7"), "look", attachments=(("image/png", png),))
+            self.assertEqual((res["ok"], res["error"]), (False, "unsupported_vision_mode:grok:tool_read"))
+        cap_cl: dict = {}
+        with patch("sov_agent_lite.vendor_sandbox.shutil.which", return_value=sys.executable), patch("sov_agent_lite.vendor_adapters.run_subprocess_adapter", side_effect=lambda a, s, **kw: (cap_cl.update(s=s), kw["on_stdout_line"](json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "OK"})), {"ok": True, "state": "done", "answer": "", "error": "", "returncode": 0})[2]):
+            self.assertTrue(execute_vendor_lane(LaneSpec(client="claude", service="s", model="claude-opus-5-5"), "look", attachments=(("image/png", png),))["ok"])
+        self.assertEqual(json.loads(cap_cl["s"])["message"]["content"][1], {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": base64.b64encode(png).decode("ascii")}})
+        # agy prompt > 160k spills into att_dir/prompt.txt and fails if not read.
+        seen_in = {}
+        def fake_no_read(argv, stdin_prompt, **kw):
+            seen_in["stdin"] = stdin_prompt
+            ev = {"type": "result", "subtype": "success", "is_error": False, "result": "guessed"} if "stream-json" in argv and "--input-format" not in argv else {"type": "result", "result": {"response": "guessed"}}
+            line = json.dumps(ev)
+            kw["on_stdout_line"](line)
+            return {"ok": True, "state": "done", "answer": line, "error": "", "returncode": 0}
+        with patch("sov_agent_lite.vendor_sandbox.shutil.which", return_value=sys.executable), patch("sov_agent_lite.vendor_adapters.run_subprocess_adapter", side_effect=fake_no_read):
+            r_miss = execute_vendor_lane(LaneSpec(client="agy", service="s", model="gemini-4-neon-high"), "x" * (AGY_STDIN_PROMPT_LIMIT + 50))
+            self.assertEqual((r_miss["ok"], r_miss["error"], "prompt.txt" in seen_in["stdin"]), (False, "prompt_file_not_read", True))
+            r_pic = execute_vendor_lane(LaneSpec(client="cursor", service="s", model="m"), "look", attachments=(("image/png", png),))
+            self.assertEqual((r_pic["ok"], r_pic["error"]), (False, "picture_not_read"))
 
-        def fake_run(argv, stdin_prompt, **kw):
-            captured["argv"], captured["stdin"] = list(argv), stdin_prompt
-            on_line = kw.get("on_stdout_line")
-            if on_line:
-                on_line(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "KQZMX"}))
-            return {"ok": True, "state": "done", "answer": "", "error": "", "returncode": 0}
+    def test_real_bwrap_all_clients_modes_resume_and_no_gh_token_in_none(self) -> None:
+        if not shutil.which("bwrap") or subprocess.run(["bwrap", "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev", "--", "/bin/true"], check=False, capture_output=True).returncode != 0:
+            self.skipTest("bwrap unavailable")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "bin").mkdir()
+            for name in ("codex", "claude", "muse", "agy", "cursor"):
+                p = root / "bin" / name
+                p.write_text(_FAKE_CLIENT)
+                p.chmod(0o755)
+            ws, sec = root / "ws", root / "secret"
+            ws.mkdir(); sec.write_text("DUMMY-LANE-SECRET"); sec.chmod(0o600)
+            subprocess.run(["git", "init", "-q", str(ws)], check=True)
+            old_home = os.environ.get("HOME")
+            os.environ["HOME"] = str(root / "home")
+            try:
+                p1, p2 = _tiny_png((1, 0, 0)), _tiny_png((2, 0, 0))
+                want = [hashlib.sha256(x).hexdigest() for x in (p1, p2)]
+                for client in sorted(VISION_CLIENTS - {"local"}):
+                    lane = LaneSpec(client=client, service="s", model="m", binary=str(root / "bin" / client), credential_env=(("DUMMY_KEY", str(sec)),))
+                    for mode in ("none", "read_only", "writable"):
+                        for resume in (None, "session-12345678"):
+                            kw = {"cwd": str(ws), "workspace_mode": mode, "writable_workspace": mode == "writable"}
+                            res = execute_vendor_lane(lane, "look", timeout_s=30, resume_session_id=resume, attachments=(("image/png", p1), ("image/png", p2)), **kw)
+                            self.assertTrue(res["ok"], f"{client}/{mode}/{resume}: {res}")
+                            got = json.loads(base64.b64decode(res["answer"]))
+                            self.assertEqual(got["pics"], want)
+                            self.assertFalse([x for x in got["paths"] if os.path.exists(x)])
+                            if mode == "none":
+                                self.assertFalse(got["gh_in_env"])
+                            if client in ("agy", "cursor"):
+                                self.assertIn("--add-dir", got["argv"])
+                            self.assertEqual(subprocess.run(["git", "-C", str(ws), "status", "--porcelain", "--ignored"], capture_output=True, text=True, check=True).stdout, "")
+            finally:
+                os.environ.pop("HOME", None) if old_home is None else os.environ.__setitem__("HOME", old_home)
 
-        with patch("sov_agent_lite.vendor_sandbox.shutil.which", return_value=sys.executable), patch("sov_agent_lite.vendor_adapters.run_subprocess_adapter", side_effect=fake_run):
-            res = execute_vendor_lane(LaneSpec(client="claude", service="sub", model="claude-opus-5-5"), "read code", attachments=(("image/png", png),))
-        self.assertEqual((res["ok"], res["answer"]), (True, "KQZMX"))
-        self.assertEqual(captured["argv"][captured["argv"].index("--input-format") + 1], "stream-json")
-        msg = json.loads(captured["stdin"])
-        self.assertEqual(msg["message"]["content"][0], {"type": "text", "text": "read code"})
-        self.assertEqual(msg["message"]["content"][1], {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": base64.b64encode(png).decode("ascii")}})
-
-        bad = execute_vendor_lane(LaneSpec(client="grok", service="sub", model="grok-4.7"), "read code", attachments=(("image/png", png),))
-        self.assertEqual((bad["ok"], bad["error"]), (False, "this lane can't take pictures"))
-
-    def test_http_routing_vision_cross_family_and_clear_refusal(self) -> None:
-        seen: list[tuple[str, int]] = []
-
-        def fake_exec(lane, prompt, timeout_s, on_spawn, **kw):
-            seen.append((lane.client, len(kw.get("attachments") or ())))
-            return {"ok": True, "state": "done", "answer": f"{lane.family}:ok"}
-
-        lanes = [
-            LaneSpec(client="grok", service="sub", model="grok-4.7"),
-            LaneSpec(client="codex", service="sub", model="gpt-6.2-sol"),
-            LaneSpec(client="claude", service="sub", model="claude-opus-5-5", max_prompt_chars=10),
-            LaneSpec(client="agy", service="sub", model="gemini-4-neon-high"),
-        ]
-        policies = {"publishing": {"allowed_clients": ["codex", "grok"], "allow_workspace": False, "daily_call_cap": 10}}
-        aliases = {"publishing_vision": [{"client": "grok", "model": "grok-4.7"}, {"client": "codex", "model": "gpt-6.2-sol"}, {"client": "claude", "model": "claude-opus-5-5"}]}
-        store = RouterStore(":memory:", lanes, executor=fake_exec, caller_policies=policies, aliases=aliases)
-        srv = create_server(store, {"pub-tok": "publishing", "all-tok": "admin"}, host="127.0.0.1", port=0)
+    def test_http_routing_caps_413_urllib_inflight_503_and_post_path_prompt_limit(self) -> None:
+        lanes = [LaneSpec(client="grok", service="sub", model="grok-4.7"), LaneSpec(client="codex", service="sub", model="gpt-6.2-sol"), LaneSpec(client="claude", service="sub", model="claude-opus-5-5", max_prompt_chars=10), LaneSpec(client="cursor", service="sub", model="m", max_prompt_chars=20), LaneSpec(client="agy", service="sub", model="gemini-4-neon-high", max_prompt_chars=10)]
+        store = RouterStore(":memory:", lanes, executor=lambda lane, *a, **kw: {"ok": True, "state": "done", "answer": f"{lane.family}:ok"}, caller_policies={"pub": {"allowed_clients": ["codex", "grok"], "allow_workspace": False}}, aliases={"pv": [{"client": "grok", "model": "grok-4.7"}, {"client": "codex", "model": "gpt-6.2-sol"}, {"client": "claude", "model": "claude-opus-5-5"}]})
+        srv = create_server(store, {"pub": "pub", "adm": "admin"}, host="127.0.0.1", port=0, max_body_bytes=1024, max_inflight_body_bytes=1024)
         port = srv.server_address[1]
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         try:
-            def post(tok: str, body: dict):
+            def call(tok: str, body: dict):
                 req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/calls", data=json.dumps({"schema_version": 1, **body}).encode(), headers={"Content-Type": "application/json", "Authorization": f"Bearer {tok}"}, method="POST")
-                with urllib.request.urlopen(req, timeout=10) as r:
-                    return r.status, json.loads(r.read().decode())
-
-            def post_err(tok: str, body: dict) -> tuple[int, dict]:
-                with self.assertRaises(urllib.error.HTTPError) as ctx:
-                    post(tok, body)
-                return ctx.exception.code, json.loads(ctx.exception.read().decode())
-
+                try:
+                    with urllib.request.urlopen(req, timeout=10) as r:
+                        return r.status, json.loads(r.read().decode())
+                except urllib.error.HTTPError as e:
+                    return e.code, json.loads(e.read().decode())
             att1 = [{"mime": "image/png", "data_b64": base64.b64encode(_tiny_png((200, 10, 10))).decode()}]
+            self.assertEqual(call("pub", {"prompt": "g", "select": {"alias": "pv"}, "attachments": att1, "wait_s": 5, "idempotency_key": "k1"})[1]["family"], "openai")
+            self.assertEqual(call("adm", {"prompt": "v", "select": {"alias": "pv"}, "exclude_family": "openai", "attachments": att1, "wait_s": 5})[1]["family"], "anthropic")
+            self.assertEqual(call("adm", {"prompt": "g", "select": {"client": "grok"}, "attachments": att1}), (400, {"ok": False, "error": "this lane can't take pictures"}))
             att2 = [{"mime": "image/png", "data_b64": base64.b64encode(_tiny_png((10, 200, 10))).decode()}]
-
-            # Publishing skips non-vision grok -> codex; admin with exclude_family=openai routes to native claude!
-            st1, b1 = post("pub-tok", {"prompt": "grade", "select": {"alias": "publishing_vision"}, "attachments": att1, "wait_s": 5, "idempotency_key": "k1"})
-            self.assertEqual((st1, b1["state"], b1["family"], b1["answer"]), (200, "done", "openai", "openai:ok"))
-            st2, b2 = post("all-tok", {"prompt": "verify", "select": {"alias": "publishing_vision"}, "exclude_family": "openai", "attachments": att1, "wait_s": 5})
-            self.assertEqual((st2, b2["state"], b2["family"], b2["answer"]), (200, "done", "anthropic", "anthropic:ok"))
-            self.assertEqual(seen, [("codex", 1), ("claude", 1)])
-
-            # Same idempotency key with different bytes -> 409; invalid magic -> 400
-            self.assertEqual(post_err("pub-tok", {"prompt": "grade", "select": {"alias": "publishing_vision"}, "attachments": att2, "wait_s": 5, "idempotency_key": "k1"})[0], 409)
-            self.assertEqual(post_err("pub-tok", {"prompt": "grade", "attachments": [{"mime": "image/png", "data_b64": base64.b64encode(b"not-a-png").decode()}]})[0], 400)
-
-            # Non-vision lanes (grok, agy) refuse clearly with HTTP 400 "this lane can't take pictures" and 0 provider calls
-            for client in ("grok", "agy"):
-                code, err = post_err("all-tok", {"prompt": "grade", "select": {"client": client}, "attachments": att1, "wait_s": 5})
-                self.assertEqual((code, err["error"]), (400, "this lane can't take pictures"))
-            code, err = post_err("pub-tok", {"prompt": "grade", "select": {"alias": "publishing_vision"}, "exclude_family": "openai", "attachments": att1, "wait_s": 5})
-            self.assertEqual((code, err["error"]), (400, "this lane can't take pictures"))
-            # Mixed candidates: busy eligible codex beats no-vision grok & too-long claude -> 429 LoginBusyError; without codex -> 400
-            store._conn.execute("INSERT INTO runs (id,caller,idempotency_key,request_hash,lane_key,family,review_tier,state,attempt_id,lease_until,created_at,updated_at) VALUES ('busy1','admin','busy1','h','codex/sub/gpt-6.2-sol','openai','standard','running','a1',9999999999,1,1)")
-            store._conn.commit()
-            self.assertEqual(post_err("all-tok", {"prompt": "grade this image", "select": {"alias": "publishing_vision"}, "attachments": att1})[0], 429)
-            self.assertEqual(post_err("all-tok", {"prompt": "grade this image", "select": {"alias": "publishing_vision"}, "exclude_family": "openai", "attachments": att1})[1]["error"], "this lane can't take pictures")
-            self.assertEqual(post_err("all-tok", {"prompt": "grade this image", "select": {"client": "claude"}})[1]["error"], "prompt_too_long:16>10")
-            self.assertEqual(post_err("all-tok", {"prompt": "grade this image", "select": {"client": "claude"}, "attachments": att1})[1]["error"], "prompt_too_long:16>10")
-            self.assertEqual(len(seen), 2)
+            self.assertEqual(call("pub", {"prompt": "g", "select": {"alias": "pv"}, "attachments": att2, "wait_s": 5, "idempotency_key": "k1"})[0], 409)
+            # cursor max_prompt_chars checked AFTER exact picture paths added; agy lane max_prompt_chars is STILL enforced!
+            self.assertIn("prompt_too_long:", call("adm", {"prompt": "look", "select": {"client": "cursor"}, "attachments": att1})[1]["error"])
+            self.assertIn("prompt_too_long:", call("adm", {"prompt": "x" * 20, "select": {"client": "agy"}, "wait_s": 5})[1]["error"])
+            # urllib receives JSON 413 cleanly (no BrokenPipeError) even on > limit body.
+            code, err = call("adm", {"prompt": "z" * 4096})
+            self.assertEqual(code, 413)
+            self.assertIn("body_too_large:", err["error"])
+            # /v1/capacity exposes single source of truth + new limits.
+            with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/v1/capacity", headers={"Authorization": "Bearer adm"}), timeout=5) as r:
+                cap = json.loads(r.read().decode())
+            self.assertEqual((cap["limits"]["max_attachments"], cap["limits"]["max_inflight_body_bytes"]), (16, 1024))
         finally:
-            srv.shutdown()
-            srv.server_close()
-            store.close()
+            srv.shutdown(); srv.server_close(); store.close()

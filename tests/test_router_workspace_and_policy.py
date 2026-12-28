@@ -61,13 +61,7 @@ class TestRouterWorkspaceAndPolicy(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unknown_vendor_client"):
             LaneSpec("mystery", "svc", "m1", "openai")
 
-        for client, model in (
-            ("codex", "gpt-6.2-sol"),
-            ("claude", "claude-fable-5-2"),
-            ("agy", "gemini-4-neon-high"),
-            ("grok", "grok-4.7"),
-            ("muse", "muse-wonder-1.0"),
-        ):
+        for client, model in (("codex", "gpt-6.2-sol"), ("claude", "claude-fable-5-2"), ("agy", "gemini-4-neon-high"), ("grok", "grok-4.7"), ("muse", "muse-wonder-1.0")):
             ro = build_vendor_argv(client, model, workspace="/tmp/ws", workspace_mode="read_only")
             rw = build_vendor_argv(client, model, workspace="/tmp/ws", workspace_mode="writable")
             if client != "codex":
@@ -153,14 +147,7 @@ class TestRouterWorkspaceAndPolicy(unittest.TestCase):
                 LaneSpec("claude", "anthropic-sub", "claude-opus-5-5", "anthropic", review_tier="top", allowed_roles=("review", "council")),
                 LaneSpec("agy", "google-sub", "gemini-4-neon-high", "google", review_tier="top", allowed_roles=("review", "council")),
             ]
-            store = RouterStore(
-                root / "ledger.sqlite",
-                lanes,
-                executor=fake_executor,
-                workspace_root=ws_root,
-                mirror_root=mirrors,
-                caller_policies={"author": {"allow_writable_workspace": True}, "council": {}},
-            )
+            store = RouterStore(root / "ledger.sqlite", lanes, executor=fake_executor, workspace_root=ws_root, mirror_root=mirrors, caller_policies={"author": {"allow_writable_workspace": True}, "council": {}})
             srv = create_server(store, {"tok-author": "author", "tok-council": "council"})
             threading.Thread(target=srv.serve_forever, daemon=True).start()
             base = f"http://127.0.0.1:{srv.server_port}"
@@ -183,16 +170,7 @@ class TestRouterWorkspaceAndPolicy(unittest.TestCase):
                     self.assertEqual(ctx.exception.code, 503)
 
                 # 2. Fable CAN author when explicitly selected AND private IPs in prompt are NOT blocked!
-                fable_run = post("tok-author", {
-                    "prompt": "connect to 192.168.0.125 and host.ts.net then edit",
-                    "select": {"model": "claude-fable-5-2"},
-                    "writable_workspace": True,
-                    "workspace_repo": "app-one",
-                    "target_repo": "sovereignworks/app-one",
-                    "target_branch": "story/game1",
-                    "story_id": "story-123",
-                    "wait_s": 5.0,
-                })
+                fable_run = post("tok-author", {"prompt": "connect to 192.168.0.125 and host.ts.net then edit", "select": {"model": "claude-fable-5-2"}, "writable_workspace": True, "workspace_repo": "app-one", "target_repo": "sovereignworks/app-one", "target_branch": "story/game1", "story_id": "story-123", "wait_s": 5.0})
                 self.assertEqual(fable_run["state"], "done")
                 self.assertEqual(fable_run["family"], "anthropic")
                 self.assertEqual(fable_run["changed_files"], ["mod.txt"])
@@ -233,11 +211,7 @@ class TestRouterWorkspaceAndPolicy(unittest.TestCase):
     def test_cli_config_rejects_family_mismatch_and_loads_defaults(self):
         with tempfile.TemporaryDirectory() as td:
             cfg = Path(td) / "lanes.json"
-            cfg.write_text(json.dumps({
-                "workspace_root": td,
-                "mirror_root": td,
-                "lanes": [{"client": "claude", "service": "anthropic", "model": "claude-opus-5-5", "family": "anthropic", "review_tier": "top", "max_prompt_chars": 12}],
-            }), encoding="utf-8")
+            cfg.write_text(json.dumps({"workspace_root": td, "mirror_root": td, "lanes": [{"client": "claude", "service": "anthropic", "model": "claude-opus-5-5", "family": "anthropic", "review_tier": "top", "max_prompt_chars": 12}]}), encoding="utf-8")
             lanes, _, _ = _load_config(str(cfg))
             self.assertEqual((lanes[0].allowed_roles, lanes[0].max_prompt_chars), (("review", "council"), 12))
             store = _store(str(Path(td) / "db.sqlite"), str(cfg))
