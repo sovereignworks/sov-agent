@@ -102,3 +102,59 @@ class MemoryGateTests(unittest.TestCase):
         finally:
             release.set()
             store.close()
+
+    def test_queued_login_waiter_requeues_onto_memory_and_rechecks_periodically(self) -> None:
+        avail = [3000]
+        started = threading.Event()
+        release = threading.Event()
+
+        def exec_fn(lane, prompt, timeout_s, on_spawn, **kw):
+            if prompt == "blocker":
+                started.set()
+                release.wait(timeout=5.0)
+            return {"ok": True, "state": "done", "answer": f"ok:{prompt}"}
+
+        lanes = [LaneSpec(client="codex", service="openai-sub", model="gpt-6.3-astra", workers=2)]
+        store = RouterStore(
+            ":memory:", lanes, executor=exec_fn, login_workers={"codex": 1},
+            min_free_mb=2048, startup_reserve_mb=0, startup_reserve_s=0.0, mem_reader=lambda: avail[0],
+        )
+        try:
+            store.submit_call("c", "blocker", select={"client": "codex"}, wait_s=0.0)
+            self.assertTrue(started.wait(timeout=2.0))
+
+            out: list[tuple[int, dict]] = []
+            errs: list[BaseException] = []
+
+            def waiter() -> None:
+                try:
+                    out.append(store.submit_call("c", "queued", select={"client": "codex"}, queue_wait_s=2.5, wait_s=2.5))
+                except auth_gate.LoginBusyError as exc:
+                    errs.append(exc)
+
+            qt = threading.Thread(target=waiter)
+            qt.start()
+            deadline = time.time() + 1.0
+            while store._login_queue.waiting("login:codex") < 1 and time.time() < deadline:
+                time.sleep(0.005)
+            self.assertEqual(store._login_queue.waiting("login:codex"), 1)
+
+            # Drop memory before releasing the login worker so the waiter hits memory pressure on wakeup.
+            avail[0] = 1000
+            release.set()
+            deadline = time.time() + 1.0
+            while store._login_queue.waiting("login:memory") < 1 and time.time() < deadline:
+                time.sleep(0.005)
+            self.assertEqual(store._login_queue.waiting("login:memory"), 1)
+            self.assertEqual(store._login_queue.waiting("login:codex"), 0)
+
+            # Restore memory without notifying _slot_cond; periodic 1.0s memory recheck must admit before 2.5s deadline.
+            time.sleep(0.15)
+            avail[0] = 3000
+            qt.join(timeout=4.0)
+            self.assertFalse(errs, f"unexpected error: {errs}")
+            self.assertEqual(len(out), 1)
+            self.assertEqual((out[0][0], out[0][1]["answer"]), (200, "ok:queued"))
+        finally:
+            release.set()
+            store.close()

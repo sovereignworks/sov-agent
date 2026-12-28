@@ -472,9 +472,16 @@ def wait_for_login_slot(cond, queue: LoginWaitQueue, choose_fn, *, queue_wait_s:
                 last_busy = busy
                 if queue_wait_s <= 0.0:
                     raise
+                new_login = login_scope_key(busy.login)
                 if ticket is None:
-                    wait_login = login_scope_key(busy.login)
+                    wait_login = new_login
                     deadline = clock() + queue_wait_s
+                    ticket = queue.enqueue(wait_login)
+                elif new_login != wait_login:
+                    assert wait_login is not None
+                    queue.remove(wait_login, ticket)
+                    cond.notify_all()
+                    wait_login = new_login
                     ticket = queue.enqueue(wait_login)
                 assert wait_login is not None and deadline is not None
                 remaining = deadline - clock()

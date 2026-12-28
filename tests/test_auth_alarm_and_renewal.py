@@ -349,3 +349,40 @@ class AuthAlarmAndRenewalTests(unittest.TestCase):
             rc3 = alarm.main(["--home", str(self.home), "--state", str(state_path), "--ledger", str(self.home / "none.sqlite"), "--claude-renew-state", str(self.home / "none.json"), "--codex-renew-state", str(self.home / "none-codex.json"), "--lanes", str(self.home / "none.json")])
             self.assertEqual((rc3, len(posted)), (1, 2))
 
+    def test_timer_renewers_fail_closed_on_missing_ledger_and_count_cancelling(self) -> None:
+        import sqlite3
+
+        root = Path(__file__).resolve().parent.parent / "deploy" / "auth"
+        codex_mod = _load_script(root / "sov-codex-oauth-renew", "sov_codex_renew_active_test")
+        claude_mod = _load_script(root / "sov-claude-oauth-renew", "sov_claude_renew_active_test")
+        missing = self.home / "missing.sqlite"
+        self.assertEqual(codex_mod._active_codex_runs(missing), (None, "ledger_missing"))
+        self.assertEqual(claude_mod._active_claude_runs(missing), (None, "ledger_missing"))
+
+        db = self.home / "ledger.sqlite"
+        conn = sqlite3.connect(str(db))
+        conn.execute("CREATE TABLE runs (lane_key TEXT, state TEXT)")
+        conn.executemany(
+            "INSERT INTO runs (lane_key, state) VALUES (?, ?)",
+            [
+                ("codex/gpt-6.3-astra", "cancelling"),
+                ("codex/gpt-6.3-astra", "done"),
+                ("claude/claude-opus-5-5", "cancelling"),
+                ("claude/claude-opus-5-5", "failed"),
+                ("cursor/composer-2.5", "running"),
+            ],
+        )
+        conn.commit()
+        conn.close()
+        self.assertEqual(codex_mod._active_codex_runs(db), (1, ""))
+        self.assertEqual(claude_mod._active_claude_runs(db), (1, ""))
+
+        bad_db = self.home / "corrupt.sqlite"
+        bad_db.write_text("not a sqlite database", encoding="utf-8")
+        c_cnt, c_err = codex_mod._active_codex_runs(bad_db)
+        a_cnt, a_err = claude_mod._active_claude_runs(bad_db)
+        self.assertIsNone(c_cnt)
+        self.assertTrue(c_err)
+        self.assertIsNone(a_cnt)
+        self.assertTrue(a_err)
+

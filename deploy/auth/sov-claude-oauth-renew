@@ -78,13 +78,13 @@ def _read_cred_meta() -> dict:
 
 def _active_claude_runs(ledger_path: Path = LEDGER_FILE) -> tuple[int | None, str]:
     """Return (count, error_detail). None means ledger could not be checked safely."""
-    if not ledger_path.exists():
-        return 0, ""
+    if not ledger_path.is_file():
+        return None, "ledger_missing"
     try:
         conn = sqlite3.connect(f"file:{ledger_path}?mode=ro", uri=True, timeout=2.0)
         try:
             row = conn.execute(
-                "SELECT COUNT(*) FROM runs WHERE lane_key LIKE 'claude/%' AND state = 'running'"
+                "SELECT COUNT(*) FROM runs WHERE lane_key LIKE 'claude/%' AND state IN ('running', 'cancelling')"
             ).fetchone()
             return int(row[0] if row else 0), ""
         finally:
