@@ -26,6 +26,12 @@ class TestAliasAuditAndGrokCapture(unittest.TestCase):
         img_argv = va.build_vendor_argv("grok", "grok-4.7", workspace_mode="none", mcp_enabled=False, image_files=[("/tmp/a.png", "image/png")], att_dir="/tmp/att")
         self.assertEqual(img_argv[img_argv.index("--tools") + 1], "read_file,web_search,web_fetch")
         self.assertEqual(img_argv[img_argv.index("--cwd") + 1], "/tmp/att")
+        mcp_img = va.build_vendor_argv("grok", "grok-4.7", workspace_mode="none", mcp_enabled=True, image_files=[("/tmp/att/a.png", "image/png")], att_dir="/tmp/att")
+        mcp_dis = mcp_img[mcp_img.index("--disallowed-tools") + 1].split(",")
+        self.assertTrue("read_file" not in mcp_dis and "Read" not in mcp_dis and "Bash" in mcp_dis)
+        seen: set[str] = set()
+        va._note_tool_read("grok", json.dumps({"type": "tool_call_update", "status": "completed", "locations": [{"path": "a.png"}]}), ["/tmp/att/a.png"], "/tmp/att", seen)
+        self.assertEqual(seen, {"/tmp/att/a.png"})
         self.assertIn("read_url_content", str(va.CLIENT_CAPABILITIES["agy"]["web_note"]))
         self.assertTrue(va.CLIENT_CAPABILITIES["grok"]["web"] and va.CLIENT_CAPABILITIES["grok"]["vision"])
         ro_dis = (ro := va.build_vendor_argv("grok", "grok-4.7", workspace_mode="read_only", mcp_enabled=False))[ro.index("--disallowed-tools") + 1]

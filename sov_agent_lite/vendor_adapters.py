@@ -140,7 +140,8 @@ def build_vendor_argv(client: str, model: str, *, binary: str = "", resume_sessi
         elif workspace_mode == "read_only":
             perm = ["--permission-mode", "bypassPermissions", "--always-approve", "--disallowed-tools", _GROK_RW_TOOLS]
         elif mcp_enabled:
-            perm = ["--permission-mode", "bypassPermissions", "--always-approve", "--disallowed-tools", f"{_GROK_ALL_LOCAL_TOOLS},Read,Glob,Grep,Edit,Write,NotebookEdit,Bash"]
+            mcp_dis = f"{'list_dir,grep,write,search_replace,run_terminal_cmd,run_terminal_command' if allow_read else _GROK_ALL_LOCAL_TOOLS},{'Glob,Grep,Edit,Write,NotebookEdit,Bash' if allow_read else 'Read,Glob,Grep,Edit,Write,NotebookEdit,Bash'}"
+            perm = ["--permission-mode", "bypassPermissions", "--always-approve", "--disallowed-tools", mcp_dis]
         else:
             tools_arg = f"read_file,{_GROK_RESEARCH_TOOLS}" if allow_read else _GROK_RESEARCH_TOOLS
             dis_tools = f"{'list_dir,grep,write,search_replace,run_terminal_cmd,run_terminal_command' if allow_read else _GROK_ALL_LOCAL_TOOLS},{_GROK_RESEARCH_DENY_EXTRA}"
@@ -447,9 +448,11 @@ def execute_vendor_lane(lane, prompt: str, *, timeout_s: float = 60.0, resume_se
         else:
             stdin_prompt = ""
 
+        note_cwd = att_dir if (client in ("grok", "grok-build") and effective_mode == "none" and not prompt_json and att_dir) else run_cwd
+
         def _on_line(line: str) -> None:
             recorder.record_line(line)
-            _note_tool_read(client, line, required_reads, run_cwd, seen_reads, prompt_path=spilled_prompt_path, prompt_ranges=prompt_ranges, prompt_lines=spilled_lines)
+            _note_tool_read(client, line, required_reads, note_cwd, seen_reads, prompt_path=spilled_prompt_path, prompt_ranges=prompt_ranges, prompt_lines=spilled_lines)
 
         result = run_subprocess_adapter(argv, stdin_prompt, timeout_s=timeout_s, on_spawn=on_spawn, on_stdout_line=_on_line, cwd=run_cwd, extra_env=sub_env, exact_env=True)
     except Exception as exc:  # noqa: BLE001
