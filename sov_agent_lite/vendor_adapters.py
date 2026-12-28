@@ -36,6 +36,8 @@ _CURSOR_LIMIT_MARKERS = ("included limit", "usage limit", "on-demand", "quota ex
 _CURSOR_AUTH_MARKERS = ("not logged in", "please log in", "authentication failed", "authentication required", "invalid token", "token expired", "session expired", "auth expired", "unauthorized", "http 401", "re-authenticate")
 _GROK_RW_TOOLS = "write_file,search_replace,Edit,Write,NotebookEdit"
 _GROK_ALL_LOCAL_TOOLS = "read_file,list_dir,grep_search,write_file,search_replace,run_terminal_cmd,run_terminal_command"
+_GROK_RESEARCH_TOOLS = "web_search,web_fetch,XSearch"
+_GROK_RESEARCH_DENY_EXTRA = "StrReplace,EditNotebook,Delete,Write,GenerateImage,GenerateVideo"
 _ATT_PROMPT_HDR = "\n\nAttached image file(s) (read with your file-reading tool):\n"
 # limit: agy stream-json drops stdin past ~180k chars; above 160k pass prompt as a file in att_dir | says: "agy_prompt_file_spill"
 AGY_STDIN_PROMPT_LIMIT = 160_000
@@ -51,9 +53,10 @@ CLIENT_CAPABILITIES: dict[str, dict[str, object]] = {
     "codex": {**_ATT_CAP, "vision_mode": "cli_flag", "web": True, "session": True},
     "claude": {**_ATT_CAP, "vision_mode": "stream_json", "web": True, "session": True},
     "muse": {**_ATT_CAP, "vision_mode": "cli_flag", "web": True, "session": True},
-    "agy": {**_ATT_CAP, "vision_mode": "tool_read", "web": True, "session": True, "stdin_prompt_limit_chars": AGY_STDIN_PROMPT_LIMIT, "long_prompt_mode": "file", "long_prompt_reason": "agy drops stream-json stdin past ~180k chars; >160k sent via file in att_dir", "sandbox_note": "agy binary reports permission_mode=always-proceed unless overridden; deny:search_web(*)/path-scoped read_file deny not enforced by agy"},
+    "agy": {**_ATT_CAP, "vision_mode": "tool_read", "web": True, "web_note": "search_web works live; read_url_content is not exposed in installed agy toolset", "session": True, "stdin_prompt_limit_chars": AGY_STDIN_PROMPT_LIMIT, "long_prompt_mode": "file", "long_prompt_reason": "agy drops stream-json stdin past ~180k chars; >160k sent via file in att_dir", "sandbox_note": "agy binary reports permission_mode=always-proceed unless overridden; deny:search_web(*)/path-scoped read_file deny not enforced by agy"},
     "cursor": {**_ATT_CAP, "vision_mode": "tool_read", "web": False, "web_note": "no documented flag enables WebSearch/WebFetch alone without file/shell access in ask mode", "session": True},
-    "grok": dict(_NO_ATT_CAP), "grok-build": dict(_NO_ATT_CAP),
+    "grok": {**_NO_ATT_CAP, "web_note": "grok 1.0.104 has web_search, web_fetch, XSearch; read-only allowlist wired, pending live proof after sign-in"},
+    "grok-build": {**_NO_ATT_CAP, "web_note": "grok 1.0.104 has web_search, web_fetch, XSearch; read-only allowlist wired, pending live proof after sign-in"},
     "local": {**_ATT_CAP, "vision_mode": "openai_http", "web": False, "session": False},
 }
 VISION_CLIENTS = frozenset(c for c, cap in CLIENT_CAPABILITIES.items() if cap["vision"])
@@ -137,7 +140,9 @@ def build_vendor_argv(client: str, model: str, *, binary: str = "", resume_sessi
         elif mcp_enabled:
             perm = ["--permission-mode", "bypassPermissions", "--always-approve", "--disallowed-tools", f"{_GROK_ALL_LOCAL_TOOLS},Read,Glob,Grep,Edit,Write,NotebookEdit,Bash"]
         else:
-            perm = ["--permission-mode", "dontAsk", "--disallowed-tools", "list_dir,grep_search,write_file,search_replace,run_terminal_cmd,run_terminal_command" if prompt_json else _GROK_ALL_LOCAL_TOOLS, "--no-memory", "--no-subagents"]
+            tools_arg = f"read_file,{_GROK_RESEARCH_TOOLS}" if prompt_json else _GROK_RESEARCH_TOOLS
+            dis_tools = f"{'list_dir,grep_search,write_file,search_replace,run_terminal_cmd,run_terminal_command' if prompt_json else _GROK_ALL_LOCAL_TOOLS},{_GROK_RESEARCH_DENY_EXTRA}"
+            perm = ["--permission-mode", "dontAsk", "--tools", tools_arg, "--allow", "WebFetch(*)", "--disallowed-tools", dis_tools, "--no-memory", "--no-subagents"]
         p_args = ["--prompt-json", prompt_json] if prompt_json else (["--prompt-file", os.fspath(prompt_file)] if prompt_file else [])
         argv = [bin_name, "--output-format", "streaming-json", *model_args, *ws_args, *perm, *p_args, *(["--resume", resume_session_id] if resume_session_id else [])]
     else:  # claude

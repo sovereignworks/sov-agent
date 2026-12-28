@@ -18,11 +18,13 @@ from sov_agent_lite.vendor_sandbox import _sandbox_argv
 class TestAliasAuditAndGrokCapture(unittest.TestCase):
     def test_grok_workspace_none_locks_local_tools_and_extracts_post_tool_answer(self) -> None:
         argv = va.build_vendor_argv("grok", "grok-4.7", workspace_mode="none", mcp_enabled=False)
-        for flag in ("--permission-mode", "dontAsk", "--disallowed-tools", "--no-memory", "--no-subagents"):
+        for flag in ("--permission-mode", "dontAsk", "--tools", "web_search,web_fetch,XSearch", "--allow", "WebFetch(*)", "--disallowed-tools", "--no-memory", "--no-subagents"):
             self.assertIn(flag, argv)
         dis = argv[argv.index("--disallowed-tools") + 1]
-        for tool in ("read_file", "list_dir", "grep_search", "write_file", "search_replace", "run_terminal_cmd", "run_terminal_command"):
+        for tool in ("read_file", "list_dir", "grep_search", "write_file", "search_replace", "run_terminal_cmd", "run_terminal_command", "StrReplace", "EditNotebook", "Delete", "Write", "GenerateImage", "GenerateVideo"):
             self.assertIn(tool, dis)
+        self.assertIn("read_url_content", str(va.CLIENT_CAPABILITIES["agy"]["web_note"]))
+        self.assertIn("XSearch", str(va.CLIENT_CAPABILITIES["grok"]["web_note"]))
         ro_dis = (ro := va.build_vendor_argv("grok", "grok-4.7", workspace_mode="read_only", mcp_enabled=False))[ro.index("--disallowed-tools") + 1]
         self.assertTrue("write_file" in ro_dis and "search_replace" in ro_dis and "run_terminal_command" not in ro_dis)
         dump = lambda *xs: "\n".join(json.dumps(x) for x in xs)
