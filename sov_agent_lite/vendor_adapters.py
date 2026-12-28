@@ -25,7 +25,7 @@ from .privacy import (
     redact_log_text,
 )
 from .trace import TraceRecorder
-from .vendor_sandbox import _sandbox_argv
+from .vendor_sandbox import _sandbox_argv, note_grok_tool_read
 
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{7,127}$")
 _SESSION_KEYS = ("session_id", "thread_id", "conversation_id", "sessionId", "sessionID", "threadId", "conversationId")
@@ -54,7 +54,7 @@ CLIENT_CAPABILITIES: dict[str, dict[str, object]] = {
     "claude": {**_ATT_CAP, "vision_mode": "stream_json", "web": True, "session": True},
     "muse": {**_ATT_CAP, "vision_mode": "cli_flag", "web": True, "session": True},
     "agy": {**_ATT_CAP, "vision_mode": "tool_read", "web": True, "web_note": "search_web works live; read_url_content is not exposed in installed agy toolset", "session": True, "stdin_prompt_limit_chars": AGY_STDIN_PROMPT_LIMIT, "long_prompt_mode": "file", "long_prompt_reason": "agy drops stream-json stdin past ~180k chars; >160k sent via file in att_dir", "sandbox_note": "agy binary reports permission_mode=always-proceed unless overridden; deny:search_web(*)/path-scoped read_file deny not enforced by agy"},
-    "cursor": {**_ATT_CAP, "vision_mode": "tool_read", "web": False, "web_note": "no documented flag enables WebSearch/WebFetch alone without file/shell access in ask mode", "session": True},
+    "cursor": {**_ATT_CAP, "vision_mode": "tool_read", "web": True, "web_note": "WebSearch works via CURSOR_CONFIG_DIR; WebFetch stays off without --force", "session": True},
     "grok": {**_ATT_CAP, "vision_mode": "tool_read", "web": True, "web_note": "web_search, web_fetch, and X post reading verified live on grok 1.0.104; local writes/shell denied"},
     "grok-build": {**_ATT_CAP, "vision_mode": "tool_read", "web": True, "web_note": "web_search, web_fetch, and X post reading verified live on grok 1.0.104; local writes/shell denied"},
     "local": {**_ATT_CAP, "vision_mode": "openai_http", "web": False, "session": False},
@@ -329,7 +329,7 @@ def _covers_all_lines(ranges: list[tuple[int, int]], total: int) -> bool:
     return cur > total
 
 
-def _note_tool_read(client: str, line: str, wanted: list[str], cwd: str, seen: set[str], *, prompt_path: str | None = None, prompt_ranges: list[tuple[int, int]] | None = None, prompt_lines: int = 0) -> None:
+def _note_tool_read(client: str, line: str, wanted: list[str], cwd: str, seen: set[str], *, prompt_path: str | None = None, prompt_ranges: list[tuple[int, int]] | None = None, prompt_lines: int = 0, pending_reads: dict[str, list[str]] | None = None) -> None:
     if not wanted or not line.lstrip().startswith("{"):
         return
     try:
@@ -346,12 +346,8 @@ def _note_tool_read(client: str, line: str, wanted: list[str], cwd: str, seen: s
     elif client == "cursor" and str(obj.get("type") or "").lower() == "tool_call" and str(obj.get("subtype") or "").lower() == "completed" and not obj.get("is_error") and not obj.get("error"):
         rtc = (obj.get("tool_call") or {}).get("readToolCall") if isinstance(obj.get("tool_call"), dict) else None
         params = rtc["args"] if (isinstance(rtc, dict) and not (isinstance(rtc.get("result"), dict) and rtc["result"].get("error")) and isinstance(rtc.get("args"), dict)) else None
-    elif client in ("grok", "grok-build") and str(obj.get("type") or "").lower() == "tool_call_update" and str(obj.get("status") or "").lower() == "completed":
-        locs = obj.get("locations")
-        for loc in (locs if isinstance(locs, list) else ()):
-            p = str(loc.get("path") or "") if isinstance(loc, dict) else ""
-            if p and (norm_p := os.path.normpath(p if os.path.isabs(p) else os.path.join(cwd, p))) in wanted:
-                seen.add(norm_p)
+    elif client in ("grok", "grok-build"):
+        note_grok_tool_read(obj, wanted, cwd, seen, pending_reads)
         return
     raw = str(params.get("AbsolutePath") or params.get("Path") or params.get("path") or "") if params else ""
     if not raw or not params or (norm := os.path.normpath(raw if os.path.isabs(raw) else os.path.join(cwd, raw))) not in wanted:
@@ -449,10 +445,11 @@ def execute_vendor_lane(lane, prompt: str, *, timeout_s: float = 60.0, resume_se
             stdin_prompt = ""
 
         note_cwd = att_dir if (client in ("grok", "grok-build") and effective_mode == "none" and not prompt_json and att_dir) else run_cwd
+        pending_reads: dict[str, list[str]] = {}
 
         def _on_line(line: str) -> None:
             recorder.record_line(line)
-            _note_tool_read(client, line, required_reads, note_cwd, seen_reads, prompt_path=spilled_prompt_path, prompt_ranges=prompt_ranges, prompt_lines=spilled_lines)
+            _note_tool_read(client, line, required_reads, note_cwd, seen_reads, prompt_path=spilled_prompt_path, prompt_ranges=prompt_ranges, prompt_lines=spilled_lines, pending_reads=pending_reads)
 
         result = run_subprocess_adapter(argv, stdin_prompt, timeout_s=timeout_s, on_spawn=on_spawn, on_stdout_line=_on_line, cwd=run_cwd, extra_env=sub_env, exact_env=True)
     except Exception as exc:  # noqa: BLE001

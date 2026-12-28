@@ -56,7 +56,11 @@ pics += [sha(open(p, "rb").read()) for p in paths]
 for p in paths:
     if kind == "agy": print(json.dumps({"event": "step_update", "step_update": {"state": "DONE", "step_type": "tool", "tool_name": "read_file", "tool_info": {"parameters": {"Path": p}}}}))
     elif kind == "cursor": print(json.dumps({"type": "tool_call", "subtype": "completed", "tool_call": {"readToolCall": {"args": {"path": p}}}}))
-    elif kind in ("grok", "grok-build"): print(json.dumps({"type": "tool_call_update", "status": "completed", "locations": [{"path": p}]}))
+    elif kind in ("grok", "grok-build"):
+        tid = f"tc-{paths.index(p)}"
+        print(json.dumps({"type": "tool_call", "toolCallId": tid, "toolName": "read_file", "rawInput": {"target_file": p}}))
+        print(json.dumps({"type": "tool_call_update", "toolCallId": tid, "status": None, "locations": [{"path": p}]}))
+        print(json.dumps({"type": "tool_call_update", "toolCallId": tid, "status": "completed"}))
 env_b = open("/proc/self/environ", "rb").read()
 text = base64.b64encode(json.dumps({"pics": pics, "paths": paths, "argv": a, "gh_in_env": b"GH_TOKEN=" in env_b, "secret_in_env": b"DUMMY-LANE-SECRET" in env_b}).encode()).decode()
 if kind == "codex": print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": text}}))
