@@ -133,8 +133,9 @@ def choose_lane(
             eff_margin = max(store.auth_refresh_margin_s, timeout_s + float(os.environ.get("SOV_CLAUDE_RENEW_WINDOW_S", "300"))) if lane.client == "claude" else store.auth_refresh_margin_s
             ok_auth, auth_err = auth_gate.check_login_admission(lane.client, conn=store._conn, host_home=store.auth_check_home, lock_dir=store.renew_lock_dir, refresh_margin_s=eff_margin, backoffs=backoffs, clear_hold_fn=resilience.clear_auth_hold_if_renewed)
             if not ok_auth:
-                busy_info = (busy_info or (login_key, 0, lane.workers)) if (lane.client == "claude" and auth_err in ("login_renew_in_progress", "claude_access_expired")) else busy_info
-                auth_blocked_reason = auth_blocked_reason or (None if (lane.client == "claude" and auth_err in ("login_renew_in_progress", "claude_access_expired")) else auth_err)
+                is_wait = lane.client == "claude" and auth_err in ("login_renewal_in_progress", "claude_access_expired")
+                busy_info = (busy_info or (login_key, 0, lane.workers)) if is_wait else busy_info
+                auth_blocked_reason = auth_blocked_reason or (None if is_wait else auth_err)
                 continue
             if lane.key in backoffs or login_key in backoffs:
                 continue

@@ -343,26 +343,27 @@ class RouterStore:
             pol = policy if isinstance(policy, dict) else None
             if (existing := resilience.enforce_caller_admission(self._conn, caller=caller, policy=pol, idempotency_key=idempotency_key, req_hash=req_hash, now=time.time())) is not None:
                 return 200, self._row_to_dict(existing)  # type: ignore[return-value]
-            att_mimes = tuple(m for m, _ in validated_att)
-            lane = auth_gate.wait_for_login_slot(
-                self._slot_cond, self._login_queue,
-                lambda tk: self._choose_lane(resolved_candidates, exclude_family, caller=caller, writable_workspace=writable_workspace, po_call=po_call, has_attachments=bool(validated_att), att_mimes=att_mimes, prompt_chars=len(prompt), queue_ticket=tk, timeout_s=timeout_s),
-                queue_wait_s=queue_wait_s, clock=time.monotonic,
-            )
-            now = time.time()
-            if (existing := resilience.enforce_caller_admission(self._conn, caller=caller, policy=pol, idempotency_key=idempotency_key, req_hash=req_hash, now=now)) is not None:
-                return 200, self._row_to_dict(existing)  # type: ignore[return-value]
-            with auth_gate.hold_login_admission_shared(lane.client, self.renew_lock_dir) as acquired:
-                if not acquired:
-                    raise _NoCapacity("auth_unavailable:login_renewal_in_progress")
-                eff_margin = max(self.auth_refresh_margin_s, timeout_s + float(lane_select.os.environ.get("SOV_CLAUDE_RENEW_WINDOW_S", "300"))) if lane.client == "claude" else self.auth_refresh_margin_s
-                ok_auth, auth_err = auth_gate.check_login_admission(lane.client, conn=self._conn, host_home=self.auth_check_home, lock_dir=None, refresh_margin_s=eff_margin, clear_hold_fn=resilience.clear_auth_hold_if_renewed)
-                if not ok_auth:
-                    raise _NoCapacity(f"auth_unavailable:{auth_err}")
-                call_id, attempt_id = uuid.uuid4().hex, uuid.uuid4().hex
-                is_mem = self.db_path == ":memory:" or "mode=memory" in self.db_path or self.db_path.startswith("file::memory:")
-                trace_path = None if is_mem else str(Path(self.db_path).parent / "traces" / f"{call_id}.jsonl")
-                self._conn.execute("INSERT INTO runs (id, caller, idempotency_key, request_hash, lane_key, family, review_tier, resolved_alias, state, attempt_id, lease_until, created_at, updated_at, target_repo, target_branch, story_id, trace_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?)", (call_id, caller, idempotency_key, req_hash, lane.key, lane.family, lane.review_tier, resolved_alias, attempt_id, now + timeout_s + 30.0, now, now, target_repo, target_branch, story_id, trace_path))
+            att_mimes, q_end = tuple(m for m, _ in validated_att), time.monotonic() + queue_wait_s
+            while True:
+                lane = auth_gate.wait_for_login_slot(self._slot_cond, self._login_queue, lambda tk: self._choose_lane(resolved_candidates, exclude_family, caller=caller, writable_workspace=writable_workspace, po_call=po_call, has_attachments=bool(validated_att), att_mimes=att_mimes, prompt_chars=len(prompt), queue_ticket=tk, timeout_s=timeout_s), queue_wait_s=max(0.0, q_end - time.monotonic()), clock=time.monotonic)
+                now = time.time()
+                if (existing := resilience.enforce_caller_admission(self._conn, caller=caller, policy=pol, idempotency_key=idempotency_key, req_hash=req_hash, now=now)) is not None:
+                    return 200, self._row_to_dict(existing)  # type: ignore[return-value]
+                with auth_gate.hold_login_admission_shared(lane.client, self.renew_lock_dir) as acquired:
+                    eff_margin = max(self.auth_refresh_margin_s, timeout_s + float(lane_select.os.environ.get("SOV_CLAUDE_RENEW_WINDOW_S", "300"))) if lane.client == "claude" else self.auth_refresh_margin_s
+                    ok_auth, auth_err = (auth_gate.check_login_admission(lane.client, conn=self._conn, host_home=self.auth_check_home, lock_dir=None, refresh_margin_s=eff_margin, clear_hold_fn=resilience.clear_auth_hold_if_renewed) if acquired else (False, "login_renewal_in_progress"))
+                    if ok_auth:
+                        call_id, attempt_id = uuid.uuid4().hex, uuid.uuid4().hex
+                        is_mem = self.db_path == ":memory:" or "mode=memory" in self.db_path or self.db_path.startswith("file::memory:")
+                        trace_path = None if is_mem else str(Path(self.db_path).parent / "traces" / f"{call_id}.jsonl")
+                        self._conn.execute("INSERT INTO runs (id, caller, idempotency_key, request_hash, lane_key, family, review_tier, resolved_alias, state, attempt_id, lease_until, created_at, updated_at, target_repo, target_branch, story_id, trace_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?)", (call_id, caller, idempotency_key, req_hash, lane.key, lane.family, lane.review_tier, resolved_alias, attempt_id, now + timeout_s + 30.0, now, now, target_repo, target_branch, story_id, trace_path))
+                        break
+                if lane.client == "claude" and auth_err in ("login_renewal_in_progress", "claude_access_expired"):
+                    if (rem_q := q_end - time.monotonic()) > 0:
+                        self._slot_cond.wait(timeout=min(0.25, rem_q))
+                        continue
+                    raise auth_gate.LoginBusyError(auth_gate.login_scope_key(lane.client), 0, lane.workers, 0)
+                raise _NoCapacity(f"auth_unavailable:{auth_err}")
             ev = threading.Event()
             self._events[call_id] = ev
             trace_meta = {"call_id": call_id, "caller": caller, "lane_key": lane.key, "resolved_alias": resolved_alias, "story_id": story_id, "target_repo": target_repo, "writable_workspace": writable_workspace, "attachment_count": len(validated_att)}
