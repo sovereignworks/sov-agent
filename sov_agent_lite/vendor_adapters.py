@@ -35,7 +35,9 @@ PINNED_CURSOR_BINARY = "/opt/cursor-agent/versions/2026.12.15-99da7c2/cursor-age
 _CURSOR_LIMIT_MARKERS = ("included limit", "usage limit", "on-demand", "quota exceeded", "billing", "upgrade your plan")
 _CURSOR_AUTH_MARKERS = ("not logged in", "please log in", "authentication failed", "authentication required", "invalid token", "token expired", "session expired", "auth expired", "unauthorized", "http 401", "re-authenticate")
 _GROK_RW_TOOLS = "write_file,search_replace,Edit,Write,NotebookEdit"
-_GROK_ALL_LOCAL_TOOLS = "read_file,list_dir,grep_search,write_file,search_replace,run_terminal_cmd,run_terminal_command"
+_GROK_ALL_LOCAL_TOOLS = "read_file,list_dir,grep,write,search_replace,run_terminal_cmd,run_terminal_command"
+_GROK_RESEARCH_TOOLS = "web_search,web_fetch"
+_GROK_RESEARCH_DENY_EXTRA = "StrReplace,EditNotebook,Delete,GenerateImage"
 _ATT_PROMPT_HDR = "\n\nAttached image file(s) (read with your file-reading tool):\n"
 # limit: agy stream-json drops stdin past ~180k chars; above 160k pass prompt as a file in att_dir | says: "agy_prompt_file_spill"
 AGY_STDIN_PROMPT_LIMIT = 160_000
@@ -51,9 +53,10 @@ CLIENT_CAPABILITIES: dict[str, dict[str, object]] = {
     "codex": {**_ATT_CAP, "vision_mode": "cli_flag", "web": True, "session": True},
     "claude": {**_ATT_CAP, "vision_mode": "stream_json", "web": True, "session": True},
     "muse": {**_ATT_CAP, "vision_mode": "cli_flag", "web": True, "session": True},
-    "agy": {**_ATT_CAP, "vision_mode": "tool_read", "web": True, "session": True, "stdin_prompt_limit_chars": AGY_STDIN_PROMPT_LIMIT, "long_prompt_mode": "file", "long_prompt_reason": "agy drops stream-json stdin past ~180k chars; >160k sent via file in att_dir", "sandbox_note": "agy binary reports permission_mode=always-proceed unless overridden; deny:search_web(*)/path-scoped read_file deny not enforced by agy"},
+    "agy": {**_ATT_CAP, "vision_mode": "tool_read", "web": True, "web_note": "search_web works live; read_url_content is not exposed in installed agy toolset", "session": True, "stdin_prompt_limit_chars": AGY_STDIN_PROMPT_LIMIT, "long_prompt_mode": "file", "long_prompt_reason": "agy drops stream-json stdin past ~180k chars; >160k sent via file in att_dir", "sandbox_note": "agy binary reports permission_mode=always-proceed unless overridden; deny:search_web(*)/path-scoped read_file deny not enforced by agy"},
     "cursor": {**_ATT_CAP, "vision_mode": "tool_read", "web": False, "web_note": "no documented flag enables WebSearch/WebFetch alone without file/shell access in ask mode", "session": True},
-    "grok": dict(_NO_ATT_CAP), "grok-build": dict(_NO_ATT_CAP),
+    "grok": {**_ATT_CAP, "vision_mode": "tool_read", "web": True, "web_note": "web_search, web_fetch, and X post reading verified live on grok 1.0.104; local writes/shell denied"},
+    "grok-build": {**_ATT_CAP, "vision_mode": "tool_read", "web": True, "web_note": "web_search, web_fetch, and X post reading verified live on grok 1.0.104; local writes/shell denied"},
     "local": {**_ATT_CAP, "vision_mode": "openai_http", "web": False, "session": False},
 }
 VISION_CLIENTS = frozenset(c for c, cap in CLIENT_CAPABILITIES.items() if cap["vision"])
@@ -129,15 +132,20 @@ def build_vendor_argv(client: str, model: str, *, binary: str = "", resume_sessi
         mode_tail = ["--force"] if workspace_mode == "writable" else ["--mode", "plan" if workspace_mode == "read_only" else "ask"]
         argv = [bin_name, "-p", "--output-format", "stream-json" if image_files else "json", "--trust", "--sandbox", "enabled", *model_args, *ws_args, *mode_tail, *(["--resume", resume_session_id] if resume_session_id else [])]
     elif name in ("grok", "grok-build"):
-        ws_args = ["--cwd", os.fspath(workspace)] if workspace and (workspace_mode != "none" or prompt_json) else []
+        allow_read = bool(prompt_json or image_files)
+        ws_dir = os.fspath(workspace) if (workspace and (workspace_mode != "none" or prompt_json)) else (os.fspath(att_dir) if att_dir else "")
+        ws_args = ["--cwd", ws_dir] if ws_dir else []
         if workspace_mode == "writable":
             perm = ["--permission-mode", "bypassPermissions", "--always-approve"]
         elif workspace_mode == "read_only":
             perm = ["--permission-mode", "bypassPermissions", "--always-approve", "--disallowed-tools", _GROK_RW_TOOLS]
         elif mcp_enabled:
-            perm = ["--permission-mode", "bypassPermissions", "--always-approve", "--disallowed-tools", f"{_GROK_ALL_LOCAL_TOOLS},Read,Glob,Grep,Edit,Write,NotebookEdit,Bash"]
+            mcp_dis = f"{'list_dir,grep,write,search_replace,run_terminal_cmd,run_terminal_command' if allow_read else _GROK_ALL_LOCAL_TOOLS},{'Glob,Grep,Edit,Write,NotebookEdit,Bash' if allow_read else 'Read,Glob,Grep,Edit,Write,NotebookEdit,Bash'}"
+            perm = ["--permission-mode", "bypassPermissions", "--always-approve", "--disallowed-tools", mcp_dis]
         else:
-            perm = ["--permission-mode", "dontAsk", "--disallowed-tools", "list_dir,grep_search,write_file,search_replace,run_terminal_cmd,run_terminal_command" if prompt_json else _GROK_ALL_LOCAL_TOOLS, "--no-memory", "--no-subagents"]
+            tools_arg = f"read_file,{_GROK_RESEARCH_TOOLS}" if allow_read else _GROK_RESEARCH_TOOLS
+            dis_tools = f"{'list_dir,grep,write,search_replace,run_terminal_cmd,run_terminal_command' if allow_read else _GROK_ALL_LOCAL_TOOLS},{_GROK_RESEARCH_DENY_EXTRA}"
+            perm = ["--permission-mode", "dontAsk", "--tools", tools_arg, "--allow", "WebFetch(*)", "--disallowed-tools", dis_tools, "--no-memory", "--no-subagents"]
         p_args = ["--prompt-json", prompt_json] if prompt_json else (["--prompt-file", os.fspath(prompt_file)] if prompt_file else [])
         argv = [bin_name, "--output-format", "streaming-json", *model_args, *ws_args, *perm, *p_args, *(["--resume", resume_session_id] if resume_session_id else [])]
     else:  # claude
@@ -338,6 +346,13 @@ def _note_tool_read(client: str, line: str, wanted: list[str], cwd: str, seen: s
     elif client == "cursor" and str(obj.get("type") or "").lower() == "tool_call" and str(obj.get("subtype") or "").lower() == "completed" and not obj.get("is_error") and not obj.get("error"):
         rtc = (obj.get("tool_call") or {}).get("readToolCall") if isinstance(obj.get("tool_call"), dict) else None
         params = rtc["args"] if (isinstance(rtc, dict) and not (isinstance(rtc.get("result"), dict) and rtc["result"].get("error")) and isinstance(rtc.get("args"), dict)) else None
+    elif client in ("grok", "grok-build") and str(obj.get("type") or "").lower() == "tool_call_update" and str(obj.get("status") or "").lower() == "completed":
+        locs = obj.get("locations")
+        for loc in (locs if isinstance(locs, list) else ()):
+            p = str(loc.get("path") or "") if isinstance(loc, dict) else ""
+            if p and (norm_p := os.path.normpath(p if os.path.isabs(p) else os.path.join(cwd, p))) in wanted:
+                seen.add(norm_p)
+        return
     raw = str(params.get("AbsolutePath") or params.get("Path") or params.get("path") or "") if params else ""
     if not raw or not params or (norm := os.path.normpath(raw if os.path.isabs(raw) else os.path.join(cwd, raw))) not in wanted:
         return
@@ -387,7 +402,7 @@ def execute_vendor_lane(lane, prompt: str, *, timeout_s: float = 60.0, resume_se
         if attachments:
             if not cap.get("vision") or vmode == "none":
                 raise ValueError("this lane can't take pictures")
-            if (vmode == "cli_flag" and client in ("codex", "muse")) or (vmode == "tool_read" and client in ("agy", "cursor")):
+            if (vmode == "cli_flag" and client in ("codex", "muse")) or (vmode == "tool_read" and client in ("agy", "cursor", "grok", "grok-build")):
                 att_dir, image_files = materialize_attachments(attachments, resources)
                 argv_images, required_reads = image_files, ([p for p, _ in image_files] if vmode == "tool_read" else [])
             elif vmode == "stream_json" and client == "claude":
@@ -433,9 +448,11 @@ def execute_vendor_lane(lane, prompt: str, *, timeout_s: float = 60.0, resume_se
         else:
             stdin_prompt = ""
 
+        note_cwd = att_dir if (client in ("grok", "grok-build") and effective_mode == "none" and not prompt_json and att_dir) else run_cwd
+
         def _on_line(line: str) -> None:
             recorder.record_line(line)
-            _note_tool_read(client, line, required_reads, run_cwd, seen_reads, prompt_path=spilled_prompt_path, prompt_ranges=prompt_ranges, prompt_lines=spilled_lines)
+            _note_tool_read(client, line, required_reads, note_cwd, seen_reads, prompt_path=spilled_prompt_path, prompt_ranges=prompt_ranges, prompt_lines=spilled_lines)
 
         result = run_subprocess_adapter(argv, stdin_prompt, timeout_s=timeout_s, on_spawn=on_spawn, on_stdout_line=_on_line, cwd=run_cwd, extra_env=sub_env, exact_env=True)
     except Exception as exc:  # noqa: BLE001

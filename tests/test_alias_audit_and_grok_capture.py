@@ -18,11 +18,22 @@ from sov_agent_lite.vendor_sandbox import _sandbox_argv
 class TestAliasAuditAndGrokCapture(unittest.TestCase):
     def test_grok_workspace_none_locks_local_tools_and_extracts_post_tool_answer(self) -> None:
         argv = va.build_vendor_argv("grok", "grok-4.7", workspace_mode="none", mcp_enabled=False)
-        for flag in ("--permission-mode", "dontAsk", "--disallowed-tools", "--no-memory", "--no-subagents"):
+        for flag in ("--permission-mode", "dontAsk", "--tools", "web_search,web_fetch", "--allow", "WebFetch(*)", "--disallowed-tools", "--no-memory", "--no-subagents"):
             self.assertIn(flag, argv)
         dis = argv[argv.index("--disallowed-tools") + 1]
-        for tool in ("read_file", "list_dir", "grep_search", "write_file", "search_replace", "run_terminal_cmd", "run_terminal_command"):
+        for tool in ("read_file", "list_dir", "grep", "write", "search_replace", "run_terminal_cmd", "run_terminal_command", "StrReplace", "EditNotebook", "Delete", "GenerateImage"):
             self.assertIn(tool, dis)
+        img_argv = va.build_vendor_argv("grok", "grok-4.7", workspace_mode="none", mcp_enabled=False, image_files=[("/tmp/a.png", "image/png")], att_dir="/tmp/att")
+        self.assertEqual(img_argv[img_argv.index("--tools") + 1], "read_file,web_search,web_fetch")
+        self.assertEqual(img_argv[img_argv.index("--cwd") + 1], "/tmp/att")
+        mcp_img = va.build_vendor_argv("grok", "grok-4.7", workspace_mode="none", mcp_enabled=True, image_files=[("/tmp/att/a.png", "image/png")], att_dir="/tmp/att")
+        mcp_dis = mcp_img[mcp_img.index("--disallowed-tools") + 1].split(",")
+        self.assertTrue("read_file" not in mcp_dis and "Read" not in mcp_dis and "Bash" in mcp_dis)
+        seen: set[str] = set()
+        va._note_tool_read("grok", json.dumps({"type": "tool_call_update", "status": "completed", "locations": [{"path": "a.png"}]}), ["/tmp/att/a.png"], "/tmp/att", seen)
+        self.assertEqual(seen, {"/tmp/att/a.png"})
+        self.assertIn("read_url_content", str(va.CLIENT_CAPABILITIES["agy"]["web_note"]))
+        self.assertTrue(va.CLIENT_CAPABILITIES["grok"]["web"] and va.CLIENT_CAPABILITIES["grok"]["vision"])
         ro_dis = (ro := va.build_vendor_argv("grok", "grok-4.7", workspace_mode="read_only", mcp_enabled=False))[ro.index("--disallowed-tools") + 1]
         self.assertTrue("write_file" in ro_dis and "search_replace" in ro_dis and "run_terminal_command" not in ro_dis)
         dump = lambda *xs: "\n".join(json.dumps(x) for x in xs)
