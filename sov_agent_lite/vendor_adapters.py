@@ -103,7 +103,7 @@ def build_vendor_argv(client: str, model: str, *, binary: str = "", resume_sessi
         img_args = [x for p, _ in (image_files or ()) for x in ("-i", os.fspath(p))]
         head = ["exec", "resume", "--json", "--skip-git-repo-check"] if resume_session_id else ["exec", "--json", "--color", "never", "--skip-git-repo-check"]
         tail = [resume_session_id, "-"] if resume_session_id else ["-"]
-        argv = [bin_name, *head, *ws_args, *sandbox_args, *effort_args, *mcp_args, *model_args, *img_args, *tail]
+        argv = [bin_name, *head, "--disable", "apps", *ws_args, *sandbox_args, *effort_args, *mcp_args, *model_args, *img_args, *tail]
     elif name == "agy":
         ws_val = os.fspath(workspace) if workspace else "."
         mode_args = ["--mode", "auto", "--dangerously-skip-permissions"] if workspace_mode == "writable" else ["--mode", "plan"]
@@ -480,7 +480,7 @@ def execute_vendor_lane(lane, prompt: str, *, timeout_s: float = 60.0, resume_se
         elif client in ("grok", "grok-build") and recorder is not None and recorder.grok_refused_tools:
             structured_err = "grok_tool_refused:" + ",".join(dict.fromkeys(recorder.grok_refused_tools))
         elif client in _JSON_OUTPUT_CLIENTS and not answer.strip() and result.get("ok"):
-            structured_err = f"{client}_empty_output"
+            structured_err = recorder.agy_empty_detail() if (client == "agy" and recorder is not None) else f"{client}_empty_output"
         else:
             structured_err = ""
         if not structured_err and client == "cursor" and not result.get("ok"):
