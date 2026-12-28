@@ -6,11 +6,13 @@ import hashlib
 import json
 import os
 import shutil
+import socket
 import struct
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -88,11 +90,11 @@ class VisionAttachmentsTests(unittest.TestCase):
     def test_argv_vision_mode_dispatch_and_agy_prompt_spill(self) -> None:
         png = _tiny_png((20, 120, 220))
         self.assertEqual(VISION_CLIENTS, frozenset({"codex", "claude", "muse", "agy", "cursor", "local"}))
-        self.assertEqual(CLIENT_CAPABILITIES["agy"]["web"], "search_only")
+        self.assertIs(CLIENT_CAPABILITIES["agy"]["web"], True)
         self.assertEqual(CLIENT_CAPABILITIES["agy"]["stdin_prompt_limit_chars"], AGY_STDIN_PROMPT_LIMIT)
         agy_a = build_vendor_argv("agy", "gemini-4-neon-high", image_files=[("/tmp/att1/img_0.png", "image/png")], att_dir="/tmp/att1")
         s = agy_a[agy_a.index("--settings") + 1]
-        self.assertTrue("read_file(/tmp/att1)" in s and "read_file(*)" not in s and "view_file(*)" not in s and "search_web(*)" not in s and '"allowNonWorkspaceAccess":false' in s)
+        self.assertTrue("read_file(/tmp/att1)" in s and "read_file(*)" not in s and "view_file(*)" not in s and "search_web(*)" in s and "read_url_content(*)" in s and '"allowNonWorkspaceAccess":false' in s)
         self.assertEqual(agy_a.count("--add-dir"), 2)
         cur_a = build_vendor_argv("cursor", "m", image_files=[("/tmp/att1/img_0.png", "image/png")], att_dir="/tmp/att1")
         self.assertEqual((cur_a[cur_a.index("--add-dir") + 1], cur_a[cur_a.index("--output-format") + 1]), ("/tmp/att1", "stream-json"))
@@ -185,5 +187,48 @@ class VisionAttachmentsTests(unittest.TestCase):
             with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/v1/capacity", headers={"Authorization": "Bearer adm"}), timeout=5) as r:
                 cap = json.loads(r.read().decode())
             self.assertEqual((cap["limits"]["max_attachments"], cap["limits"]["max_inflight_body_bytes"]), (16, 1024))
+            self.assertIs(cap["client_capabilities"]["agy"]["web"], True)
+            # Concurrent upload past max_inflight_body_bytes returns 503 (largest upload NOT exempt).
+            s1 = socket.create_connection(("127.0.0.1", port), timeout=5)
+            s2 = socket.create_connection(("127.0.0.1", port), timeout=5)
+            try:
+                p1 = b'{"prompt":"' + b"a" * 389
+                s1.sendall(b"POST /v1/calls HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer adm\r\nContent-Type: application/json\r\nContent-Length: 1024\r\n\r\n" + p1)
+                time.sleep(0.05)
+                s2.sendall(b"POST /v1/calls HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer adm\r\nContent-Type: application/json\r\nContent-Length: 1024\r\n\r\n" + b'{"prompt":"' + b"b" * 589)
+                time.sleep(0.05)
+                s2.sendall(b"b" * 422 + b'"}')
+                resp2 = s2.recv(4096)
+                self.assertIn(b"503 ", resp2)
+                self.assertIn(b"too_many_bodies_in_flight", resp2)
+            finally:
+                s1.close(); s2.close()
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
+    def test_agy_none_web_with_and_without_picture_and_body_timeout_408(self) -> None:
+        from sov_agent_lite.vendor_adapters import build_vendor_argv
+        for att_dir in (None, "/tmp/sov-att-demo"):
+            argv = build_vendor_argv("agy", "gemini-4-neon-high", workspace_mode="none", att_dir=att_dir)
+            cfg = json.loads(argv[argv.index("--settings") + 1])["permissions"]
+            self.assertIn("search_web(*)", cfg["allow"])
+            self.assertIn("read_url_content(*)", cfg["allow"])
+            if att_dir:
+                self.assertIn(f"read_file({att_dir})", cfg["allow"])
+            self.assertEqual(set(cfg["deny"]), {"write_file(*)", "edit_file(*)", "command(*)"})
+        store = RouterStore(":memory:", [LaneSpec(client="codex", service="sub", model="gpt-6.2-sol")], executor=lambda *a, **kw: {"ok": True, "state": "done", "answer": "ok"})
+        srv = create_server(store, {"adm": "admin"}, host="127.0.0.1", port=0, max_body_bytes=1024, max_inflight_body_bytes=1024, max_body_read_s=0.3)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            s = socket.create_connection(("127.0.0.1", port), timeout=5)
+            try:
+                s.sendall(b"POST /v1/calls HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer adm\r\nContent-Type: application/json\r\nContent-Length: 1024\r\n\r\n{\"prompt\":\"slow\"")
+                time.sleep(0.5)
+                resp = s.recv(4096)
+                self.assertIn(b"408 ", resp)
+                self.assertIn(b"body_read_timeout", resp)
+            finally:
+                s.close()
         finally:
             srv.shutdown(); srv.server_close(); store.close()

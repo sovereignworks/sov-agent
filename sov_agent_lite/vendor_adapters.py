@@ -51,7 +51,7 @@ CLIENT_CAPABILITIES: dict[str, dict[str, object]] = {
     "codex": {**_ATT_CAP, "vision_mode": "cli_flag", "web": True, "session": True},
     "claude": {**_ATT_CAP, "vision_mode": "stream_json", "web": True, "session": True},
     "muse": {**_ATT_CAP, "vision_mode": "cli_flag", "web": True, "session": True},
-    "agy": {**_ATT_CAP, "vision_mode": "tool_read", "web": "search_only", "session": True, "stdin_prompt_limit_chars": AGY_STDIN_PROMPT_LIMIT, "long_prompt_mode": "file", "long_prompt_reason": "agy drops stream-json stdin past ~180k chars; >160k sent via file in att_dir", "sandbox_note": "agy binary reports permission_mode=always-proceed unless overridden; deny:search_web(*)/path-scoped read_file deny not enforced by agy"},
+    "agy": {**_ATT_CAP, "vision_mode": "tool_read", "web": True, "session": True, "stdin_prompt_limit_chars": AGY_STDIN_PROMPT_LIMIT, "long_prompt_mode": "file", "long_prompt_reason": "agy drops stream-json stdin past ~180k chars; >160k sent via file in att_dir", "sandbox_note": "agy binary reports permission_mode=always-proceed unless overridden; deny:search_web(*)/path-scoped read_file deny not enforced by agy"},
     "cursor": {**_ATT_CAP, "vision_mode": "tool_read", "web": False, "web_note": "no documented flag enables WebSearch/WebFetch alone without file/shell access in ask mode", "session": True},
     "grok": dict(_NO_ATT_CAP), "grok-build": dict(_NO_ATT_CAP),
     "local": {**_ATT_CAP, "vision_mode": "openai_http", "web": False, "session": False},
@@ -113,7 +113,7 @@ def build_vendor_argv(client: str, model: str, *, binary: str = "", resume_sessi
         if resume_session_id:
             argv.extend(["--conversation", resume_session_id])
         if workspace_mode == "none":
-            allow_rules = ([f"read_file({os.fspath(att_dir)})"] if att_dir else ["search_web(*)"]) + (["mcp(sov-agile/*)"] if mcp_enabled else [])
+            allow_rules = ([f"read_file({os.fspath(att_dir)})"] if att_dir else []) + ["search_web(*)", "read_url_content(*)"] + (["mcp(sov-agile/*)"] if mcp_enabled else [])
             argv.extend(["--settings", json.dumps({"allowNonWorkspaceAccess": False, "toolPermission": "request-review", "permissions": {"allow": allow_rules, "deny": ["write_file(*)", "edit_file(*)", "command(*)"]}}, separators=(",", ":"))])
         elif workspace_mode == "read_only":
             allow_rules = ["read_file(*)", "list_dir(*)", "grep_search(*)", "find_by_name(*)", "command(*)", "search_web(*)", "read_url_content(*)", *(["mcp(sov-agile/*)"] if mcp_enabled else [])]

@@ -74,15 +74,16 @@ def _read_body(handler: BaseHTTPRequestHandler, limit: int, gate: list, lock: th
             if left <= 0:
                 print(f"[sov-agent] body_read_timeout got={len(buf)} expected={length} limit_s={read_s}", file=sys.stderr, flush=True)
                 raise _HTTPError(408, f"body_read_timeout:{read_s}")
-            handler.connection.settimeout(min(5.0, max(0.05, left)))
+            handler.connection.settimeout(max(0.05, left))
             try:
                 chunk = handler.rfile.read1(min(length - len(buf), 65536)) if hasattr(handler.rfile, "read1") else handler.rfile.read(min(length - len(buf), 65536))
-            except TimeoutError:
-                continue
+            except OSError:
+                print(f"[sov-agent] body_read_timeout got={len(buf)} expected={length} limit_s={read_s}", file=sys.stderr, flush=True)
+                raise _HTTPError(408, f"body_read_timeout:{read_s}") from None
             if not chunk:
                 raise _HTTPError(400, "incomplete_body")
             with lock:
-                if gate[0] > 0 and gate[0] + len(chunk) > inflight_cap and any(v >= reserved for k, v in owners.items() if k != tid):
+                if gate[0] > reserved and gate[0] + len(chunk) > inflight_cap:
                     cur, overflow = gate[0], True
                     gate[0] -= reserved
                     owners.pop(tid, None)
