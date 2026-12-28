@@ -346,6 +346,7 @@ def client_capacity_auth_state(
     auth_holds: dict[str, float],
     now: float,
     refresh_margin_s: float = DEFAULT_EXPIRY_MARGIN_S,
+    claude_expiry_margin_s: float = CLAUDE_EXPIRY_SAFETY_MARGIN_S,
 ) -> dict[str, object]:
     """Return non-secret auth readiness metadata for /v1/capacity once per client."""
     if is_login_renew_locked(client, lock_dir):
@@ -354,7 +355,10 @@ def client_capacity_auth_state(
         return {"auth_ready": False, "auth_reason": "auth_failure_hold"}
     if host_home is None:
         return {"auth_ready": True}
-    ok, reason = check_lane_auth_ready(client, host_home=host_home, now=now, refresh_margin_s=refresh_margin_s)
+    ok, reason = check_lane_auth_ready(
+        client, host_home=host_home, now=now, refresh_margin_s=refresh_margin_s,
+        claude_expiry_margin_s=claude_expiry_margin_s,
+    )
     if ok:
         return {"auth_ready": True}
     out: dict[str, object] = {"auth_ready": False, "auth_reason": reason}
@@ -555,11 +559,13 @@ def build_client_auth_map(
     auth_holds: dict[str, float],
     now: float,
     refresh_margin_s: float = DEFAULT_EXPIRY_MARGIN_S,
+    claude_expiry_margin_s: float = CLAUDE_EXPIRY_SAFETY_MARGIN_S,
 ) -> dict[str, dict[str, object]]:
     """Build per-client non-secret auth readiness map for capacity snapshots."""
     return {
         c: client_capacity_auth_state(
-            c, host_home=host_home, lock_dir=lock_dir, auth_holds=auth_holds, now=now, refresh_margin_s=refresh_margin_s
+            c, host_home=host_home, lock_dir=lock_dir, auth_holds=auth_holds, now=now,
+            refresh_margin_s=refresh_margin_s, claude_expiry_margin_s=claude_expiry_margin_s,
         )
         for c in clients
     }

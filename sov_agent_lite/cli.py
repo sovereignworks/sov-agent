@@ -63,6 +63,9 @@ def _parse_tokens(raw: str) -> dict[str, str]:
 def _store(db: str, config: str | None = None, *, workspace_root: str | None = None, mirror_root: str | None = None) -> RouterStore:
     lanes, aliases, data = _load_config(config)
     auth_home = None if data.get("auth_gate_enabled") is False else Path(os.path.abspath(os.path.expanduser("~")))
+    raw_margin = data.get("claude_expiry_margin_s", auth_gate.CLAUDE_EXPIRY_SAFETY_MARGIN_S)
+    if isinstance(raw_margin, bool) or not isinstance(raw_margin, (int, float)) or not (0.0 <= float(raw_margin) < float("inf")):
+        raise ValueError("invalid_claude_expiry_margin_s")
     return RouterStore(
         db, lanes,
         workspace_root=workspace_root if workspace_root is not None else data.get("workspace_root"),
@@ -70,7 +73,7 @@ def _store(db: str, config: str | None = None, *, workspace_root: str | None = N
         caller_policies=data.get("caller_policies"), agile_mcp=data.get("agile_mcp"),
         ro_binds=data.get("ro_bind_paths") or data.get("ro_binds"), aliases=aliases,
         auth_check_home=auth_home,
-        claude_expiry_margin_s=float(data.get("claude_expiry_margin_s", auth_gate.CLAUDE_EXPIRY_SAFETY_MARGIN_S)),
+        claude_expiry_margin_s=float(raw_margin),
         login_workers=data.get("login_workers"),
         max_total_workers=data.get("max_total_workers"),
         min_free_mb=data.get("min_free_mb"),

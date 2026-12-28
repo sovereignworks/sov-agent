@@ -143,6 +143,8 @@ class RouterStore:
         self.mirror_root = Path(mirror_root) if mirror_root else None
         self.auth_check_home = Path(auth_check_home) if auth_check_home is not None else None
         self.auth_refresh_margin_s = float(auth_refresh_margin_s)
+        if isinstance(claude_expiry_margin_s, bool) or not (0.0 <= float(claude_expiry_margin_s) < float("inf")):
+            raise ValueError("invalid_claude_expiry_margin_s")
         self.claude_expiry_margin_s = float(claude_expiry_margin_s)
         self.login_workers = auth_gate.normalize_login_workers(login_workers)
         self.max_total_workers = auth_gate.normalize_max_total_workers(max_total_workers)
@@ -288,7 +290,8 @@ class RouterStore:
             )
             auth_by_client = auth_gate.build_client_auth_map(
                 {lane.client for lane in self.lanes}, host_home=self.auth_check_home, lock_dir=self.renew_lock_dir,
-                auth_holds=resilience.active_auth_holds(self._conn, now=now), now=now, refresh_margin_s=self.auth_refresh_margin_s,
+                auth_holds=resilience.active_auth_holds(self._conn, now=now), now=now,
+                refresh_margin_s=self.auth_refresh_margin_s, claude_expiry_margin_s=self.claude_expiry_margin_s,
             )
             snap = {
                 lane.key: {

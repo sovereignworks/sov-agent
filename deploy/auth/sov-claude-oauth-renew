@@ -7,12 +7,13 @@ import fcntl
 import json
 import os
 import re
+import socket
 import sqlite3
 import subprocess
 import tempfile
 import time
 import urllib.request
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 CRED_FILE = Path("/home/sovagent/.claude/.credentials.json")
@@ -23,7 +24,11 @@ AGILE_URL = "http://127.0.0.1:18780/mcp"
 AGILE_TOKEN_FILE = Path("/etc/sovworks/agile_token_agent_factory")
 CLAUDE_BIN = "/usr/bin/claude"
 REFRESH_MARGIN_S = 60 * 60
-EARLY_ALARM_REMAINING_S = float(os.environ.get("CLAUDE_EARLY_ALARM_REMAINING_S", "3600"))
+EARLY_ALARM_REMAINING_S = float(os.environ.get("CLAUDE_EARLY_ALARM_REMAINING_S", "0"))
+REACHABILITY_HOST = os.environ.get("CLAUDE_REACHABILITY_HOST", "api.anthropic.com")
+REACHABILITY_PORT = int(os.environ.get("CLAUDE_REACHABILITY_PORT", "443"))
+REACHABILITY_TIMEOUT_S = float(os.environ.get("CLAUDE_REACHABILITY_TIMEOUT_S", "5.0"))
+NETWORK_RETRY_S = int(os.environ.get("CLAUDE_NETWORK_RETRY_S", "120"))
 MIN_RENEWED_REMAINING_S = 60 * 60
 EXPIRY_RETRY_GRACE_S = 15.0
 BACKOFF_STEPS_S = (300, 900, 1800, 3600, 21600)
@@ -31,12 +36,45 @@ ALERT_COOLDOWN_S = 6 * 3600
 REAUTH_ALERT_RECIPIENTS = ("neon", "hq")
 FAILURE_ALERT_RECIPIENTS = ("neon",)
 PROOF_RECIPIENTS = ("hq", "neon")
-REAUTH_HINTS = (
-    "could not be refreshed",
-    "oauth token revoked",
-    "please log in again",
-    "run /login",
-    "not logged in",
+_TRANSIENT_HINTS = (
+    "timeout",
+    "timed out",
+    "etimedout",
+    "econnreset",
+    "econnrefused",
+    "connection refused",
+    "connection reset",
+    "network",
+    "dns",
+    "temporary failure",
+    "temporarily unavailable",
+    "service unavailable",
+    "overloaded",
+    "rate limit",
+    "too many requests",
+    "http 429",
+    "http 500",
+    "http 502",
+    "http 503",
+    "http 504",
+    "http 529",
+    "status 429",
+    "status 500",
+    "status 502",
+    "status 503",
+    "status 504",
+    "status 529",
+    "500 internal",
+    "502 bad gateway",
+    "503 service",
+    "504 gateway",
+)
+_CLEAR_REFUSAL_PATTERNS = (
+    re.compile(r"\binvalid_grant\b", re.IGNORECASE),
+    re.compile(r"\boauth token revoked\b", re.IGNORECASE),
+    re.compile(r"\btoken_revoked\b", re.IGNORECASE),
+    re.compile(r"\brefresh_token_expired\b", re.IGNORECASE),
+    re.compile(r"\brefresh token (?:has )?expired\b", re.IGNORECASE),
 )
 _FORBIDDEN_METERED_ENV = (
     "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BEDROCK_BASE_URL",
@@ -48,7 +86,7 @@ _REDACT_RE = re.compile(r"(?i)(bearer\s+[A-Za-z0-9._~+/=-]+|sk-[A-Za-z0-9_-]{8,}
 def _iso(epoch_s: float | None) -> str | None:
     if epoch_s is None or epoch_s <= 0:
         return None
-    return datetime.fromtimestamp(epoch_s, tz=timezone.utc).isoformat()
+    return datetime.fromtimestamp(epoch_s, tz=UTC).isoformat()
 
 
 def _redact(text: str, limit: int = 400) -> str:
@@ -77,6 +115,47 @@ def _read_cred_meta() -> dict:
     }
 
 
+def _is_clear_vendor_refusal(detail: str) -> bool:
+    """Return True only on an explicit vendor OAuth refusal, never on transient/ambiguous errors."""
+    low = str(detail or "").lower()
+    if any(hint in low for hint in _TRANSIENT_HINTS):
+        return False
+    return any(pat.search(low) for pat in _CLEAR_REFUSAL_PATTERNS)
+
+
+def _check_vendor_reachable(
+    host: str = REACHABILITY_HOST,
+    port: int = REACHABILITY_PORT,
+    timeout_s: float = REACHABILITY_TIMEOUT_S,
+) -> tuple[bool, str]:
+    """Plain TCP reachability check so no renewal attempt is spent on a dead network."""
+    target_host = str(host or "").strip()
+    if not target_host or port <= 0 or timeout_s <= 0:
+        return False, "invalid_reachability_config"
+    try:
+        with socket.create_connection((target_host, int(port)), timeout=float(timeout_s)):
+            return True, "ok"
+    except OSError as exc:
+        return False, f"network_unreachable:{type(exc).__name__}"
+
+
+def _audit_fields(
+    *,
+    now: float,
+    before_exp: float | None,
+    after_exp: float | None,
+    result: str,
+    actor: str = "sovworks-claude-oauth-renew",
+) -> dict:
+    return {
+        "who": f"{actor}:uid={os.getuid()}",
+        "when_utc": _iso(now),
+        "expires_before_utc": _iso(before_exp),
+        "expires_after_utc": _iso(after_exp),
+        "result": result,
+    }
+
+
 def _active_claude_runs(ledger_path: Path = LEDGER_FILE) -> tuple[int | None, str]:
     """Return (count, error_detail). None means ledger could not be checked safely."""
     if not ledger_path.exists():
@@ -85,7 +164,7 @@ def _active_claude_runs(ledger_path: Path = LEDGER_FILE) -> tuple[int | None, st
         conn = sqlite3.connect(f"file:{ledger_path}?mode=ro", uri=True, timeout=2.0)
         try:
             row = conn.execute(
-                "SELECT COUNT(*) FROM runs WHERE lane_key LIKE 'claude/%' AND state = 'running'"
+                "SELECT COUNT(*) FROM runs WHERE lane_key LIKE 'claude/%' AND state IN ('running', 'cancelling')"
             ).fetchone()
             return int(row[0] if row else 0), ""
         finally:
@@ -180,9 +259,7 @@ def _send_handoff(recipient: str, ref_id: str, topic: str, body: str) -> bool:
         if parsed.get("error"):
             return False
         result = parsed.get("result")
-        if isinstance(result, dict) and result.get("isError"):
-            return False
-        return True
+        return not (isinstance(result, dict) and result.get("isError"))
     except OSError:
         return False
 
@@ -291,17 +368,21 @@ def _evaluate_step(
     run_refresh,
     alert_fn,
     active_runs_fn=lambda: (0, ""),
+    reachability_fn=_check_vendor_reachable,
     proof_fn=_post_proof,
 ) -> tuple[int, dict, dict]:
     remaining_s = meta["expires_s"] - now
     st = dict(state)
     cred_changed = meta["mtime"] != float(st.get("last_cred_mtime") or 0.0)
-    if cred_changed and st.get("last_status") in ("reauth_required", "refresh_failed", "waiting_for_expiry_refresh"):
-        if meta["has_refresh"] or meta["expires_s"] > now:
-            st["consecutive_failures"] = 0
-            st["next_retry_at"] = 0.0
-            st["last_status"] = "cred_updated"
-            st["last_error"] = ""
+    if (
+        cred_changed
+        and st.get("last_status") in ("reauth_required", "refresh_failed", "waiting_for_expiry_refresh")
+        and (meta["has_refresh"] or meta["expires_s"] > now)
+    ):
+        st["consecutive_failures"] = 0
+        st["next_retry_at"] = 0.0
+        st["last_status"] = "cred_updated"
+        st["last_error"] = ""
 
     if meta["exists"] and remaining_s > REFRESH_MARGIN_S:
         # If a live Claude call renewed expiresAt while we were waiting, report proof cleanly.
@@ -335,8 +416,9 @@ def _evaluate_step(
 
     if not meta["exists"] or not meta["has_refresh"]:
         status, detail = "reauth_required", "missing_credentials_or_refresh_token"
+        audit = _audit_fields(now=now, before_exp=meta["expires_s"], after_exp=meta["expires_s"], result=status)
         if dry_run:
-            return 1, st, {"action": "would_alert", "status": status, "detail": detail}
+            return 1, st, {"action": "would_alert", "status": status, "detail": detail, **audit}
         st.update({
             "last_status": status,
             "last_attempt_at": now,
@@ -347,14 +429,34 @@ def _evaluate_step(
         })
         alerted = alert_fn(status, detail, meta, st, now)
         _maybe_report_proof(st, event="failed", before_exp=meta["expires_s"], after_exp=meta["expires_s"], now=now, detail=detail, proof_fn=proof_fn)
-        return 1, st, {"action": "failed", "status": status, "detail": detail, "alerted": alerted}
+        return 1, st, {"action": "failed", "status": status, "detail": detail, "alerted": alerted, **audit}
 
-    # Never run a refresh beside an active Claude call in ledger.sqlite.
+    # Never run a refresh beside an active or cancelling Claude call in ledger.sqlite.
     active_count, active_err = active_runs_fn()
     if active_count is None:
-        return 0, st, {"action": "skip_ledger_error", "detail": active_err}
+        return 0, st, {"action": "skip_ledger_error", "detail": active_err, **_audit_fields(now=now, before_exp=meta["expires_s"], after_exp=meta["expires_s"], result="skip_ledger_error")}
     if active_count > 0:
-        return 0, st, {"action": "skip_busy", "active_claude_runs": active_count}
+        return 0, st, {"action": "skip_busy", "active_claude_runs": active_count, **_audit_fields(now=now, before_exp=meta["expires_s"], after_exp=meta["expires_s"], result="skip_busy")}
+
+    # Plain reachability check so a dead network never wastes a renewal attempt.
+    reachable, net_err = reachability_fn()
+    if not reachable:
+        retry_at = now + NETWORK_RETRY_S
+        if meta["expires_s"] > now:
+            retry_at = min(retry_at, meta["expires_s"] + EXPIRY_RETRY_GRACE_S)
+        err = _redact(net_err)
+        st.update({
+            "last_status": "network_unreachable",
+            "last_checked_at": now,
+            "last_error": err,
+            "next_retry_at": retry_at,
+        })
+        return 0, st, {
+            "action": "skip_network_unreachable",
+            "detail": err,
+            "next_retry_utc": _iso(retry_at),
+            **_audit_fields(now=now, before_exp=meta["expires_s"], after_exp=meta["expires_s"], result="network_unreachable"),
+        }
 
     if dry_run:
         return 0, st, {"action": "would_renew", "expires_before_utc": _iso(meta["expires_s"]), "remaining_s": int(remaining_s)}
@@ -373,9 +475,8 @@ def _evaluate_step(
         _maybe_report_proof(st, event="renewed", before_exp=before_exp, after_exp=after["expires_s"], now=now, detail="ok", proof_fn=proof_fn)
         return 0, st, {
             "action": "renewed",
-            "expires_before_utc": _iso(before_exp),
-            "expires_after_utc": _iso(after["expires_s"]),
             "refresh_expires_at_utc": _iso(after["refresh_expires_s"]),
+            **_audit_fields(now=now, before_exp=before_exp, after_exp=after["expires_s"], result="renewed"),
         }
 
     # Early CLI success with unchanged expiry is NOT counted as renewed and MUST NOT back off past expiry.
@@ -384,19 +485,18 @@ def _evaluate_step(
         st.update({"last_status": "waiting_for_expiry_refresh", "next_retry_at": retry_at, "last_error": ""})
         rem_s = before_exp - now
         alerted = False
-        if rem_s <= EARLY_ALARM_REMAINING_S:
+        if EARLY_ALARM_REMAINING_S > 0 and rem_s <= EARLY_ALARM_REMAINING_S:
             msg = f"Claude has {int(max(rem_s, 0) // 60)} minutes left and the renewal did not move the end"
             alerted = alert_fn("expiry_unchanged", msg, after, st, now)
         _maybe_report_proof(st, event="not_renewed_wait_expiry", before_exp=before_exp, after_exp=after["expires_s"], now=now, detail="unchanged", proof_fn=proof_fn)
         return 0, st, {
             "action": "not_renewed_wait_expiry",
-            "expires_before_utc": _iso(before_exp),
-            "expires_after_utc": _iso(after["expires_s"]),
             "next_retry_utc": _iso(retry_at),
             "alerted": alerted,
+            **_audit_fields(now=now, before_exp=before_exp, after_exp=after["expires_s"], result="not_renewed_wait_expiry"),
         }
 
-    is_reauth = any(hint in detail.lower() for hint in REAUTH_HINTS)
+    is_reauth = _is_clear_vendor_refusal(detail)
     fails = int(st.get("consecutive_failures") or 0) + 1
     backoff_s = BACKOFF_STEPS_S[-1] if is_reauth else BACKOFF_STEPS_S[min(fails - 1, len(BACKOFF_STEPS_S) - 1)]
     next_retry_at = now + backoff_s
@@ -414,8 +514,7 @@ def _evaluate_step(
         "consecutive_failures": fails,
         "next_retry_utc": _iso(next_retry_at),
         "alerted": alerted,
-        "expires_before_utc": _iso(before_exp),
-        "expires_after_utc": _iso(after["expires_s"]),
+        **_audit_fields(now=now, before_exp=before_exp, after_exp=after["expires_s"], result=status),
     }
 
 

@@ -470,7 +470,7 @@ class AuthGateTests(unittest.TestCase):
         _write(self.home / ".claude" / ".credentials.json", {"claudeAiOauth": {"expiresAt": int((time.time() + 600) * 1000)}})
         _write(self.home / ".grok" / "auth.json", {"xai::acct": {"expires_at": _iso(time.time() + 86400)}})
         seen: list[str] = []
-        fake_exec = lambda lane, *_a, **_kw: seen.append(lane.client) or (0, "ok", None, None)
+        fake_exec = lambda lane, *_a, **_kw: seen.append(lane.client) or {"ok": True, "state": "done", "answer": "ok", "error": "", "session_id": None}
         st = RouterStore(":memory:", [LaneSpec("claude", "a", "m1"), LaneSpec("grok", "x", "m2")], executor=fake_exec, auth_check_home=self.home, caller_policies={"c": {"allow_extended_deadline": True, "max_deadline_s": 1800}})
         with self.assertRaisesRegex(RuntimeError, "claude_expiry_too_close"):
             st.submit_call("c", "hi", select={"client": "claude"}, deadline_s=720)
