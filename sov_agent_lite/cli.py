@@ -68,6 +68,7 @@ def _store(db: str, config: str | None = None, *, workspace_root: str | None = N
         caller_policies=data.get("caller_policies"), agile_mcp=data.get("agile_mcp"),
         ro_binds=data.get("ro_bind_paths") or data.get("ro_binds"), aliases=aliases,
         max_metadata_rows=data.get("max_metadata_rows", 200),
+        metadata_allowed_target_callers=data.get("metadata_allowed_target_callers"),
     )
 
 

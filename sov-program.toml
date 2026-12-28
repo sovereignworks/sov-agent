@@ -6,6 +6,7 @@ kind = "service"
 runtime = "python"
 
 [limits]
+# Raised totals per HQ 3c4d3abc (main stood at 2951/3000 src and 1497/1500 test); per-file 500 cap stays hard.
 max_file_lines = 500
-max_src_lines = 3000
-max_test_lines = 1500
+max_src_lines = 3500
+max_test_lines = 2000

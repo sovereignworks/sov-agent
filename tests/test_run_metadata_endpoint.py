@@ -111,6 +111,14 @@ class TestRunMetadataEndpoint(unittest.TestCase):
         self.assertEqual(att["idempotency_key"], "k1")
         self.assertEqual(att["patch_sha256"], expected_sha)
 
+        # Cross-caller attestation is STRICTLY the exact 10 fields and ONLY for authorized build/review sources!
+        cross_status, cross_att = self._get(base + "/v1/calls/r-auth/attestation", "tok-review")
+        self.assertEqual(cross_status, 200)
+        self.assertEqual(set(cross_att.keys()), _EXPECTED_ITEM_KEYS)
+        self._insert_run(store, run_id="r-priv", caller="other", repo="sovereignworks/sov-workflow", state="done", created_at=108.0)
+        self.assertEqual(self._get(base + "/v1/calls/r-priv/attestation", "tok-review")[0], 404)
+        self.assertEqual(self._get(base + "/v1/runs/metadata?caller=other&repo=sovereignworks/sov-workflow&window_start_ts=90&window_end_ts=120", "tok-review")[0], 403)
+
     def test_truncation_is_reported_and_logged_and_bad_queries_rejected(self) -> None:
         store, base = self._make_env(max_metadata_rows=2)
         for idx in range(3):
