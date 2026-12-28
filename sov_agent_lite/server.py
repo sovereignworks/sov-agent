@@ -6,7 +6,7 @@ import json
 import math
 import socket
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
 from .resilience import DailyCapExceeded
@@ -70,6 +70,37 @@ def _submit(store: RouterStore, caller: str, data: dict) -> tuple[int, dict]:
     return store.submit_call(caller, **body)
 
 
+_ALLOWED_METADATA_PARAMS = frozenset({"caller", "repo", "window_start_ts", "window_end_ts", "limit"})
+
+
+def _parse_metadata_query(store: RouterStore, caller: str, query: str) -> tuple[int, dict]:
+    parsed = parse_qs(query, keep_blank_values=True)
+    if set(parsed) - _ALLOWED_METADATA_PARAMS or any(len(vals) != 1 for vals in parsed.values()):
+        raise ValueError("invalid_query")
+    req = ("caller", "repo", "window_start_ts", "window_end_ts")
+    if any(k not in parsed for k in req):
+        raise ValueError("missing_query_param")
+    try:
+        start_ts = float(parsed["window_start_ts"][0])
+        end_ts = float(parsed["window_end_ts"][0])
+    except ValueError:
+        raise ValueError("invalid_time_window") from None
+    limit: int | None = None
+    if "limit" in parsed:
+        raw_lim = parsed["limit"][0]
+        if not raw_lim.isascii() or not raw_lim.isdigit():
+            raise ValueError("invalid_limit")
+        limit = int(raw_lim)
+    return 200, store.list_runs_metadata(
+        caller=caller,
+        target_caller=parsed["caller"][0],
+        target_repo=parsed["repo"][0],
+        window_start_ts=start_ts,
+        window_end_ts=end_ts,
+        limit=limit,
+    )
+
+
 def create_server(
     store: RouterStore,
     tokens: dict[str, str],
@@ -115,6 +146,8 @@ def create_server(
                 return 200, {"ok": True, "caller": caller}
             if method == "GET" and path == "/v1/capacity":
                 return 200, store.capacity_snapshot()
+            if method == "GET" and path == "/v1/runs/metadata":
+                return _parse_metadata_query(store, caller, urlsplit(self.path).query)
             if method == "POST" and path == "/v1/calls":
                 return _submit(store, caller, _read_body(self, max_body_bytes))
             if method == "GET" and path.startswith("/v1/calls/") and path.endswith("/attestation"):

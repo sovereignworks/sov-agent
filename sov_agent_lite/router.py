@@ -141,13 +141,17 @@ class RouterStore:
         workspace_root: str | Path | None = None, mirror_root: str | Path | None = None,
         caller_policies: dict | None = None, agile_mcp: dict | None = None,
         ro_binds: tuple[str, ...] | list[str] | None = None, aliases: dict | None = None,
+        max_metadata_rows: int = 200,
     ) -> None:
+        if type(max_metadata_rows) is not int or not 1 <= max_metadata_rows <= 10000:
+            raise ValueError("invalid_max_metadata_rows")
         self.db_path = str(db_path)
         self.lanes = list(lanes)
         self.executor = executor or _default_executor
         self.workspace_root = Path(workspace_root) if workspace_root else None
         self.mirror_root = Path(mirror_root) if mirror_root else None
         self.caller_policies = dict(caller_policies or {})
+        self.max_metadata_rows = max_metadata_rows
         for pol in self.caller_policies.values():
             mcp_inject.validate_caller_agile_policy(pol if isinstance(pol, dict) else None)
         self.agile_mcp = mcp_inject.normalize_agile_mcp_config(agile_mcp)
@@ -322,21 +326,109 @@ class RouterStore:
             row = self._conn.execute("SELECT * FROM runs WHERE id=?", (call_id,)).fetchone()
             return None if (row is None or (caller is not None and row["caller"] != caller)) else self._row_to_dict(row)
 
+    def _can_read_all_metadata(self, caller: str | None) -> bool:
+        return caller is None or (
+            isinstance(self.caller_policies.get(caller), dict)
+            and self.caller_policies[caller].get("allow_attestation_read") is True
+        )
+
+    def _artifact_digest(self, run_id: str) -> tuple[bool, str | None, str | None]:
+        art = self._conn.execute(
+            "SELECT base_sha, patch_sha256, patch FROM run_workspace_artifacts WHERE run_id=?",
+            (run_id,),
+        ).fetchone()
+        if art is None:
+            return False, None, None
+        digest = art["patch_sha256"]
+        if not digest and art["patch"] is not None:
+            digest = hashlib.sha256(str(art["patch"]).encode("utf-8")).hexdigest()
+        return True, art["base_sha"], digest
+
     def get_run_attestation(self, call_id: str, *, caller: str | None = None) -> dict | None:
-        allow_any = caller is None or (isinstance(self.caller_policies.get(caller), dict) and self.caller_policies[caller].get("allow_attestation_read") is True)
+        allow_any = self._can_read_all_metadata(caller)
         with self.lock:
             row = self._conn.execute(
-                "SELECT id, caller, state, lane_key, family, review_tier, resolved_alias, target_repo, target_branch, story_id, created_at, finished_at FROM runs WHERE id=?",
+                "SELECT id, caller, state, lane_key, family, review_tier, resolved_alias, target_repo, target_branch, story_id, idempotency_key, created_at, finished_at FROM runs WHERE id=?",
                 (call_id,),
             ).fetchone()
             if row is None or (not allow_any and row["caller"] != caller):
                 return None
             att = dict(row)
-            art = self._conn.execute("SELECT base_sha, patch_sha256 FROM run_workspace_artifacts WHERE run_id=?", (call_id,)).fetchone()
-            if art is not None:
-                att["workspace_base_sha"] = art["base_sha"]
-                att["workspace_patch_sha256"] = art["patch_sha256"]
+            att["lane"] = row["lane_key"]
+            has_art, base_sha, patch_sha = self._artifact_digest(call_id)
+            att["patch_sha256"] = patch_sha
+            if has_art:
+                att["workspace_base_sha"] = base_sha
+                att["workspace_patch_sha256"] = patch_sha
             return att
+
+    def list_runs_metadata(
+        self,
+        *,
+        caller: str,
+        target_caller: str,
+        target_repo: str,
+        window_start_ts: float,
+        window_end_ts: float,
+        limit: int | None = None,
+    ) -> dict:
+        if not self._can_read_all_metadata(caller):
+            raise PermissionError("metadata_read_forbidden")
+        if not isinstance(target_caller, str) or not 1 <= len(target_caller) <= 64 or _STORY_RE.fullmatch(target_caller) is None:
+            raise ValueError("invalid_target_caller")
+        if not isinstance(target_repo, str) or not target_repo:
+            raise ValueError("invalid_target_repo")
+        self.validate_call_binding(target_repo, None, None)
+        for val in (window_start_ts, window_end_ts):
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+                raise ValueError("invalid_time_window")
+        if float(window_start_ts) > float(window_end_ts):
+            raise ValueError("invalid_time_window")
+        if limit is None:
+            effective_limit = self.max_metadata_rows
+        elif type(limit) is not int or limit < 1:
+            raise ValueError("invalid_limit")
+        else:
+            effective_limit = min(limit, self.max_metadata_rows)
+        with self.lock:
+            rows = self._conn.execute(
+                "SELECT id, caller, state, family, lane_key, target_repo, idempotency_key, created_at, finished_at "
+                "FROM runs WHERE caller=? AND target_repo=? AND created_at >= ? AND created_at <= ? "
+                "ORDER BY created_at ASC, id ASC LIMIT ?",
+                (target_caller, target_repo, float(window_start_ts), float(window_end_ts), effective_limit + 1),
+            ).fetchall()
+            truncated = len(rows) > effective_limit
+            if truncated:
+                rows = rows[:effective_limit]
+                print(
+                    f"[sov-agent] metadata_query_truncated caller={caller} target_caller={target_caller} "
+                    f"repo={target_repo} limit={effective_limit} cap_name=max_metadata_rows max_metadata_rows={self.max_metadata_rows}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            items = [
+                {
+                    "id": r["id"],
+                    "caller": r["caller"],
+                    "state": r["state"],
+                    "family": r["family"],
+                    "lane": r["lane_key"],
+                    "target_repo": r["target_repo"],
+                    "idempotency_key": r["idempotency_key"],
+                    "created_at": r["created_at"],
+                    "finished_at": r["finished_at"],
+                    "patch_sha256": self._artifact_digest(r["id"])[2],
+                }
+                for r in rows
+            ]
+        return {
+            "ok": True,
+            "runs": items,
+            "complete": not truncated,
+            "truncated": truncated,
+            "limit": effective_limit,
+            "max_metadata_rows": self.max_metadata_rows,
+        }
 
     def cancel_run(self, call_id: str, *, caller: str | None = None) -> dict | None:
         now = time.time()
