@@ -105,9 +105,16 @@ class MemoryGateTests(unittest.TestCase):
 
     def test_queued_login_waiter_rechecks_memory_and_preserves_fifo(self) -> None:
         avail = [3000]
+        saw_low_after_release = threading.Event()
+        released = threading.Event()
         started: dict[str, threading.Event] = {k: threading.Event() for k in ("a_blk", "b_blk", "waiter_a", "waiter_b")}
         release_a = threading.Event()
         release_b = threading.Event()
+
+        def mem_reader() -> int:
+            if released.is_set() and avail[0] == 1000:
+                saw_low_after_release.set()
+            return avail[0]
 
         def exec_fn(lane, prompt, timeout_s, on_spawn, **kw):
             if prompt in started:
@@ -124,7 +131,7 @@ class MemoryGateTests(unittest.TestCase):
         ]
         store = RouterStore(
             ":memory:", lanes, executor=exec_fn, login_workers={"codex": 2},
-            min_free_mb=2048, startup_reserve_mb=0, startup_reserve_s=0.0, mem_reader=lambda: avail[0],
+            min_free_mb=2048, startup_reserve_mb=0, startup_reserve_s=0.0, mem_reader=mem_reader,
         )
         try:
             store.submit_call("c", "a_blk", select={"client": "codex", "model": "gpt-6.3-astra"}, wait_s=0.0)
@@ -156,12 +163,16 @@ class MemoryGateTests(unittest.TestCase):
             self.assertEqual(store._login_queue.waiting("login:codex"), 2)
 
             # Drop memory before releasing lane A (lane B stays occupied).
-            # Waiter A must keep its login:codex FIFO head and poll memory periodically without losing priority to B.
+            # Wait deterministically until Waiter A observes low memory and moves onto login:memory keeping its seq priority.
             avail[0] = 1000
+            released.set()
             release_a.set()
-            time.sleep(0.15)
-            self.assertEqual(store._login_queue.waiting("login:codex"), 2)
-            self.assertEqual(store._login_queue.waiting("login:memory"), 0)
+            self.assertTrue(saw_low_after_release.wait(timeout=2.0))
+            deadline = time.time() + 1.0
+            while store._login_queue.waiting("login:memory") < 1 and time.time() < deadline:
+                time.sleep(0.005)
+            self.assertEqual(store._login_queue.waiting("login:memory"), 1)
+            self.assertEqual(store._login_queue.waiting("login:codex"), 1)
 
             # Restore memory without notifying _slot_cond; Waiter A must be admitted before its 2.5s deadline while B is still blocked.
             avail[0] = 3000
@@ -178,4 +189,67 @@ class MemoryGateTests(unittest.TestCase):
         finally:
             release_a.set()
             release_b.set()
+            store.close()
+
+    def test_cross_queue_memory_and_login_waiters_do_not_deadlock(self) -> None:
+        avail = [3000]
+        started: dict[str, threading.Event] = {k: threading.Event() for k in ("a_blk", "waiter_m", "waiter_a")}
+        release_a = threading.Event()
+
+        def exec_fn(lane, prompt, timeout_s, on_spawn, **kw):
+            if prompt in started:
+                started[prompt].set()
+            if prompt == "a_blk":
+                release_a.wait(timeout=5.0)
+            return {"ok": True, "state": "done", "answer": f"ok:{prompt}"}
+
+        lanes = [
+            LaneSpec(client="codex", service="openai-sub", model="gpt-6.3-astra", workers=1),
+            LaneSpec(client="codex", service="openai-sub", model="gpt-6.2-sol", workers=1),
+        ]
+        store = RouterStore(
+            ":memory:", lanes, executor=exec_fn, login_workers={"codex": 2},
+            min_free_mb=2048, startup_reserve_mb=0, startup_reserve_s=0.0, mem_reader=lambda: avail[0],
+        )
+        try:
+            store.submit_call("c", "a_blk", select={"client": "codex", "model": "gpt-6.3-astra"}, wait_s=0.0)
+            self.assertTrue(started["a_blk"].wait(timeout=2.0))
+
+            out_m: list[tuple[int, dict]] = []
+            out_a: list[tuple[int, dict]] = []
+            errs: list[tuple[str, BaseException]] = []
+
+            def run_waiter(name: str, model: str, out: list[tuple[int, dict]]) -> None:
+                try:
+                    out.append(store.submit_call("c", name, select={"client": "codex", "model": model}, queue_wait_s=2.5, wait_s=2.5))
+                except auth_gate.LoginBusyError as exc:
+                    errs.append((name, exc))
+
+            # Waiter M arrives first targeting free lane B under low memory -> login:memory (seq=1).
+            avail[0] = 1000
+            tm = threading.Thread(target=run_waiter, args=("waiter_m", "gpt-6.2-sol", out_m))
+            tm.start()
+            deadline = time.time() + 1.0
+            while store._login_queue.waiting("login:memory") < 1 and time.time() < deadline:
+                time.sleep(0.005)
+            self.assertEqual(store._login_queue.waiting("login:memory"), 1)
+
+            # Waiter A arrives second targeting occupied lane A -> login:codex (seq=2).
+            ta = threading.Thread(target=run_waiter, args=("waiter_a", "gpt-6.3-astra", out_a))
+            ta.start()
+            deadline = time.time() + 1.0
+            while store._login_queue.waiting("login:codex") < 1 and time.time() < deadline:
+                time.sleep(0.005)
+            self.assertEqual(store._login_queue.waiting("login:codex"), 1)
+
+            # Free lane A and restore memory: M (seq=1) and A (seq=2) must NOT circularly block each other.
+            release_a.set()
+            avail[0] = 3000
+            tm.join(timeout=4.0)
+            ta.join(timeout=4.0)
+            self.assertFalse(errs, f"deadlock/timeout error: {errs}")
+            self.assertEqual((out_m[0][0], out_m[0][1]["answer"]), (200, "ok:waiter_m"))
+            self.assertEqual((out_a[0][0], out_a[0][1]["answer"]), (200, "ok:waiter_a"))
+        finally:
+            release_a.set()
             store.close()

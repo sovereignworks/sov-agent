@@ -63,16 +63,32 @@ def validate_queue_wait_s(value: object) -> float:
     return float(value)
 
 
+class _QueueTicket:
+    __slots__ = ("seq",)
+    def __init__(self, seq: int) -> None: self.seq = seq
+
+
 class LoginWaitQueue:
-    """Per-login FIFO waiter registry guarded by the caller's condition lock."""
+    """Per-login FIFO queue; monotonic ticket seq avoids cross-queue deadlocks."""
 
     def __init__(self) -> None:
         self._queues: dict[str, collections.deque[object]] = {}
+        self._next_seq = 0
 
     def enqueue(self, login_key: str) -> object:
-        ticket = object()
+        self._next_seq += 1
+        ticket = _QueueTicket(self._next_seq)
         self._queues.setdefault(login_key, collections.deque()).append(ticket)
         return ticket
+
+    def move(self, old_key: str, new_key: str, ticket: object) -> None:
+        if old_key == new_key:
+            return
+        self.remove(old_key, ticket)
+        q = self._queues.setdefault(new_key, collections.deque())
+        q.append(ticket)
+        if len(q) > 1 and isinstance(ticket, _QueueTicket):
+            self._queues[new_key] = collections.deque(sorted(q, key=lambda t: t.seq if isinstance(t, _QueueTicket) else float("inf")))
 
     def is_head(self, login_key: str, ticket: object) -> bool:
         q = self._queues.get(login_key)
@@ -80,19 +96,20 @@ class LoginWaitQueue:
 
     def can_acquire(self, login_key: str, ticket: object | None) -> bool:
         q = self._queues.get(login_key)
-        return not q or (ticket is not None and q[0] is ticket)
+        if not q:
+            return True
+        if ticket is None:
+            return False
+        head = q[0]
+        return head is ticket or (isinstance(ticket, _QueueTicket) and isinstance(head, _QueueTicket) and ticket.seq < head.seq)
 
     def remove(self, login_key: str, ticket: object) -> int:
-        q = self._queues.get(login_key)
-        if not q:
+        if not (q := self._queues.get(login_key)):
             return 0
-        try:
-            q.remove(ticket)
-        except ValueError:
-            pass
+        try: q.remove(ticket)
+        except ValueError: pass
         if not q:
             self._queues.pop(login_key, None)
-            return 0
         return len(q)
 
     def waiting(self, login_key: str) -> int:
@@ -472,11 +489,16 @@ def wait_for_login_slot(cond, queue: LoginWaitQueue, choose_fn, *, queue_wait_s:
                 last_busy = busy
                 if queue_wait_s <= 0.0:
                     raise
-                mem_poll = login_scope_key(busy.login) == "login:memory"
+                new_login = login_scope_key(busy.login)
                 if ticket is None:
-                    wait_login = login_scope_key(busy.login)
+                    wait_login = new_login
                     deadline = clock() + queue_wait_s
                     ticket = queue.enqueue(wait_login)
+                elif new_login != wait_login:
+                    assert wait_login is not None
+                    queue.move(wait_login, new_login, ticket)
+                    cond.notify_all()
+                    wait_login = new_login
                 assert wait_login is not None and deadline is not None
                 remaining = deadline - clock()
                 if remaining <= 0.0:
@@ -484,7 +506,7 @@ def wait_for_login_slot(cond, queue: LoginWaitQueue, choose_fn, *, queue_wait_s:
                     ticket = None
                     cond.notify_all()
                     raise LoginBusyError(busy.login, busy.running, busy.limit, waiting) from None
-                cond.wait(timeout=min(remaining, 1.0) if (wait_login == "login:memory" or mem_poll) else remaining)
+                cond.wait(timeout=min(remaining, 1.0) if wait_login == "login:memory" else remaining)
                 while True:
                     remaining = deadline - clock()
                     if remaining <= 0.0:
@@ -494,7 +516,7 @@ def wait_for_login_slot(cond, queue: LoginWaitQueue, choose_fn, *, queue_wait_s:
                         raise LoginBusyError(busy.login, busy.running, busy.limit, waiting) from None
                     if queue.is_head(wait_login, ticket):
                         break
-                    cond.wait(timeout=min(remaining, 1.0) if (wait_login == "login:memory" or mem_poll) else remaining)
+                    cond.wait(timeout=min(remaining, 1.0) if wait_login == "login:memory" else remaining)
     finally:
         if ticket is not None and wait_login is not None:
             queue.remove(wait_login, ticket)
