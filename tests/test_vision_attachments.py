@@ -46,6 +46,9 @@ pics, paths = [], []
 if kind == "codex": paths = vals("-i")
 elif kind == "muse": paths = vals("--image")
 elif kind == "cursor": paths = from_t(stdin)
+elif kind in ("grok", "grok-build"):
+    pf = vals("--prompt-file")[0]
+    paths = from_t(open(pf, encoding="utf-8").read())
 elif kind == "agy": paths = from_t(json.loads(stdin)["message"]["content"][0]["text"])
 elif kind == "claude" and "--input-format" in a:
     pics = [sha(base64.b64decode(b["source"]["data"])) for b in json.loads(stdin)["message"]["content"] if b["type"] == "image"]
@@ -53,6 +56,7 @@ pics += [sha(open(p, "rb").read()) for p in paths]
 for p in paths:
     if kind == "agy": print(json.dumps({"event": "step_update", "step_update": {"state": "DONE", "step_type": "tool", "tool_name": "read_file", "tool_info": {"parameters": {"Path": p}}}}))
     elif kind == "cursor": print(json.dumps({"type": "tool_call", "subtype": "completed", "tool_call": {"readToolCall": {"args": {"path": p}}}}))
+    elif kind in ("grok", "grok-build"): print(json.dumps({"type": "tool_call_update", "status": "completed", "locations": [{"path": p}]}))
 env_b = open("/proc/self/environ", "rb").read()
 text = base64.b64encode(json.dumps({"pics": pics, "paths": paths, "argv": a, "gh_in_env": b"GH_TOKEN=" in env_b, "secret_in_env": b"DUMMY-LANE-SECRET" in env_b}).encode()).decode()
 if kind == "codex": print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": text}}))
@@ -89,8 +93,9 @@ class VisionAttachmentsTests(unittest.TestCase):
 
     def test_argv_vision_mode_dispatch_and_agy_prompt_spill(self) -> None:
         png = _tiny_png((20, 120, 220))
-        self.assertEqual(VISION_CLIENTS, frozenset({"codex", "claude", "muse", "agy", "cursor", "local"}))
+        self.assertEqual(VISION_CLIENTS, frozenset({"codex", "claude", "muse", "agy", "cursor", "grok", "grok-build", "local"}))
         self.assertIs(CLIENT_CAPABILITIES["agy"]["web"], True)
+        self.assertIs(CLIENT_CAPABILITIES["grok"]["web"], True)
         self.assertEqual(CLIENT_CAPABILITIES["agy"]["stdin_prompt_limit_chars"], AGY_STDIN_PROMPT_LIMIT)
         agy_a = build_vendor_argv("agy", "gemini-4-neon-high", image_files=[("/tmp/att1/img_0.png", "image/png")], att_dir="/tmp/att1")
         s = agy_a[agy_a.index("--settings") + 1]
@@ -99,9 +104,9 @@ class VisionAttachmentsTests(unittest.TestCase):
         cur_a = build_vendor_argv("cursor", "m", image_files=[("/tmp/att1/img_0.png", "image/png")], att_dir="/tmp/att1")
         self.assertEqual((cur_a[cur_a.index("--add-dir") + 1], cur_a[cur_a.index("--output-format") + 1]), ("/tmp/att1", "stream-json"))
         # Misconfigured vision_mode raises; claude inline image carries exact media_type & base64 data.
-        with patch.dict(CLIENT_CAPABILITIES, {"grok": {**CLIENT_CAPABILITIES["grok"], "vision": True, "vision_mode": "tool_read"}}):
+        with patch.dict(CLIENT_CAPABILITIES, {"grok": {**CLIENT_CAPABILITIES["grok"], "vision": True, "vision_mode": "bogus_mode"}}):
             res = execute_vendor_lane(LaneSpec(client="grok", service="s", model="grok-4.7"), "look", attachments=(("image/png", png),))
-            self.assertEqual((res["ok"], res["error"]), (False, "unsupported_vision_mode:grok:tool_read"))
+            self.assertEqual((res["ok"], res["error"]), (False, "unsupported_vision_mode:grok:bogus_mode"))
         cap_cl: dict = {}
         with patch("sov_agent_lite.vendor_sandbox.shutil.which", return_value=sys.executable), patch("sov_agent_lite.vendor_adapters.run_subprocess_adapter", side_effect=lambda a, s, **kw: (cap_cl.update(s=s), kw["on_stdout_line"](json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "OK"})), {"ok": True, "state": "done", "answer": "", "error": "", "returncode": 0})[2]):
             self.assertTrue(execute_vendor_lane(LaneSpec(client="claude", service="s", model="claude-opus-5-5"), "look", attachments=(("image/png", png),))["ok"])
@@ -126,7 +131,7 @@ class VisionAttachmentsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             (root / "bin").mkdir()
-            for name in ("codex", "claude", "muse", "agy", "cursor"):
+            for name in ("codex", "claude", "muse", "agy", "cursor", "grok", "grok-build"):
                 p = root / "bin" / name
                 p.write_text(_FAKE_CLIENT)
                 p.chmod(0o755)
@@ -171,9 +176,10 @@ class VisionAttachmentsTests(unittest.TestCase):
                 except urllib.error.HTTPError as e:
                     return e.code, json.loads(e.read().decode())
             att1 = [{"mime": "image/png", "data_b64": base64.b64encode(_tiny_png((200, 10, 10))).decode()}]
-            self.assertEqual(call("pub", {"prompt": "g", "select": {"alias": "pv"}, "attachments": att1, "wait_s": 5, "idempotency_key": "k1"})[1]["family"], "openai")
-            self.assertEqual(call("adm", {"prompt": "v", "select": {"alias": "pv"}, "exclude_family": "openai", "attachments": att1, "wait_s": 5})[1]["family"], "anthropic")
-            self.assertEqual(call("adm", {"prompt": "g", "select": {"client": "grok"}, "attachments": att1}), (400, {"ok": False, "error": "this lane can't take pictures"}))
+            self.assertEqual(call("pub", {"prompt": "g", "select": {"alias": "pv"}, "attachments": att1, "wait_s": 5, "idempotency_key": "k1"})[1]["family"], "xai")
+            self.assertEqual(call("adm", {"prompt": "v", "select": {"alias": "pv"}, "exclude_family": "xai", "attachments": att1, "wait_s": 5})[1]["family"], "openai")
+            with patch("sov_agent_lite.lane_select.VISION_CLIENTS", VISION_CLIENTS - {"grok"}):
+                self.assertEqual(call("adm", {"prompt": "g", "select": {"client": "grok"}, "attachments": att1}), (400, {"ok": False, "error": "this lane can't take pictures"}))
             att2 = [{"mime": "image/png", "data_b64": base64.b64encode(_tiny_png((10, 200, 10))).decode()}]
             self.assertEqual(call("pub", {"prompt": "g", "select": {"alias": "pv"}, "attachments": att2, "wait_s": 5, "idempotency_key": "k1"})[0], 409)
             # cursor max_prompt_chars checked AFTER exact picture paths added; agy lane max_prompt_chars is STILL enforced!
