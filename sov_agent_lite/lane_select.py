@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 from . import auth_gate, resilience
 from .adapters import kill_process_group
-from .vendor_adapters import VISION_CLIENTS
+from .vendor_adapters import CLIENT_CAPABILITIES, VISION_CLIENTS, att_prompt_overhead
 
 if TYPE_CHECKING:
     from .router import LaneSpec, RouterStore
@@ -92,13 +92,13 @@ def raise_unmatched_lane(
 def choose_lane(
     store: RouterStore, candidates: tuple[dict[str, str], ...], exclude_family: str | None,
     *, caller: str, writable_workspace: bool, po_call: bool = False,
-    has_attachments: bool = False, prompt_chars: int = 0, queue_ticket: object | None = None,
+    has_attachments: bool = False, att_mimes: tuple[str, ...] = (), prompt_chars: int = 0, queue_ticket: object | None = None,
 ) -> LaneSpec:
     policy = store.caller_policies.get(caller) or {}
     allowed_clients, allowed_models = policy.get("allowed_clients"), policy.get("allowed_models")
     backoffs = resilience.active_lane_backoffs(store._conn)
     matched_disallowed = matched_allowed = matched_no_vision = False
-    max_fit_chars = 0
+    max_fit_chars = max_fit_eff = 0
     auth_blocked_reason: str | None = None
     busy_info: tuple[str, int, int] | None = None
     reap_cb = lambda pgid, ticks: kill_process_group(pgid, grace_s=0.1, expected_ticks=ticks)
@@ -118,11 +118,14 @@ def choose_lane(
             if (allowed_clients is not None and lane.client not in allowed_clients) or (allowed_models is not None and lane.model not in allowed_models):
                 matched_disallowed = True
                 continue
+            caps = CLIENT_CAPABILITIES.get(lane.client, {})
             if has_attachments and lane.client not in VISION_CLIENTS:
                 matched_no_vision = True
                 continue
-            if lane.max_prompt_chars is not None and prompt_chars > lane.max_prompt_chars:
-                max_fit_chars = max(max_fit_chars, lane.max_prompt_chars)
+            eff_chars = prompt_chars + (att_prompt_overhead(att_mimes) if (att_mimes and caps.get("vision_mode") == "tool_read") else 0)
+            if lane.max_prompt_chars is not None and eff_chars > lane.max_prompt_chars:
+                if lane.max_prompt_chars >= max_fit_chars:
+                    max_fit_chars, max_fit_eff = lane.max_prompt_chars, eff_chars
                 continue
             matched_allowed = True
             login_key = auth_gate.login_scope_key(lane.client)
@@ -150,6 +153,6 @@ def choose_lane(
         raise auth_gate.LoginBusyError(busy_info[0], busy_info[1], busy_info[2], store._login_queue.waiting(busy_info[0]))
     if auth_blocked_reason is not None:
         raise _NoCapacity(f"auth_unavailable:{auth_blocked_reason}")
-    too_long = f"prompt_too_long:{prompt_chars}>{max_fit_chars}" if max_fit_chars else ""
+    too_long = f"prompt_too_long:{max_fit_eff}>{max_fit_chars}" if max_fit_chars else ""
     raise_unmatched_lane(lanes=store.lanes, candidates=candidates, matched_disallowed=matched_disallowed, matched_allowed=matched_allowed, matched_no_vision=matched_no_vision, too_long_msg=too_long)
     raise AssertionError("unreachable")

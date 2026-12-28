@@ -32,28 +32,9 @@ class TestTraceFlightRecorder(unittest.TestCase):
 
         lines = [
             json.dumps({"type": "system", "subtype": "init", "session_id": "sess_claude_12345"}),
-            json.dumps({
-                "type": "assistant",
-                "message": {
-                    "role": "assistant",
-                    "content": [{"type": "tool_use", "id": "tu_1", "name": "Bash", "input": {"command": "pytest -q"}}],
-                },
-            }),
-            json.dumps({
-                "type": "user",
-                "message": {
-                    "role": "user",
-                    "content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": "3 passed", "is_error": False}],
-                },
-            }),
-            json.dumps({
-                "type": "result",
-                "subtype": "success",
-                "is_error": False,
-                "result": "All checks passed.",
-                "session_id": "sess_claude_12345",
-                "usage": {"input_tokens": 2, "cache_creation_input_tokens": 7086, "cache_read_input_tokens": 11836, "output_tokens": 4, "output_tokens_details": {"thinking_tokens": 0}},
-            }),
+            json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "tu_1", "name": "Bash", "input": {"command": "pytest -q"}}]}}),
+            json.dumps({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": "3 passed", "is_error": False}]}}),
+            json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "All checks passed.", "session_id": "sess_claude_12345", "usage": {"input_tokens": 2, "cache_creation_input_tokens": 7086, "cache_read_input_tokens": 11836, "output_tokens": 4, "output_tokens_details": {"thinking_tokens": 0}}}),
         ]
         sid, ans = extract_session_and_answer("claude", "\n".join(lines))
         self.assertEqual(sid, "sess_claude_12345")
@@ -110,19 +91,7 @@ class TestTraceFlightRecorder(unittest.TestCase):
                 p = Path(kw["trace_path"])
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text('{"event":"call.start"}\n{"event":"call.end"}\n', encoding="utf-8")
-                return {
-                    "ok": True,
-                    "state": "done",
-                    "answer": "ok",
-                    "error": "",
-                    "session_id": "sess_12345678",
-                    "input_tokens": 420,
-                    "output_tokens": 88,
-                    "cache_read_tokens": 100, "cache_creation_tokens": 250,
-                    "tool_calls": 3,
-                    "tool_errors": 1,
-                    "trace_path": str(p),
-                }
+                return {"ok": True, "state": "done", "answer": "ok", "error": "", "session_id": "sess_12345678", "input_tokens": 420, "output_tokens": 88, "cache_read_tokens": 100, "cache_creation_tokens": 250, "tool_calls": 3, "tool_errors": 1, "trace_path": str(p)}
 
             store = RouterStore(db_path, [LaneSpec(client="claude", service="sub", model="claude-fable-5-2")], executor=fake_exec)
             try:
@@ -193,17 +162,9 @@ class TestTraceFlightRecorder(unittest.TestCase):
         self.assertTrue(out1["answer"].startswith("FINAL_OK") and "[stdout_truncated: captured stdout hit max_stdout_bytes=2048]" in out1["answer"] and mcp_tok not in raw1)
 
         # Case 2: truncated stdout + NO terminal result -> fails closed as stdout_truncated_no_result
-        out2, _ = run_case(
-            [json.dumps({"type": "system", "subtype": "init"})],
-            sub_res={"ok": False, "state": "failed", "answer": "", "error": "output_truncated", "returncode": 0, "stdout_truncated": True},
-        )
+        out2, _ = run_case([json.dumps({"type": "system", "subtype": "init"})], sub_res={"ok": False, "state": "failed", "answer": "", "error": "output_truncated", "returncode": 0, "stdout_truncated": True})
         self.assertEqual((out2["ok"], out2["error"], out2["stdout_truncated"]), (False, "stdout_truncated_no_result", True))
-
-        # Case 3: subtype=error_max_turns with is_error=False & rc=0 -> fails closed!
-        out3, _ = run_case(
-            [json.dumps({"type": "result", "subtype": "error_max_turns", "is_error": False, "session_id": "sess_max_turns"})],
-            sub_res={"ok": True, "state": "done", "answer": "", "error": "", "returncode": 0},
-        )
+        out3, _ = run_case([json.dumps({"type": "result", "subtype": "error_max_turns", "is_error": False, "session_id": "sess_max_turns"})], sub_res={"ok": True, "state": "done", "answer": "", "error": "", "returncode": 0})
         self.assertEqual((out3["ok"], out3["stdout_truncated"], out3["stderr_truncated"]), (False, False, False))
         self.assertIn("error_max_turns", out3["error"])
         with mock.patch.dict(os.environ, {"SOV_AGENT_MAX_STDOUT_BYTES": "4096"}):

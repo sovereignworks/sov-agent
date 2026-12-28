@@ -23,24 +23,11 @@ def _sample_lanes() -> list[LaneSpec]:
 
 def _sample_aliases() -> dict:
     return {
-        "review_standard": [
-            {"family": "anthropic", "model": "claude-opus-5-5"},
-            {"family": "openai", "model": "gpt-6.2-sol"},
-            {"family": "xai", "model": "grok-4.7"},
-        ],
-        "review_security": [
-            {"family": "anthropic", "model": "claude-fable-5-2"},
-            {"family": "anthropic", "model": "claude-opus-5-5"},
-        ],
+        "review_standard": [{"family": "anthropic", "model": "claude-opus-5-5"}, {"family": "openai", "model": "gpt-6.2-sol"}, {"family": "xai", "model": "grok-4.7"}],
+        "review_security": [{"family": "anthropic", "model": "claude-fable-5-2"}, {"family": "anthropic", "model": "claude-opus-5-5"}],
         "legacy_single": {"family": "xai", "model": "grok-4.7"},
-        "restricted_chain": [
-            {"client": "claude", "model": "claude-opus-5-5"},
-            {"client": "codex", "model": "gpt-6.2-sol"},
-        ],
-        "mixed_chain": [
-            {"client": "claude", "model": "claude-opus-5-5"},
-            {"family": "openai"},
-        ],
+        "restricted_chain": [{"client": "claude", "model": "claude-opus-5-5"}, {"client": "codex", "model": "gpt-6.2-sol"}],
+        "mixed_chain": [{"client": "claude", "model": "claude-opus-5-5"}, {"family": "openai"}],
     }
 
 
@@ -57,25 +44,13 @@ class TestRankedJobProfiles(unittest.TestCase):
             self.assertEqual(r1["lane_key"], "claude/anthropic-sub/claude-opus-5-5")
 
             # Cross-family exclusion skips Anthropic (#1) and automatically routes to OpenAI (#2)
-            code, r2 = store.submit_call(
-                "neon", "review B", select={"alias": "review_standard"}, exclude_family="anthropic", wait_s=2.0
-            )
-            self.assertEqual(code, 200)
-            self.assertEqual(r2["lane_key"], "codex/openai-sub/gpt-6.2-sol")
-
-            # Backward-compatible single-dict alias still works
+            code, r2 = store.submit_call("neon", "review B", select={"alias": "review_standard"}, exclude_family="anthropic", wait_s=2.0)
+            self.assertEqual((code, r2["lane_key"]), (200, "codex/openai-sub/gpt-6.2-sol"))
             code, r3 = store.submit_call("neon", "review C", select={"alias": "legacy_single"}, wait_s=2.0)
-            self.assertEqual(code, 200)
-            self.assertEqual(r3["lane_key"], "grok/xai-sub/grok-4.7")
-
-            # Missing primary model in chain cleanly falls back to #2
-            store_missing = RouterStore(
-                ":memory:", _sample_lanes(), executor=ok_exec,
-                aliases={"p": [{"model": "retired-model-1"}, {"model": "grok-4.7"}]},
-            )
+            self.assertEqual((code, r3["lane_key"]), (200, "grok/xai-sub/grok-4.7"))
+            store_missing = RouterStore(":memory:", _sample_lanes(), executor=ok_exec, aliases={"p": [{"model": "retired-model-1"}, {"model": "grok-4.7"}]})
             try:
-                _, r4 = store_missing.submit_call("neon", "hi", select={"alias": "p"}, wait_s=2.0)
-                self.assertEqual(r4["lane_key"], "grok/xai-sub/grok-4.7")
+                self.assertEqual(store_missing.submit_call("neon", "hi", select={"alias": "p"}, wait_s=2.0)[1]["lane_key"], "grok/xai-sub/grok-4.7")
             finally:
                 store_missing.close()
         finally:
@@ -116,44 +91,25 @@ class TestRankedJobProfiles(unittest.TestCase):
                 gate.wait(timeout=3.0)
             return {"ok": True, "answer": lane.key}
 
-        policies = {
-            "codex_only": {"allowed_clients": ["codex"]},
-            "grok_only": {"allowed_clients": ["grok"]},
-        }
-        store = RouterStore(
-            ":memory:", _sample_lanes(), executor=ok_exec, aliases=_sample_aliases(), caller_policies=policies
-        )
+        policies = {"codex_only": {"allowed_clients": ["codex"]}, "grok_only": {"allowed_clients": ["grok"]}}
+        store = RouterStore(":memory:", _sample_lanes(), executor=ok_exec, aliases=_sample_aliases(), caller_policies=policies)
         srv = create_server(store, {"tok_codex": "codex_only", "tok_grok": "grok_only"}, host="127.0.0.1", port=0)
         thread = threading.Thread(target=srv.serve_forever, daemon=True)
         thread.start()
         try:
             port = srv.server_address[1]
-            # Primary candidate (claude) is disallowed for codex_only -> falls back to permitted #2 (codex)
             code, r1 = store.submit_call("codex_only", "run", select={"alias": "restricted_chain"}, wait_s=2.0)
-            self.assertEqual(code, 200)
-            self.assertEqual(r1["lane_key"], "codex/openai-sub/gpt-6.2-sol")
-
-            # Explicit client-only, mixed client+family, and family-only chains all map to HTTP 403
+            self.assertEqual((code, r1["lane_key"]), (200, "codex/openai-sub/gpt-6.2-sol"))
             for tok, alias in (("tok_grok", "restricted_chain"), ("tok_grok", "mixed_chain"), ("tok_codex", "review_security")):
-                req = urllib.request.Request(
-                    f"http://127.0.0.1:{port}/v1/calls",
-                    data=json.dumps({"prompt": "run", "select": {"alias": alias}}).encode(),
-                    headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
-                )
+                req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/calls", data=json.dumps({"prompt": "run", "select": {"alias": alias}}).encode(), headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"})
                 with self.assertRaises(urllib.error.HTTPError) as ctx:
                     urllib.request.urlopen(req, timeout=5)
                 self.assertEqual(ctx.exception.code, 403)
                 self.assertIn("forbidden", ctx.exception.read().decode())
-
             # When an allowed lane matches but is full, caller gets HTTP 429 login_busy (never 503 unavailable or 403)
             code_hold, _ = store.submit_call("grok_only", "hold_grok", select={"alias": "legacy_single"}, wait_s=0.0)
-            self.assertEqual(code_hold, 202)
-            self.assertTrue(started.wait(timeout=2.0))
-            full_req = urllib.request.Request(
-                f"http://127.0.0.1:{port}/v1/calls",
-                data=json.dumps({"prompt": "second", "select": {"alias": "legacy_single"}}).encode(),
-                headers={"Authorization": "Bearer tok_grok", "Content-Type": "application/json"},
-            )
+            self.assertTrue(code_hold == 202 and started.wait(timeout=2.0))
+            full_req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/calls", data=json.dumps({"prompt": "second", "select": {"alias": "legacy_single"}}).encode(), headers={"Authorization": "Bearer tok_grok", "Content-Type": "application/json"})
             with self.assertRaises(urllib.error.HTTPError) as ctx:
                 urllib.request.urlopen(full_req, timeout=5)
             self.assertEqual(ctx.exception.code, 429)
@@ -204,47 +160,24 @@ class TestRankedJobProfiles(unittest.TestCase):
             store.close()
 
     def test_invalid_alias_config_unknown_alias_400_and_capacity_snapshot(self) -> None:
-        for bad in (
-            [],
-            "",
-            0,
-            {"": {"model": "x"}},
-            {"dup": {"model": "x"}, "dup ": {"model": "y"}},
-            {"empty": []},
-            {"badkey": [{"secret": "nope"}]},
-            {"badval": [{"model": "  "}]},
-        ):
+        for bad in ([], "", 0, {"": {"model": "x"}}, {"dup": {"model": "x"}, "dup ": {"model": "y"}}, {"empty": []}, {"badkey": [{"secret": "nope"}]}, {"badval": [{"model": "  "}]}):
             with self.assertRaises(ValueError):
                 RouterStore(":memory:", _sample_lanes(), aliases=bad)  # type: ignore[arg-type]
-
-        lanes = [
-            LaneSpec(
-                client="claude", service="anthropic-sub", model="claude-opus-5-5",
-                review_tier="top", credential_env=(("ANTHROPIC_API_KEY", "SUPER_SECRET_TOKEN"),),
-            )
-        ]
+        lanes = [LaneSpec(client="claude", service="anthropic-sub", model="claude-opus-5-5", review_tier="top", credential_env=(("ANTHROPIC_API_KEY", "SUPER_SECRET_TOKEN"),))]
         store = RouterStore(":memory:", lanes, aliases=_sample_aliases())
         srv = create_server(store, {"tok123": "neon"}, host="127.0.0.1", port=0)
         thread = threading.Thread(target=srv.serve_forever, daemon=True)
         thread.start()
         try:
             port = srv.server_address[1]
-            # GET /v1/capacity exposes ranked aliases and zero secrets
             req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/capacity", headers={"Authorization": "Bearer tok123"})
             with urllib.request.urlopen(req, timeout=5) as r:
                 body = r.read().decode()
             self.assertNotIn("SUPER_SECRET_TOKEN", body)
             snap = json.loads(body)
-            self.assertEqual(len(snap["aliases"]["review_standard"]), 3)
-            self.assertEqual(snap["aliases"]["legacy_single"], [{"family": "xai", "model": "grok-4.7"}])
-
-            # Unknown or non-string alias returns HTTP 400
+            self.assertEqual((len(snap["aliases"]["review_standard"]), snap["aliases"]["legacy_single"]), (3, [{"family": "xai", "model": "grok-4.7"}]))
             for bad_alias in ("does_not_exist", 123, ["review_standard"]):
-                bad_req = urllib.request.Request(
-                    f"http://127.0.0.1:{port}/v1/calls",
-                    data=json.dumps({"prompt": "hi", "select": {"alias": bad_alias}}).encode(),
-                    headers={"Authorization": "Bearer tok123", "Content-Type": "application/json"},
-                )
+                bad_req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/calls", data=json.dumps({"prompt": "hi", "select": {"alias": bad_alias}}).encode(), headers={"Authorization": "Bearer tok123", "Content-Type": "application/json"})
                 with self.assertRaises(urllib.error.HTTPError) as ctx:
                     urllib.request.urlopen(bad_req, timeout=5)
                 self.assertEqual(ctx.exception.code, 400)

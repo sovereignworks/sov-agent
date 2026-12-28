@@ -119,7 +119,13 @@ def scrubbed_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
 
 
 _ATT_EXT = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif"}
-_MAX_ATT_COUNT, _MAX_ATT_BYTES = 4, 4 * 1024 * 1024
+# limit: cap per-request image count to prevent excessive temp-disk/CLI arg growth; error reports sent count and limit
+MAX_ATT_COUNT = 16
+# limit: cap raw image bytes per call to fit 32 MiB HTTP JSON body after base64 4/3 expansion; error reports sent bytes and limit
+MAX_ATT_BYTES = 20 * 1024 * 1024
+# limit: 32 MiB accommodates 20 MiB raw attachments after base64 4/3 expansion plus prompt JSON; 413 reports sent size and limit
+MAX_BODY_BYTES = 32 * 1024 * 1024
+_MAX_ATT_COUNT, _MAX_ATT_BYTES = MAX_ATT_COUNT, MAX_ATT_BYTES
 
 
 def _mime_matches_magic(mime: str, data: bytes) -> bool:
@@ -132,27 +138,48 @@ def _mime_matches_magic(mime: str, data: bytes) -> bool:
     return mime == "image/gif" and data[:6] in (b"GIF87a", b"GIF89a")
 
 
+def _safe_tok(val: object) -> str:
+    s = repr(val)
+    # limit: cap echoed untrusted caller text in 400 errors so huge fields never balloon responses | says: "len="
+    return s if len(s) <= 40 else f"{s[:32]}...(len={len(s)})"
+
+
 def validate_attachments(raw) -> tuple[tuple[str, bytes], ...]:
     if raw is None:
         return ()
-    if not isinstance(raw, list) or len(raw) > _MAX_ATT_COUNT:
-        raise ValueError("invalid_attachments")
+    if not isinstance(raw, list):
+        raise ValueError("invalid_attachments_not_list")  # noqa: TRY004
+    if len(raw) > MAX_ATT_COUNT:
+        raise ValueError(f"too_many_attachments:{len(raw)}>{MAX_ATT_COUNT}")
     out: list[tuple[str, bytes]] = []
     total = 0
-    for item in raw:
-        if not isinstance(item, dict) or (set(item) - {"mime", "data_b64"}):
-            raise ValueError("invalid_attachments")
+    first_err: ValueError | None = None
+    for idx, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise ValueError(f"invalid_attachment_entry:idx={idx}")  # noqa: TRY004
+        extra = sorted(set(item) - {"mime", "data_b64"})
+        if extra:
+            shown = ",".join(_safe_tok(k) for k in extra[:4]) + (f"+{len(extra) - 4}" if len(extra) > 4 else "")
+            raise ValueError(f"invalid_attachment_keys:idx={idx}:{shown}")
         mime, b64 = item.get("mime"), item.get("data_b64")
-        if not isinstance(mime, str) or mime not in _ATT_EXT or not isinstance(b64, str) or not b64.strip():
-            raise ValueError("invalid_attachments")
+        if not isinstance(mime, str) or mime not in _ATT_EXT:
+            raise ValueError(f"invalid_attachment_mime:idx={idx}:mime={_safe_tok(mime)}")
+        if not isinstance(b64, str) or not b64.strip():
+            raise ValueError(f"invalid_attachment_empty:idx={idx}")
         try:
             data = base64.b64decode(b64.strip().encode("ascii"), validate=True)
         except (ValueError, UnicodeError, binascii.Error):
-            raise ValueError("invalid_attachments") from None
+            raise ValueError(f"invalid_attachment_base64:idx={idx}") from None
+        if not data:
+            raise ValueError(f"invalid_attachment_empty:idx={idx}")
         total += len(data)
-        if not data or total > _MAX_ATT_BYTES or not _mime_matches_magic(mime, data):
-            raise ValueError("invalid_attachments")
+        if not _mime_matches_magic(mime, data) and first_err is None:
+            first_err = ValueError(f"invalid_attachment_magic:idx={idx}:mime={mime}")
         out.append((mime, data))
+    if total > MAX_ATT_BYTES:
+        raise ValueError(f"attachments_too_large:{total}>{MAX_ATT_BYTES}")
+    if first_err is not None:
+        raise first_err
     return tuple(out)
 
 
