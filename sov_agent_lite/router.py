@@ -17,7 +17,7 @@ from urllib.parse import urlparse
 
 from . import mcp_inject, resilience, workspaces
 from .adapters import kill_process_group
-from .privacy import redact_log_text, validate_attachments
+from .privacy import redact_log_text, redact_with_count, validate_attachments
 from .vendor_adapters import (
     CLIENT_FAMILY,
     VISION_CLIENTS,
@@ -61,6 +61,7 @@ class LaneSpec:
     capabilities: tuple[str, ...] = ()
     allowed_roles: tuple[str, ...] = ()
     credential_env: tuple[tuple[str, str], ...] = ()
+    max_prompt_chars: int | None = None
 
     def __post_init__(self) -> None:
         client = str(self.client or "").strip().lower()
@@ -81,6 +82,8 @@ class LaneSpec:
             object.__setattr__(self, "credential_env", tuple((str(k), str(v)) for k, v in self.credential_env.items()))
         if not isinstance(self.workers, int) or self.workers < 1:
             raise ValueError("invalid_workers")
+        if self.max_prompt_chars is not None and (type(self.max_prompt_chars) is not int or self.max_prompt_chars < 1):
+            raise ValueError("invalid_max_prompt_chars")
         ep = str(self.endpoint or "").strip()
         object.__setattr__(self, "endpoint", ep)
         if client == "local":
@@ -169,6 +172,7 @@ class RouterStore:
                 ("input_tokens", "INTEGER NOT NULL DEFAULT 0"),
                 ("output_tokens", "INTEGER NOT NULL DEFAULT 0"),
                 ("cache_read_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                ("cache_creation_tokens", "INTEGER NOT NULL DEFAULT 0"),
                 ("tool_calls", "INTEGER NOT NULL DEFAULT 0"),
                 ("tool_errors", "INTEGER NOT NULL DEFAULT 0"),
                 ("trace_path", "TEXT"),
@@ -228,6 +232,10 @@ class RouterStore:
         return tuple(out)
 
     @staticmethod
+    def _selector_matches_lane_fields(lane: LaneSpec, sel: dict[str, str]) -> bool:
+        return not any((v not in lane.capabilities if k == "capability" else getattr(lane, k) != v) for k, v in sel.items())
+
+    @staticmethod
     def _lane_matches_selector(
         lane: LaneSpec, sel: dict[str, str], exclude_family: str | None,
         *, writable_workspace: bool, po_call: bool, has_attachments: bool = False,
@@ -242,22 +250,42 @@ class RouterStore:
             return False
         if exclude_family and lane.family.casefold() == exclude_family.casefold():
             return False
-        return not any((v not in lane.capabilities if k == "capability" else getattr(lane, k) != v) for k, v in sel.items())
+        return RouterStore._selector_matches_lane_fields(lane, sel)
 
-    def _choose_lane(self, candidates: tuple[dict[str, str], ...], exclude_family: str | None, *, caller: str, writable_workspace: bool, po_call: bool = False, has_attachments: bool = False) -> LaneSpec:
+    def _raise_unmatched_lane(self, candidates: tuple[dict[str, str], ...], *, matched_disallowed: bool, matched_allowed: bool, matched_no_vision: bool = False, too_long_msg: str = "") -> None:
+        if matched_allowed:
+            raise _NoCapacity("no_capacity")
+        if matched_no_vision:
+            raise ValueError("this lane can't take pictures")
+        if too_long_msg:
+            raise ValueError(too_long_msg)
+        if matched_disallowed:
+            raise PermissionError("lane_not_allowed_for_caller")
+        if not any(self._selector_matches_lane_fields(lane, sel) for sel in candidates for lane in self.lanes):
+            raise PermissionError("lane_not_configured")
+        raise _NoCapacity("no_capacity")
+
+    def _choose_lane(self, candidates: tuple[dict[str, str], ...], exclude_family: str | None, *, caller: str, writable_workspace: bool, po_call: bool = False, has_attachments: bool = False, prompt_chars: int = 0) -> LaneSpec:
         policy = self.caller_policies.get(caller) or {}
         allowed_clients, allowed_models = policy.get("allowed_clients"), policy.get("allowed_models")
         backoffs = resilience.active_lane_backoffs(self._conn)
-        matched_disallowed = matched_allowed = False
+        matched_disallowed = matched_allowed = matched_no_vision = False
+        max_fit_chars = 0
         for sel in candidates:
             if (allowed_clients is not None and sel.get("client") and sel["client"] not in allowed_clients) or (allowed_models is not None and sel.get("model") and sel["model"] not in allowed_models):
                 matched_disallowed = True
                 continue
             for lane in self.lanes:
-                if not self._lane_matches_selector(lane, sel, exclude_family, writable_workspace=writable_workspace, po_call=po_call, has_attachments=has_attachments):
+                if not self._lane_matches_selector(lane, sel, exclude_family, writable_workspace=writable_workspace, po_call=po_call, has_attachments=False):
                     continue
                 if (allowed_clients is not None and lane.client not in allowed_clients) or (allowed_models is not None and lane.model not in allowed_models):
                     matched_disallowed = True
+                    continue
+                if has_attachments and lane.client not in VISION_CLIENTS:
+                    matched_no_vision = True
+                    continue
+                if lane.max_prompt_chars is not None and prompt_chars > lane.max_prompt_chars:
+                    max_fit_chars = max(max_fit_chars, lane.max_prompt_chars)
                     continue
                 matched_allowed = True
                 if lane.key in backoffs:
@@ -267,9 +295,9 @@ class RouterStore:
                     n = int(self._conn.execute("SELECT count(*) AS n FROM runs WHERE lane_key=? AND state IN ('running', 'cancelling')", (lane.key,)).fetchone()["n"])
                 if n < lane.workers:
                     return lane
-        if matched_disallowed and not matched_allowed:
-            raise PermissionError("lane_not_allowed_for_caller")
-        raise _NoCapacity("no_capacity")
+        too_long = f"prompt_too_long:{prompt_chars}>{max_fit_chars}" if max_fit_chars else ""
+        self._raise_unmatched_lane(candidates, matched_disallowed=matched_disallowed, matched_allowed=matched_allowed, matched_no_vision=matched_no_vision, too_long_msg=too_long)
+        raise AssertionError("unreachable")
 
     def _row_to_dict(self, row: sqlite3.Row | None) -> dict | None:
         if row is None:
@@ -277,9 +305,13 @@ class RouterStore:
         fields = (
             "id", "caller", "lane_key", "family", "review_tier", "state", "answer", "error", "session_id",
             "target_repo", "target_branch", "story_id", "created_at", "updated_at", "finished_at",
-            "input_tokens", "output_tokens", "cache_read_tokens", "tool_calls", "tool_errors", "trace_path", "resolved_alias",
+            "input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens", "tool_calls", "tool_errors", "trace_path", "resolved_alias",
         )
-        data = {k: row[k] for k in fields}
+        raw_ans = row["answer"]
+        ans_clean, red_n = (None, 0) if raw_ans is None else redact_with_count(str(raw_ans))
+        data = {k: (ans_clean if k == "answer" else row[k]) for k in fields}
+        if red_n:
+            data["redacted"] = red_n
         art = self._conn.execute("SELECT base_sha, changed_files_json, patch, patch_sha256 FROM run_workspace_artifacts WHERE run_id=?", (row["id"],)).fetchone()
         if art is not None:
             data.update(workspace_base_sha=art["base_sha"], changed_files=json.loads(art["changed_files_json"] or "[]"), workspace_patch=art["patch"], workspace_patch_sha256=art["patch_sha256"])
@@ -290,13 +322,14 @@ class RouterStore:
             row = self._conn.execute("SELECT * FROM runs WHERE id=?", (call_id,)).fetchone()
             return None if (row is None or (caller is not None and row["caller"] != caller)) else self._row_to_dict(row)
 
-    def get_run_attestation(self, call_id: str) -> dict | None:
+    def get_run_attestation(self, call_id: str, *, caller: str | None = None) -> dict | None:
+        allow_any = caller is None or (isinstance(self.caller_policies.get(caller), dict) and self.caller_policies[caller].get("allow_attestation_read") is True)
         with self.lock:
             row = self._conn.execute(
                 "SELECT id, caller, state, lane_key, family, review_tier, resolved_alias, target_repo, target_branch, story_id, created_at, finished_at FROM runs WHERE id=?",
                 (call_id,),
             ).fetchone()
-            if row is None:
+            if row is None or (not allow_any and row["caller"] != caller):
                 return None
             att = dict(row)
             art = self._conn.execute("SELECT base_sha, patch_sha256 FROM run_workspace_artifacts WHERE run_id=?", (call_id,)).fetchone()
@@ -327,7 +360,7 @@ class RouterStore:
             snap = {
                 lane.key: {
                     "client": lane.client, "family": lane.family, "model": lane.model, "review_tier": lane.review_tier,
-                    "allowed_roles": list(lane.allowed_roles), "workers": lane.workers,
+                    "allowed_roles": list(lane.allowed_roles), "workers": lane.workers, "max_prompt_chars": lane.max_prompt_chars,
                     "running": int(self._conn.execute("SELECT count(*) AS n FROM runs WHERE lane_key=? AND state IN ('running', 'cancelling')", (lane.key,)).fetchone()["n"]),
                     "calls_today": daily.get(lane.key, 0), "paused_until": backoffs.get(lane.key),
                 }
@@ -391,7 +424,7 @@ class RouterStore:
                     assert row_dict is not None
                     return 200, row_dict
             resilience.enforce_caller_daily_cap(self._conn, caller, policy if isinstance(policy, dict) else None, now=now)
-            lane = self._choose_lane(resolved_candidates, exclude_family, caller=caller, writable_workspace=writable_workspace, po_call=po_call, has_attachments=bool(validated_att))
+            lane = self._choose_lane(resolved_candidates, exclude_family, caller=caller, writable_workspace=writable_workspace, po_call=po_call, has_attachments=bool(validated_att), prompt_chars=len(prompt))
             call_id, attempt_id = uuid.uuid4().hex, uuid.uuid4().hex
             is_mem = self.db_path == ":memory:" or "mode=memory" in self.db_path or self.db_path.startswith("file::memory:")
             trace_path = None if is_mem else str(Path(self.db_path).parent / "traces" / f"{call_id}.jsonl")
@@ -417,7 +450,7 @@ class RouterStore:
         def on_spawn(pid: int, pgid: int, ticks: str | None) -> None:
             with self.lock:
                 cur = self._conn.execute("SELECT state FROM runs WHERE id=?", (call_id,)).fetchone()
-                if cur is not None and cur["state"] == "cancelled":
+                if cur is None or cur["state"] != "running":
                     kill_process_group(pgid, grace_s=0.1, expected_ticks=ticks, force_group=True)
                     return
                 self._conn.execute("UPDATE runs SET child_pid=?, child_pgid=?, child_start_ticks=?, updated_at=? WHERE id=?", (pid, pgid, ticks, time.time(), call_id))
@@ -425,8 +458,9 @@ class RouterStore:
         def invoke(ws_path: Path | None, ws_mode: str | None) -> dict:
             with self.lock:
                 cur = self._conn.execute("SELECT state FROM runs WHERE id=?", (call_id,)).fetchone()
-                if cur is not None and cur["state"] == "cancelled":
-                    return {"ok": False, "state": "cancelled", "answer": "", "error": "cancelled", "session_id": None}
+                if cur is None or cur["state"] != "running":
+                    st = str(cur["state"]) if cur is not None else "in_doubt"
+                    return {"ok": False, "state": st, "answer": "", "error": "cancelled" if st == "cancelled" else "lease_expired_before_invoke", "session_id": None}
             params = inspect.signature(self.executor).parameters
             has_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
             if writable_workspace and not (has_kw or "writable_workspace" in params):
@@ -472,22 +506,28 @@ class RouterStore:
                 def _s_int(val) -> int:
                     return min(val, (1 << 63) - 1) if type(val) is int and val >= 0 else 0
 
-                err_redacted, ans_text = redact_log_text(str(result.get("error") or "")), str(result.get("answer") or "")
-                self._conn.execute(
-                    "UPDATE runs SET state=?, answer=?, error=?, session_id=?, input_tokens=?, output_tokens=?, cache_read_tokens=?, tool_calls=?, tool_errors=?, trace_path=COALESCE(?, trace_path), updated_at=?, finished_at=? WHERE id=?",
-                    (
-                        state, ans_text, err_redacted, result.get("session_id"),
-                        _s_int(result.get("input_tokens")), _s_int(result.get("output_tokens")), _s_int(result.get("cache_read_tokens")),
-                        _s_int(result.get("tool_calls")), _s_int(result.get("tool_errors")), result.get("trace_path"), now, now, call_id,
-                    ),
-                )
-                if state != "done" and (backoff_s := resilience.classify_quota_backoff_s(err_redacted, ans_text)):
-                    resilience.record_lane_backoff(self._conn, lane.key, backoff_s, now=now)
-                if "workspace_patch" in result:
+                err_redacted, ans_text = redact_log_text(str(result.get("error") or "")), redact_log_text(str(result.get("answer") or ""))
+                self._conn.execute("BEGIN IMMEDIATE")
+                try:
                     self._conn.execute(
-                        "INSERT OR REPLACE INTO run_workspace_artifacts (run_id, base_sha, changed_files_json, patch, patch_sha256) VALUES (?, ?, ?, ?, ?)",
-                        (call_id, result.get("workspace_base_sha"), json.dumps(result.get("changed_files") or []), str(result.get("workspace_patch") or ""), result.get("workspace_patch_sha256")),
+                        "UPDATE runs SET state=?, answer=?, error=?, session_id=?, input_tokens=?, output_tokens=?, cache_read_tokens=?, cache_creation_tokens=?, tool_calls=?, tool_errors=?, trace_path=COALESCE(?, trace_path), updated_at=?, finished_at=? WHERE id=?",
+                        (
+                            state, ans_text, err_redacted, result.get("session_id"),
+                            _s_int(result.get("input_tokens")), _s_int(result.get("output_tokens")), _s_int(result.get("cache_read_tokens")), _s_int(result.get("cache_creation_tokens")),
+                            _s_int(result.get("tool_calls")), _s_int(result.get("tool_errors")), result.get("trace_path"), now, now, call_id,
+                        ),
                     )
+                    if state != "done" and (backoff_s := resilience.classify_quota_backoff_s(err_redacted, ans_text or "")):
+                        resilience.record_lane_backoff(self._conn, lane.key, backoff_s, now=now)
+                    if "workspace_patch" in result:
+                        self._conn.execute(
+                            "INSERT OR REPLACE INTO run_workspace_artifacts (run_id, base_sha, changed_files_json, patch, patch_sha256) VALUES (?, ?, ?, ?, ?)",
+                            (call_id, result.get("workspace_base_sha"), json.dumps(result.get("changed_files") or []), str(result.get("workspace_patch") or ""), result.get("workspace_patch_sha256")),
+                        )
+                    self._conn.execute("COMMIT")
+                except BaseException:
+                    self._conn.execute("ROLLBACK")
+                    raise
             ev = self._events.pop(call_id, None)
             if ev is not None:
                 ev.set()

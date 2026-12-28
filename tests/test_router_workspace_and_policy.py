@@ -12,7 +12,11 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from sov_agent_lite.cli import _load_config, _store
-from sov_agent_lite.privacy import redact_log_text, register_process_secrets
+from sov_agent_lite.privacy import (
+    redact_log_text,
+    redact_with_count,
+    register_process_secrets,
+)
 from sov_agent_lite.router import LaneSpec, RouterStore
 from sov_agent_lite.server import create_server
 from sov_agent_lite.vendor_adapters import (
@@ -194,28 +198,33 @@ class TestRouterWorkspaceAndPolicy(unittest.TestCase):
                 self.assertEqual(fable_run["changed_files"], ["mod.txt"])
                 self.assertEqual(len(fable_run["workspace_patch_sha256"]), 64)
 
-                # 3. Attestation exposes broker-verified family + base_sha + patch_sha256
-                att = get("tok-council", f"/v1/calls/{fable_run['id']}/attestation")
-                self.assertEqual(att["family"], "anthropic")
-                self.assertEqual(att["target_branch"], "story/game1")
-                self.assertEqual(att["workspace_base_sha"], fable_run["workspace_base_sha"])
-                self.assertEqual(att["workspace_patch_sha256"], fable_run["workspace_patch_sha256"])
+                # 3. Attestation is scoped to owner (or literal allow_attestation_read: True)
+                with self.assertRaises(HTTPError) as ctx:
+                    get("tok-council", f"/v1/calls/{fable_run['id']}/attestation")
+                self.assertEqual(ctx.exception.code, 404)
+                att = get("tok-author", f"/v1/calls/{fable_run['id']}/attestation")
+                self.assertEqual((att["family"], att["target_branch"], att["workspace_base_sha"], att["workspace_patch_sha256"]), ("anthropic", "story/game1", fable_run["workspace_base_sha"], fable_run["workspace_patch_sha256"]))
+                store.caller_policies["council"] = {**(store.caller_policies.get("council") or {}), "allow_attestation_read": 1}
+                self.assertIsNone(store.get_run_attestation(fable_run["id"], caller="council"))
+                store.caller_policies["council"]["allow_attestation_read"] = True
+                self.assertEqual(store.get_run_attestation(fable_run["id"], caller="council")["id"], fable_run["id"])
 
                 # 4. Council multi-repo read-only works on Opus
-                c_run = post("tok-council", {
-                    "prompt": "inspect",
-                    "select": {"model": "claude-opus-5-5"},
-                    "workspace_repos": ["app-one", "app-two"],
-                    "wait_s": 5.0,
-                })
-                self.assertEqual(c_run["answer"], "VAL = 1 | OTHER = 2")
-
-                # 5. Worker errors fail the run cleanly and redact known secrets
+                c_run = post("tok-council", {"prompt": "inspect", "select": {"model": "claude-opus-5-5"}, "workspace_repos": ["app-one", "app-two"], "wait_s": 5.0})
                 bad_run = post("tok-author", {"prompt": "FORCE_BOOM", "writable_workspace": True, "workspace_repo": "app-one", "wait_s": 5.0})
-                self.assertEqual(bad_run["state"], "failed")
-                self.assertNotIn("super-secret-xyz999", bad_run["error"])
-                self.assertIn("[REDACTED]", bad_run["error"])
+                self.assertEqual((c_run["answer"], bad_run["state"]), ("VAL = 1 | OTHER = 2", "failed"))
+                self.assertTrue("[REDACTED]" in bad_run["error"] and "super-secret-xyz999" not in bad_run["error"])
                 self.assertIn("[REDACTED]", redact_log_text("Bearer abcdefgh12345678"))
+                self.assertEqual([redact_with_count(x)[1] for x in ("ok sk-my-long-feature-branch-name", "k=sk-proj-abc123def456ghi789jkl012", "t=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.abcdefghijkl", "g=ghp_" + "A" * 36)], [0, 1, 1, 1])
+                self.assertEqual(store._row_to_dict({**dict(store._conn.execute("SELECT * FROM runs WHERE id=?", (bad_run["id"],)).fetchone()), "answer": None})["answer"], None)
+                store._conn.execute("UPDATE runs SET answer='literal [REDACTED]' WHERE id=?", (bad_run["id"],))
+                self.assertNotIn("redacted", store.get_run(bad_run["id"]))
+                store._conn.execute("UPDATE runs SET state='running', answer='' WHERE id=?", (bad_run["id"],))
+                old_ex, store.executor = store.executor, (lambda *a, **kw: {"ok": True, "state": "done", "answer": "hi Bearer abcdefgh123456"})
+                store._run_worker(bad_run["id"], store.lanes[0], "p", 5, None, None, False, None, None, None, None, {}); store.executor = old_ex
+                self.assertEqual(store._conn.execute("SELECT answer FROM runs WHERE id=?", (bad_run["id"],)).fetchone()[0], "hi Bearer [REDACTED]")
+                store._conn.execute("UPDATE runs SET answer='leaked Bearer secret123456' WHERE id=?", (bad_run["id"],))
+                self.assertEqual((store.get_run(bad_run["id"])["answer"], store.get_run(bad_run["id"])["redacted"]), ("leaked Bearer [REDACTED]", 1))
             finally:
                 srv.shutdown()
                 srv.server_close()
@@ -227,11 +236,14 @@ class TestRouterWorkspaceAndPolicy(unittest.TestCase):
             cfg.write_text(json.dumps({
                 "workspace_root": td,
                 "mirror_root": td,
-                "lanes": [{"client": "claude", "service": "anthropic", "model": "claude-opus-5-5", "family": "anthropic", "review_tier": "top"}],
+                "lanes": [{"client": "claude", "service": "anthropic", "model": "claude-opus-5-5", "family": "anthropic", "review_tier": "top", "max_prompt_chars": 12}],
             }), encoding="utf-8")
             lanes, _, _ = _load_config(str(cfg))
-            self.assertEqual(lanes[0].allowed_roles, ("review", "council"))
+            self.assertEqual((lanes[0].allowed_roles, lanes[0].max_prompt_chars), (("review", "council"), 12))
             store = _store(str(Path(td) / "db.sqlite"), str(cfg))
+            self.assertEqual(store.capacity_snapshot()["lanes"][lanes[0].key]["max_prompt_chars"], 12)
+            with self.assertRaisesRegex(ValueError, "prompt_too_long:15>12"):
+                store.submit_call("sovworks-review", "x" * 15, select={"model": "claude-opus-5-5"})
             store.close()
 
             bad = Path(td) / "bad.json"
@@ -246,94 +258,74 @@ class TestRouterWorkspaceAndPolicy(unittest.TestCase):
         from sov_agent_lite.workspaces import populate_workspace
 
         def git(cwd: Path, *args: str) -> str:
-            env = {
-                "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-                "LANG": "C.UTF-8",
-                "GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@local",
-                "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": "t@local",
-            }
+            env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "LANG": "C.UTF-8", "GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@local", "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": "t@local"}
             return subprocess.run(["git", *args], cwd=str(cwd), env=env, check=True, text=True, capture_output=True).stdout.strip()
-
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            upstream = root / "upstream.git"
-            git(root, "init", "--bare", str(upstream))
-            seed = root / "seed"
-            git(root, "clone", str(upstream), str(seed))
-            git(seed, "checkout", "-b", "main")
+            upstream, seed, mirror_root = root / "upstream.git", root / "seed", root / "mirrors"
+            git(root, "init", "--bare", str(upstream)); git(root, "clone", str(upstream), str(seed)); git(seed, "checkout", "-b", "main")
             (seed / "f.py").write_text("X = 1\n", encoding="utf-8")
-            git(seed, "add", "-A")
-            git(seed, "commit", "-m", "init")
-            git(seed, "push", "-u", "origin", "main")
-
-            mirror_root = root / "mirrors"
-            mirror_root.mkdir()
-            mirror = mirror_root / "app-sync.git"
+            git(seed, "add", "-A"); git(seed, "commit", "-m", "init"); git(seed, "push", "-u", "origin", "main")
+            mirror_root.mkdir(); mirror = mirror_root / "app-sync.git"
             git(root, "clone", "--bare", str(upstream), str(mirror))
-
-            # Push a brand-new branch+commit to upstream AFTER mirror was cloned
-            git(seed, "checkout", "-b", "story/fresh1")
-            (seed / "f.py").write_text("X = 2\n", encoding="utf-8")
-            git(seed, "add", "-A")
-            git(seed, "commit", "-m", "fresh")
+            git(seed, "checkout", "-b", "story/fresh1"); (seed / "f.py").write_text("X = 2\n", encoding="utf-8")
+            git(seed, "add", "-A"); git(seed, "commit", "-m", "fresh")
             fresh_sha = git(seed, "rev-parse", "HEAD")
             git(seed, "push", "origin", "HEAD:refs/heads/story/fresh1")
-
             refreshed = {"count": 0, "paths": []}
-
             def do_refresh(mp: Path) -> None:
-                refreshed["count"] += 1
-                refreshed["paths"].append(mp)
-                git(mirror, "fetch", "--prune", "origin", "+refs/heads/*:refs/heads/*")
-
-            ws = root / "ws"
-            ws.mkdir()
-            spec = {"mode": "single", "repo": "app-sync", "ref": fresh_sha, "patch": None}
-            meta = populate_workspace(ws, spec, mirror_root=mirror_root, writable=False, refresh_fn=do_refresh)
-            self.assertEqual(refreshed["count"], 1)
-            self.assertEqual(refreshed["paths"], [mirror])
-            self.assertEqual(meta["base_sha"], fresh_sha)
-            self.assertEqual((ws / "f.py").read_text(encoding="utf-8"), "X = 2\n")
-
-            # Debounce proof: immediate bogus ref within 10s cooldown does NOT trigger a second refresh!
-            ws2 = root / "ws2"
-            ws2.mkdir()
+                refreshed["count"] += 1; refreshed["paths"].append(mp); git(mirror, "fetch", "--prune", "origin", "+refs/heads/*:refs/heads/*")
+            ws, ws2, ws3 = root / "ws", root / "ws2", root / "ws3"
+            ws.mkdir(); ws2.mkdir(); ws3.mkdir()
+            meta = populate_workspace(ws, {"mode": "single", "repo": "app-sync", "ref": fresh_sha, "patch": None}, mirror_root=mirror_root, writable=False, refresh_fn=do_refresh)
+            self.assertEqual((refreshed["count"], refreshed["paths"], meta["base_sha"], (ws / "f.py").read_text(encoding="utf-8")), (1, [mirror], fresh_sha, "X = 2\n"))
             with self.assertRaises(RuntimeError):
-                populate_workspace(
-                    ws2,
-                    {"mode": "single", "repo": "app-sync", "ref": "f" * 40, "patch": None},
-                    mirror_root=mirror_root,
-                    writable=False,
-                    refresh_fn=do_refresh,
-                )
+                populate_workspace(ws2, {"mode": "single", "repo": "app-sync", "ref": "f" * 40, "patch": None}, mirror_root=mirror_root, writable=False, refresh_fn=do_refresh)
             self.assertEqual(refreshed["count"], 1)
-
-            # Default env-driven path (SOV_MIRROR_REFRESH_CMD) runs on a fresh mirror path
             mirror2 = mirror_root / "app-sync2.git"
             git(root, "clone", "--bare", str(upstream), str(mirror2))
-            git(seed, "checkout", "-b", "story/fresh2")
-            (seed / "f.py").write_text("X = 3\n", encoding="utf-8")
-            git(seed, "add", "-A")
-            git(seed, "commit", "-m", "fresh2")
+            git(seed, "checkout", "-b", "story/fresh2"); (seed / "f.py").write_text("X = 3\n", encoding="utf-8")
+            git(seed, "add", "-A"); git(seed, "commit", "-m", "fresh2")
             fresh_sha2 = git(seed, "rev-parse", "HEAD")
             git(seed, "push", "origin", "HEAD:refs/heads/story/fresh2")
-            ws3 = root / "ws3"
-            ws3.mkdir()
             old_cmd = os.environ.get("SOV_MIRROR_REFRESH_CMD")
             os.environ["SOV_MIRROR_REFRESH_CMD"] = f"git -C {mirror2} fetch --prune origin +refs/heads/*:refs/heads/*"
             try:
-                meta3 = populate_workspace(
-                    ws3,
-                    {"mode": "single", "repo": "app-sync2", "ref": fresh_sha2, "patch": None},
-                    mirror_root=mirror_root,
-                    writable=False,
-                )
+                meta3 = populate_workspace(ws3, {"mode": "single", "repo": "app-sync2", "ref": fresh_sha2, "patch": None}, mirror_root=mirror_root, writable=False)
             finally:
-                if old_cmd is None:
-                    os.environ.pop("SOV_MIRROR_REFRESH_CMD", None)
-                else:
-                    os.environ["SOV_MIRROR_REFRESH_CMD"] = old_cmd
+                os.environ.pop("SOV_MIRROR_REFRESH_CMD", None) if old_cmd is None else os.environ.__setitem__("SOV_MIRROR_REFRESH_CMD", old_cmd)
             self.assertEqual(meta3["base_sha"], fresh_sha2)
+
+    def test_exam_lease_artifact_and_crlf(self):
+        import sqlite3
+        import subprocess
+        from unittest.mock import patch
+
+        from sov_agent_lite.cli import _serve
+        from sov_agent_lite.workspaces import capture_workspace_changes
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8", "GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@local", "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": "t@local"}
+            subprocess.run(["git", "init", "-b", "main"], cwd=r, env=env, check=True, capture_output=True)
+            (r / "a.txt").write_text("base\n", encoding="utf-8"); (r / "b.bin").write_bytes(b"\x00\x01\x02\x03")
+            subprocess.run(["git", "add", "."], cwd=r, env=env, check=True, capture_output=True); subprocess.run(["git", "commit", "-m", "i"], cwd=r, env=env, check=True, capture_output=True)
+            base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=r, env=env, check=True, capture_output=True, text=True).stdout.strip()
+            (r / "crlf.txt").write_bytes(b"one\r\ntwo\r\n"); (r / "b.bin").write_bytes(b"\x00\x01\xff\xfe")
+            cap = capture_workspace_changes(r, base_sha=base)
+            self.assertTrue("+one\r\n+two\r\n" in cap["patch"] and "GIT binary patch" in cap["patch"])
+            ran, reaped, st = [], [], RouterStore(str(r / "d.sqlite"), [LaneSpec(client="codex", service="s", model="m", family="openai", review_tier="top", workers=1)], executor=lambda *a, **kw: (ran.append(1) or {"ok": True, "state": "done", "answer": "x"}))
+            try:
+                st._conn.execute("INSERT INTO runs (id, caller, idempotency_key, request_hash, lane_key, family, review_tier, state, attempt_id, lease_until, created_at, updated_at) VALUES ('c1','k','i1','h','codex/s/m','openai','std','in_doubt','a1',0,0,0)")
+                st._run_worker("c1", st.lanes[0], "p", 5, None, None, False, None, None, None, None, {}); self.assertEqual((ran, st.get_run("c1")["state"]), ([], "in_doubt"))
+                st._conn.execute("INSERT INTO runs (id, caller, idempotency_key, request_hash, lane_key, family, review_tier, state, attempt_id, lease_until, created_at, updated_at) VALUES ('c2','k','i2','h2','codex/s/m','openai','std','running','a2',9e9,0,0)")
+                st._conn.execute("CREATE TRIGGER fail_art BEFORE INSERT ON run_workspace_artifacts BEGIN SELECT RAISE(ABORT, 'disk_full'); END")
+                st.executor = lambda *a, **kw: {"ok": True, "state": "done", "answer": "ok", "workspace_patch": "p"}
+                with self.assertRaises(sqlite3.IntegrityError): st._run_worker("c2", st.lanes[0], "p", 5, None, None, False, None, None, None, None, {})
+                self.assertEqual(st.get_run("c2")["state"], "running"); tok = r / "tok"; tok.write_text("tok1=secretvalue123456\n", encoding="utf-8"); tok.chmod(0o600); st.reap_orphans = lambda **kw: reaped.append(kw) or 0
+                ns = type("A", (), {"tokens_file": str(tok), "db": str(r / "d.sqlite"), "config": "c", "host": "127.0.0.1", "port": 1})()
+                with patch("sov_agent_lite.cli.shutil.which", return_value="/usr/bin/bwrap"), patch("sov_agent_lite.cli._store", return_value=st), patch("sov_agent_lite.cli.create_server", side_effect=OSError("in use")), self.assertRaises(OSError): _serve(ns)
+                self.assertEqual(reaped, [])
+            finally: st.close()
 
 
 if __name__ == "__main__":
