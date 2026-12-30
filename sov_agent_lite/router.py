@@ -199,7 +199,9 @@ class RouterStore:
         now = time.time()
         with self.lock:
             reaped = resilience.reap_expired_running(self._conn, now=now, on_kill=lambda pgid, ticks: kill_process_group(pgid, grace_s=0.1, expected_ticks=ticks), force_all=force_all)
-            return reaped + resilience.sweep_stale_in_doubt(self._conn, now=now)
+            settled = resilience.sweep_stale_in_doubt(self._conn, now=now)
+            self._last_sweep_at = now
+            return reaped + settled
 
     @staticmethod
     def validate_call_binding(target_repo, target_branch, story_id) -> None:

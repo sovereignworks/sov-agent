@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import sqlite3
+import sys
+import threading
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -25,6 +28,17 @@ _AUTH_FAIL_RE = re.compile(
     re.IGNORECASE,
 )
 DEFAULT_STALE_GRACE_S = 300.0
+DEFAULT_RECOVERY_SWEEP_INTERVAL_S = 60.0
+MAX_RECOVERY_SWEEP_INTERVAL_S = 60.0
+# limit: keep idle orphan reaping and stale in_doubt settlement <=60s apart without a second DB writer | says: "invalid_recovery_sweep_interval_s"
+RECOVERY_SWEEP_INTERVAL_SPEC = {
+    "name": "recovery_sweep_interval_s",
+    "unit": "seconds",
+    "min": ">0",
+    "max": MAX_RECOVERY_SWEEP_INTERVAL_S,
+    "default": DEFAULT_RECOVERY_SWEEP_INTERVAL_S,
+    "reason": "Keep idle orphan reaping and stale in_doubt settlement at most 60s apart without a second DB writer",
+}
 QUOTA_BACKOFF_S = 600.0
 BAN_BACKOFF_S = 3600.0
 LOCAL_UNAVAIL_BACKOFF_S = 60.0
@@ -205,11 +219,24 @@ def reap_expired_running(conn: sqlite3.Connection, *, now: float | None = None, 
     else:
         rows = conn.execute("SELECT id, child_pgid, child_start_ticks FROM runs WHERE state IN ('running', 'cancelling') AND lease_until < ?", (ts,)).fetchall()
         err = "orphan_lease_expired"
+    reaped = 0
     for row in rows:
         if on_kill is not None and row[1]:
             on_kill(row[1], row[2])
-        conn.execute("UPDATE runs SET state='in_doubt', error=?, updated_at=?, finished_at=? WHERE id=?", (err, ts, ts, str(row[0])))
-    return len(rows)
+        if force_all:
+            cur = conn.execute(
+                "UPDATE runs SET state='in_doubt', error=?, updated_at=?, finished_at=? "
+                "WHERE id=? AND state IN ('running', 'cancelling')",
+                (err, ts, ts, str(row[0])),
+            )
+        else:
+            cur = conn.execute(
+                "UPDATE runs SET state='in_doubt', error=?, updated_at=?, finished_at=? "
+                "WHERE id=? AND state IN ('running', 'cancelling') AND lease_until < ?",
+                (err, ts, ts, str(row[0]), ts),
+            )
+        reaped += max(0, cur.rowcount)
+    return reaped
 
 
 def sweep_and_collect_metrics(
@@ -232,19 +259,108 @@ def sweep_stale_in_doubt(
     rows = conn.execute(
         "SELECT id, error, trace_path FROM runs WHERE state='in_doubt' AND updated_at < ?", (cutoff,)
     ).fetchall()
+    settled = 0
     for run_id, prev_err, trace_path in rows:
         reason = f"{prev_err.strip()}|settled_stale_in_doubt" if (prev_err and prev_err.strip()) else "settled_stale_in_doubt"
+        cur = conn.execute(
+            "UPDATE runs SET state='failed', error=?, updated_at=?, finished_at=COALESCE(finished_at, ?) "
+            "WHERE id=? AND state='in_doubt' AND updated_at < ?",
+            (reason, ts, ts, str(run_id), cutoff),
+        )
+        if cur.rowcount != 1:
+            continue
+        settled += 1
         if trace_path and Path(str(trace_path)).is_file():
             try:
                 with Path(str(trace_path)).open("a", encoding="utf-8") as fh:
                     fh.write(json.dumps({"event": "settled_stale_in_doubt", "run_id": str(run_id), "reason": reason, "ts": ts}) + "\n")
             except OSError:
                 pass
-        conn.execute(
-            "UPDATE runs SET state='failed', error=?, updated_at=?, finished_at=COALESCE(finished_at, ?) WHERE id=?",
-            (reason, ts, ts, str(run_id)),
-        )
-    return len(rows)
+    return settled
+
+
+def validate_recovery_sweep_interval_s(value: object) -> float:
+    """Validate periodic recovery sweep interval in (0, 60.0] seconds."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("invalid_recovery_sweep_interval_s")  # noqa: TRY004
+    interval = float(value)
+    if not math.isfinite(interval) or interval <= 0.0 or interval > MAX_RECOVERY_SWEEP_INTERVAL_S:
+        raise ValueError("invalid_recovery_sweep_interval_s")
+    return interval
+
+
+def _default_sweep_log(msg: str) -> None:
+    print(msg, file=sys.stderr, flush=True)
+
+
+class RecoverySweeper:
+    """Single gateway-owned periodic recovery sweep calling RouterStore.reap_orphans() without force_all."""
+
+    def __init__(self, sweep_fn, *, interval_s: float = DEFAULT_RECOVERY_SWEEP_INTERVAL_S, log_fn=None, redact_fn=None) -> None:
+        self.interval_s = validate_recovery_sweep_interval_s(interval_s)
+        self._sweep_fn = sweep_fn
+        self._log_fn = log_fn or _default_sweep_log
+        self._redact_fn = redact_fn or (lambda s: s)
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self.sweeps = 0
+        self.errors = 0
+        self.settled_total = 0
+        self.last_ok_at: float | None = None
+
+    def start(self) -> None:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop.clear()
+            self._thread = threading.Thread(target=self._run, name="sov-agent-recovery-sweep", daemon=True)
+            self._thread.start()
+        self._log_fn(f"[sov-agent] recovery_sweep_started interval_s={self.interval_s}")
+
+    def stop(self, timeout_s: float = 5.0) -> bool:
+        with self._lock:
+            thread = self._thread
+            self._stop.set()
+        if thread is None:
+            return True
+        thread.join(timeout=max(0.0, float(timeout_s)))
+        stopped = not thread.is_alive()
+        with self._lock:
+            sweeps, settled, errors = self.sweeps, self.settled_total, self.errors
+        if stopped:
+            self._log_fn(f"[sov-agent] recovery_sweep_stopped sweeps={sweeps} settled={settled} errors={errors}")
+        else:
+            self._log_fn(f"[sov-agent] recovery_sweep_stop_timeout timeout_s={timeout_s} sweeps={sweeps} errors={errors}")
+        return stopped
+
+    def _run(self) -> None:
+        next_at = time.monotonic() + self.interval_s
+        while True:
+            wait_s = max(0.0, next_at - time.monotonic())
+            if self._stop.wait(wait_s):
+                return
+            tick_start = time.monotonic()
+            next_at = tick_start + self.interval_s
+            try:
+                count = int(self._sweep_fn() or 0)
+            except Exception as exc:  # noqa: BLE001
+                with self._lock:
+                    self.errors += 1
+                    err_n = self.errors
+                err = self._redact_fn(f"{type(exc).__name__}: {exc}")
+                self._log_fn(f"[sov-agent] recovery_sweep_error count={err_n} interval_s={self.interval_s} err={err}")
+                if next_at <= time.monotonic() and self._stop.wait(min(self.interval_s, 1.0)):
+                    return
+                continue
+            with self._lock:
+                self.sweeps += 1
+                self.last_ok_at = time.time()
+                if count > 0:
+                    self.settled_total += count
+                total = self.settled_total
+            if count > 0:
+                self._log_fn(f"[sov-agent] recovery_sweep_settled count={count} total={total} interval_s={self.interval_s}")
 
 
 def record_run_outcome(
