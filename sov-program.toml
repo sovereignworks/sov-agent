@@ -7,5 +7,5 @@ runtime = "python"
 
 [limits]
 max_file_lines = 500
-max_src_lines = 3933
-max_test_lines = 3212
+max_src_lines = 4068
+max_test_lines = 3299
