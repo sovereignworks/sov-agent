@@ -6,11 +6,17 @@ import json
 import os
 import shutil
 import signal
+import sys
 import threading
 from dataclasses import fields
 from pathlib import Path
 
-from .privacy import read_secret_file, register_process_secrets
+from .privacy import read_secret_file, redact_log_text, register_process_secrets
+from .resilience import (
+    DEFAULT_RECOVERY_SWEEP_INTERVAL_S,
+    RecoverySweeper,
+    validate_recovery_sweep_interval_s,
+)
 from .router import LaneSpec, RouterStore
 from .server import create_server
 
@@ -77,6 +83,19 @@ def _store(db: str, config: str | None = None, *, workspace_root: str | None = N
     )
 
 
+def _resolve_sweep_interval_s(data: dict) -> float:
+    env_raw = os.environ.get("SOV_AGENT_RECOVERY_SWEEP_INTERVAL_S")
+    if env_raw is not None and env_raw.strip() != "":
+        try:
+            raw: object = float(env_raw.strip())
+        except ValueError:
+            raise ValueError("invalid_recovery_sweep_interval_s") from None
+        return validate_recovery_sweep_interval_s(raw)
+    if data.get("recovery_sweep_interval_s") is not None:
+        return validate_recovery_sweep_interval_s(data["recovery_sweep_interval_s"])
+    return DEFAULT_RECOVERY_SWEEP_INTERVAL_S
+
+
 def _serve(args: argparse.Namespace) -> int:
     if not shutil.which("bwrap"):
         raise RuntimeError("bwrap_binary_required")
@@ -84,18 +103,27 @@ def _serve(args: argparse.Namespace) -> int:
     if not tokens:
         raise ValueError("empty_tokens_file")
     register_process_secrets(*tokens.keys())
+    _, _, cfg_data = _load_config(args.config)
+    sweep_interval_s = _resolve_sweep_interval_s(cfg_data)
     store = _store(args.db, args.config)
     try:
         srv = create_server(store, tokens, args.host, args.port)
     except BaseException:
         store.close()
         raise
+    sweeper: RecoverySweeper | None = None
     try:
-        store.reap_orphans(force_all=True)
+        startup_count = store.reap_orphans(force_all=True)
+        if startup_count:
+            print(f"[sov-agent] recovery_startup_reaped count={startup_count}", file=sys.stderr, flush=True)
+        sweeper = RecoverySweeper(store.reap_orphans, interval_s=sweep_interval_s, redact_fn=redact_log_text)
+        sweeper.start()
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, lambda _s, _f: threading.Thread(target=srv.shutdown, daemon=True).start())
         srv.serve_forever(poll_interval=0.2)
     finally:
+        if sweeper is not None:
+            sweeper.stop()
         srv.server_close()
         store.close()
     return 0
